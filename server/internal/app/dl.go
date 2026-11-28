@@ -14,6 +14,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -829,11 +830,13 @@ func dlCleanupCache(keepDays int) (int, int) {
 	return removedDirs, removedWork
 }
 
-// 按占用空间自动清理：每 8 分钟扫描一次；下载目录总大小超过 15GiB 时，
-// 从最旧开始删除超过 3 分钟的下载产物，直到总量回落到限制以内（保留窗口保护刚生成的产物）
+// 按占用空间自动清理：每 8 分钟扫描一次；下载目录总大小超过上限时，
+// 从最旧开始删除超过 3 分钟的下载产物，直到总量回落到限制以内（保留窗口保护刚生成的产物）。
+//
+// 上限不再写死：默认取所在文件系统容量的 30%（见 diskspace.go 的 dlCleanupLimit），
+// 可用 JM_AURA_DL_MAX_PERCENT 调整、或用 JM_AURA_DL_MAX_BYTES 钉死绝对值。
 const (
 	dlCleanupScanInterval = 8 * time.Minute
-	dlCleanupSizeLimit    = int64(15) << 30 // 15GiB
 	dlCleanupMinAge       = 3 * time.Minute // 最近 3 分钟内新增的产物保留
 )
 
@@ -856,9 +859,25 @@ func dlDirSize(dir string) int64 {
 // （v2 任务目录、legacy zips、顶层残留），直至回落到限制以内。仍在执行中的任务目录跳过
 func dlAutoCleanupOnce() (removed int, freed int64) {
 	now := time.Now()
+	ensureDirExists(dlCleanupTargetDir())
 	size := dlDirSize(dlAlbumsDir)
-	if size <= dlCleanupSizeLimit {
+	limit, sp, statFailed := dlCleanupLimit(dlAlbumsDir, size)
+	if statFailed {
+		// 拿不到文件系统容量就不做清理：宁可留着也不要因为判断失真误删。
 		return 0, 0
+	}
+	if size <= limit {
+		return 0, 0
+	}
+	// 用 JM_AURA_DL_MAX_BYTES 钉死绝对值时不会去查文件系统，此时 sp 是空值，
+	// 不能再打「总量 0、可用 0」这种误导性信息。
+	if sp.Total > 0 {
+		log.Printf("下载自动清理: 当前 %s 上限 %s（文件系统总量 %s，已用 %s，可用 %s，阈值 %d%%）",
+			humanGiB(size), humanGiB(limit), humanGiB(sp.Total), humanGiB(sp.Used),
+			humanGiB(sp.Free), dlLimitPercent())
+	} else {
+		log.Printf("下载自动清理: 当前 %s 上限 %s（来自 JM_AURA_DL_MAX_BYTES）",
+			humanGiB(size), humanGiB(limit))
 	}
 
 	type cand struct {
@@ -927,7 +946,7 @@ func dlAutoCleanupOnce() (removed int, freed int64) {
 	// 从最旧开始删，直到总量回落到限制以内
 	sort.Slice(cands, func(i, j int) bool { return cands[i].m.Before(cands[j].m) })
 	for _, c := range cands {
-		if size <= dlCleanupSizeLimit {
+		if size <= limit {
 			break
 		}
 		s := dlDirSize(c.path)
@@ -939,6 +958,9 @@ func dlAutoCleanupOnce() (removed int, freed int64) {
 			removed++
 			freed += s
 		}
+	}
+	if removed > 0 {
+		log.Printf("下载自动清理完成: 删除 %d 项、释放 %s，剩余 %s", removed, humanGiB(freed), humanGiB(size))
 	}
 	return removed, freed
 }
