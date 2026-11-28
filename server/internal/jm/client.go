@@ -424,8 +424,43 @@ func (c *Client) APICall(ctx context.Context, method, path string, query url.Val
 		cache.finish(key, flight, nil, err, apiCacheNegTTL)
 		return nil, err
 	}
-	cache.finish(key, flight, res, nil, ttl)
+	// 上游偶发会回 code:200 但内容是空壳（最典型的是 /chapter 的 images:[]）。
+	// 这种结果按正常 TTL（章节是 2 小时）缓存的话，这一章会在两小时内对所有
+	// 用户都显示「本话没有可用图片」，而且没人能靠刷新恢复。所以只做短负缓存，
+	// 让它很快被真实结果替换掉。
+	fillTTL := ttl
+	if isEmptyPayload(path, res.Data) {
+		fillTTL = apiCacheNegTTL
+		emptyUpstream.Add(1)
+	}
+	cache.finish(key, flight, res, nil, fillTTL)
 	return res, nil
+}
+
+// emptyUpstream 统计「上游返回成功但内容是空壳」的次数，便于线上观察上游健康度。
+var emptyUpstream atomic.Uint64
+
+// isEmptyPayload 判断某些接口的「空壳」响应。
+//
+// 只对明确知道「空一定不正常」的接口做判断，判不准的一律当作正常结果：宁可
+// 少判，也不能把合法内容误判成空壳而让缓存失效。
+func isEmptyPayload(path string, data []byte) bool {
+	switch path {
+	case "/chapter":
+		var probe struct {
+			Images json.RawMessage `json:"images"`
+		}
+		if err := json.Unmarshal(data, &probe); err != nil {
+			return false // 解析不了就不下结论，交给上层按业务错误处理
+		}
+		if len(probe.Images) == 0 {
+			return false // 没有 images 字段（例如错误信封），不算空壳
+		}
+		// 去掉所有空白再比较：上游可能写成 "[]"、"[ ]" 甚至 "[\n]"。
+		compact := bytes.Join(bytes.Fields(probe.Images), nil)
+		return bytes.Equal(compact, []byte("[]"))
+	}
+	return false
 }
 
 // apiCallUpstream 是真正的上游调用，含域名故障转移。

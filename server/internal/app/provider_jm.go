@@ -306,6 +306,12 @@ func (jmProvider) Chapter(ctx context.Context, identity, chapterID string) (any,
 	if err != nil {
 		return nil, err
 	}
+	// 上游偶尔会回一个「字段齐全但 images 为空」的空壳。以前这里原样返回空列表，
+	// 前端只能显示「本话没有可用图片」——用户既不知道原因也没有重试入口。
+	// 现在当作可重试的失败报上去，前端会显示错误 + 重试按钮。
+	if len(info.Names) == 0 {
+		return nil, v2ProviderErr("本章图片暂时取不到（上游可能临时故障），请稍后重试", 502)
+	}
 	images := make([]v2ChapterPage, 0, len(info.Names))
 	for _, s := range info.Names {
 		if s == "" {
