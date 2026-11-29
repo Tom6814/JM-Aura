@@ -76,6 +76,14 @@ Gemini 的「Connect to an MCP server」只给 **MCP Server URL + Client ID + Cl
 | `get_my_favorites` | 登录 | 云端收藏 |
 | `get_my_history` | 登录 | 阅读历史 |
 | `post_comment` | 登录 + 写开关 | 发评论（默认不注册此工具） |
+| `search_novels` | 匿名 | 搜索小说（只有 jm 源），默认附封面图 |
+| `get_novel` | 匿名 | 小说详情：简介、标签、收藏状态 + 章节目录（默认 40 话，可翻页）+ 封面 |
+| `get_novel_chapter` | 匿名 | 小说正文，**纯文本**（已剥 HTML 与内联样式），`lang=tw\|cn` 选语言 |
+| `get_novel_comments` | 匿名 | 小说评论区，分页 |
+| `get_novel_list` | 匿名 | 小说列表（mr 最新 / mv 最多浏览 / tf 今日热门） |
+| `get_random_novels` | 匿名 | 随机推荐小说 |
+| `get_my_novel_favorites` | 登录 | 小说收藏 |
+| `post_novel_comment` | 登录 + 写开关 | 给小说发评论（默认不注册此工具） |
 
 所有工具都接受 `source` 参数：`jm`（禁漫，默认）或 `bika`（哔咔）。
 
@@ -110,6 +118,22 @@ get_chapter_page_image { chapter_id, page: 37, width: 720 }
 ```
 
 `width` 默认 720，可调 320~1200。源图不比目标宽时原样透传（不放大、不重编码）。
+
+## 小说（只有 jm 源）
+
+网页端本来就支持 JM 小说（列表/搜索/详情/正文/收藏/评论），MCP 这边补齐了同一套能力，
+但按「给模型读」的方式做了投影：
+
+- **正文剥成纯文本**：上游给的是带内联样式的 `<p><span style="font-size:12pt">…`，
+  模型读标签纯属浪费 token。复用导出 txt/epub 那套 `novelHTMLToText`，段落间保留空行。
+- **语言可选**：`lang=tw`（默认，繁体）或 `cn`（简体），两种正文确实不同。
+- **单话长度有上限**：60000 字符，超了截断并告知总长度（一话常见 5~15KB，
+  长的能到几十万字符，一次全塞会把前后信息挤掉）。
+- **章节表分页**：与漫画同一口径，默认 40 话 + `chapter_next_offset`。
+- **哔咔没有小说**：传 `source=bika` 会明确报「该源没有小说」，
+  而不是返回空列表让模型以为查无此书。
+
+> 小说阅读历史站内没有做（历史表按漫画 aid 存），所以也没有对应的 MCP 工具。
 
 ## 环境变量
 
