@@ -245,6 +245,7 @@ func mcpToolDefs() []mcpTool {
 			Name:  "search_comics",
 			Label: "搜索漫画",
 			Description: "按关键词搜索漫画（标题/作者/标签）。返回作品 id、标题、作者、标签、封面。" +
+				"默认会附带前几部作品的封面图（covers 控制张数，0 则只给链接）。" +
 				"先用它找到 comic_id，再用 get_comic 看详情。",
 			InputSchema: mcpSchema(map[string]any{
 				"keyword": mcpProp("string", "搜索关键词"),
@@ -257,10 +258,11 @@ func mcpToolDefs() []mcpTool {
 		{
 			Name:  "get_comic",
 			Label: "作品详情",
-			Description: "读取一部作品的详情：标题、作者、简介、标签、完整章节表（含每话的 chapter_id）。" +
-				"章节表是后续取图的入口。",
+			Description: "读取一部作品的详情：标题、作者、简介、标签、完整章节表（含每话的 chapter_id），" +
+				"并附上封面图。章节表是后续取图的入口。",
 			InputSchema: mcpSchema(map[string]any{
 				"comic_id": mcpProp("string", "作品 id（来自 search_comics 或 get_leaderboard）"),
+				"covers":   mcpCoverProp(),
 				"source":   mcpSourceProp(),
 			}, "comic_id"),
 			Run: mcpToolComic,
@@ -268,8 +270,10 @@ func mcpToolDefs() []mcpTool {
 		{
 			Name:  "get_chapter_pages",
 			Label: "章节页码清单",
-			Description: "列出某一话的页码清单（只有文字，不含图片）。返回总页数与每页的序号、文件名、可直接打开的图片地址。" +
-				"看画面请用 get_chapter_page_image 逐页取图 —— 一章常有 80~130 页，不要一次性拉全。",
+			Description: "列出某一话的页码清单：总页数、每页序号、文件名、可直接打开的图片地址。" +
+				"清单本身不含图；给 previews=1~3 会顺带把开头几页的画面作为图片返回，" +
+				"用来判断画风够用了。要逐页看完整内容请用 get_chapter_page_image（一次一页）——" +
+				"一章常有 80~130 页，不要一次性拉全。",
 			InputSchema: mcpSchema(map[string]any{
 				"chapter_id": mcpProp("string", "章节 id（来自 get_comic 的 chapters[].id）"),
 				"previews": map[string]any{
@@ -286,8 +290,9 @@ func mcpToolDefs() []mcpTool {
 		{
 			Name:  "get_chapter_page_image",
 			Label: "单页图片",
-			Description: "取某一话的第 N 页，作为图像返回（可被直接观看），同时给出该页的图片地址。" +
-				"一次只返回一页；想连看多页就多调几次。",
+			Description: "取某一话的第 N 页。**图像内容块排在第一位**，可直接观看；其后才是元数据与图片地址。" +
+				"一次只返回一页；想连看多页就多调几次。若你的客户端只显示文本、看不到画面，" +
+				"说明它没有把图像块交给模型，请把地址交给用户自己打开。",
 			InputSchema: mcpSchema(map[string]any{
 				"chapter_id": mcpProp("string", "章节 id"),
 				"page":       mcpPropRange("integer", "第几页，从 1 开始", 1, 5000),
@@ -316,6 +321,7 @@ func mcpToolDefs() []mcpTool {
 				"category": mcpProp("string", "jm：分类 id（默认 0=全部）；bika：榜单类型（目前只有 VC=浏览榜）"),
 				"sort":     mcpProp("string", "jm 排序：tf（今日热门）、mv（最多浏览）、mr（最新）、mp（最多图片）"),
 				"tag":      mcpProp("string", "jm 标签过滤"),
+				"covers":   mcpCoverProp(),
 				"period":   mcpProp("string", "bika 时间段：H24（24小时）、D7（7天）、D30（30天）"),
 				"page":     mcpPropRange("integer", "页码，从 1 开始", 1, 100),
 			}),
@@ -325,8 +331,11 @@ func mcpToolDefs() []mcpTool {
 			Name:        "get_random",
 			Label:       "随机推荐",
 			Description: "随机取一批作品（各源固定 10 本），适合「随便看看」或给用户推荐。",
-			InputSchema: mcpSchema(map[string]any{"source": mcpSourceProp()}),
-			Run:         mcpToolRandom,
+			InputSchema: mcpSchema(map[string]any{
+				"covers": mcpCoverProp(),
+				"source": mcpSourceProp(),
+			}),
+			Run: mcpToolRandom,
 		},
 		{
 			Name:        "get_my_favorites",
