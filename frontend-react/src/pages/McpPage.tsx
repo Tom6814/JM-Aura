@@ -223,12 +223,13 @@ function Segmented<T extends string>({
       role="tablist"
       sx={{
         display: 'flex',
+        // 放不下就换行，不用横向滚动：这种小控件里的横向滚动条用户基本发现不了，
+        // 只会觉得「最后一个选项被切掉了」。
+        flexWrap: 'wrap',
         gap: 0.5,
         p: 0.5,
         borderRadius: 2.5,
         bgcolor: 'action.hover',
-        overflowX: 'auto',
-        WebkitOverflowScrolling: 'touch',
       }}
     >
       {items.map((it) => {
