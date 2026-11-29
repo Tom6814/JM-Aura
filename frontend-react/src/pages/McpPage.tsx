@@ -355,6 +355,10 @@ function ConnectCard({ info }: { info: McpInfo }) {
     <Card sx={{ borderRadius: 3 }}>
       <CardContent>
         <SectionTitle>接上去</SectionTitle>
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
+          不确定选哪个？只给你「地址 + Client ID + 密码」三格的，选第一个；
+          能贴 JSON 配置或自定义请求头的，选第二个。
+        </Typography>
         <Segmented value={mode} onChange={setMode} items={items} />
 
         <Box sx={{ mt: 1.75 }}>
@@ -481,7 +485,16 @@ function ToolsCard({ tools }: { tools: McpToolItem[] }) {
           <Box sx={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
             <SectionTitle>
               可用工具
-              <Chip size="small" label={`${tools.length} 个`} sx={{ ml: 1 }} />
+              <Chip
+                size="small"
+                // 筛选后显示「命中 / 总数」：只写命中数会让人以为工具变少了。
+                label={
+                  shown.length === tools.length
+                    ? `${tools.length} 个`
+                    : `${shown.length} / ${tools.length}`
+                }
+                sx={{ ml: 1 }}
+              />
             </SectionTitle>
           </Box>
           <Segmented
