@@ -394,6 +394,117 @@ func mcpToolDefs() []mcpTool {
 			Run:         mcpToolHistory,
 		},
 		{
+			Name:  "search_novels",
+			Label: "搜索小说",
+			Description: "按关键词搜索小说（标题/作者）。返回 novel_id、标题、作者、分类与封面，" +
+				"默认附前几部作品的封面图（covers 控制张数）。" +
+				"小说**只有 jm 源**；拿到 novel_id 后用 get_novel 看目录。",
+			InputSchema: mcpSchema(map[string]any{
+				"keyword": mcpProp("string", "搜索关键词"),
+				"page":    mcpPropRange("integer", "页码，从 1 开始", 1, 100),
+				"sort":    mcpProp("string", "排序：mr（最新，默认）、mv（最多浏览）、tf（今日热门）"),
+				"covers":  mcpCoverProp(),
+				"source":  mcpSourceProp(),
+			}, "keyword"),
+			Run: mcpToolNovelSearch,
+		},
+		{
+			Name:  "get_novel",
+			Label: "小说详情",
+			Description: "读取一部小说的详情：标题、作者、简介、标签、收藏状态，以及章节目录" +
+				"（含每话的 chapter_id，默认只回前 40 话，用 chapter_offset 翻页）。",
+			InputSchema: mcpSchema(map[string]any{
+				"novel_id": mcpProp("string", "小说 id（来自 search_novels）"),
+				"covers":   mcpCoverProp(),
+				"chapters": map[string]any{
+					"type":        "integer",
+					"description": "返回多少话章节，默认 40。0 表示全部。",
+					"minimum":     0,
+					"maximum":     mcpChapterMaxReturn,
+				},
+				"chapter_offset": map[string]any{
+					"type":        "integer",
+					"description": "章节起始偏移，默认 0。要看后面的章节就设成上一次返回的 chapter_next_offset。",
+					"minimum":     0,
+				},
+				"source": mcpSourceProp(),
+			}, "novel_id"),
+			Run: mcpToolNovel,
+		},
+		{
+			Name:  "get_novel_chapter",
+			Label: "小说正文",
+			Description: "读取小说某一话的正文，已剥掉 HTML 标签与内联样式，只给纯文本（段落用空行分隔）。" +
+				"chapter_id 来自 get_novel 的 chapters[].chapter_id。单话过长时会截断并说明总长度。",
+			InputSchema: mcpSchema(map[string]any{
+				"chapter_id": mcpProp("string", "章节 id（来自 get_novel 的 chapters[].chapter_id）"),
+				"lang":       mcpProp("string", "语言：tw（繁体，默认）或 cn（简体）"),
+				"source":     mcpSourceProp(),
+			}, "chapter_id"),
+			Run: mcpToolNovelChapter,
+		},
+		{
+			Name:        "get_my_novel_favorites",
+			Label:       "我的小说收藏",
+			Description: "读取当前登录账号的小说收藏（分页）。需要登录。小说只有 jm 源。",
+			InputSchema: mcpSchema(map[string]any{
+				"page":   mcpPropRange("integer", "页码，从 1 开始", 1, 200),
+				"covers": mcpCoverProp(),
+				"source": mcpSourceProp(),
+			}),
+			RequireAuth: true,
+			Run:         mcpToolNovelFavorites,
+		},
+		{
+			Name:        "get_novel_comments",
+			Label:       "小说评论",
+			Description: "读取一部小说的评论区（分页）：昵称、正文、点赞数、时间。",
+			InputSchema: mcpSchema(map[string]any{
+				"novel_id": mcpProp("string", "小说 id"),
+				"page":     mcpPropRange("integer", "页码，从 1 开始", 1, 200),
+				"source":   mcpSourceProp(),
+			}, "novel_id"),
+			Run: mcpToolNovelComments,
+		},
+		{
+			Name:  "get_novel_list",
+			Label: "小说列表",
+			Description: "按排序浏览小说列表（相当于小说的榜单）：mr 最新、mv 最多浏览、tf 今日热门。" +
+				"不知道搜什么时用它翻。",
+			InputSchema: mcpSchema(map[string]any{
+				"sort":   mcpProp("string", "排序：mr（最新，默认）、mv（最多浏览）、tf（今日热门）"),
+				"page":   mcpPropRange("integer", "页码，从 1 开始", 1, 100),
+				"covers": mcpCoverProp(),
+				"source": mcpSourceProp(),
+			}),
+			Run: mcpToolNovelList,
+		},
+		{
+			Name:        "get_random_novels",
+			Label:       "随机小说",
+			Description: "随机推荐若干部小说（每次不同），适合「随便看看」或给用户推荐。",
+			InputSchema: mcpSchema(map[string]any{
+				"covers": mcpCoverProp(),
+				"source": mcpSourceProp(),
+			}),
+			Run: mcpToolNovelRandom,
+		},
+		{
+			Name:  "post_novel_comment",
+			Label: "发小说评论",
+			Description: "以当前登录账号的身份，在某部小说下发一条评论。这是不可撤销的公开操作：" +
+				"评论会立即出现在站点评论区，且无法通过本接口删除。发之前请向用户确认内容。",
+			InputSchema: mcpSchema(map[string]any{
+				"novel_id": mcpProp("string", "小说 id"),
+				"content":  mcpProp("string", "评论正文（最多 500 字）"),
+				"reply_to": mcpProp("string", "可选：回复某条评论的 cid"),
+				"source":   mcpSourceProp(),
+			}, "novel_id", "content"),
+			RequireAuth: true,
+			Write:       true,
+			Run:         mcpToolPostNovelComment,
+		},
+		{
 			Name:  "post_comment",
 			Label: "发评论",
 			Description: "以当前登录账号的身份，在某个作品下发一条评论。这是不可撤销的公开操作：" +

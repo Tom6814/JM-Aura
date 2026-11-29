@@ -1066,3 +1066,122 @@ func TestMCPLeaderboardTagFilters(t *testing.T) {
 		t.Error("带标签的结果与不带标签相同，说明 tag 又没生效")
 	}
 }
+
+// —— 小说 ——
+
+// 小说只有 jm 源：传 bika 必须明确报错，而不是返回空列表让模型以为「查无此书」。
+func TestMCPNovelRejectsBikaSource(t *testing.T) {
+	res, err := mcpToolNovelSearch(context.Background(), mcpCaller{},
+		httptest.NewRequest(http.MethodPost, "/api/mcp", nil),
+		mcpArgs{"keyword": "测试", "source": "bika"})
+	if err == nil {
+		t.Fatalf("bika 源应当报错，实际返回 %d 个内容块", len(res.Content))
+	}
+	if !strings.Contains(err.Error(), "没有小说") {
+		t.Errorf("错误信息应说明该源没有小说，实际: %v", err)
+	}
+}
+
+// 搜索 → 详情 → 正文 全链路，并验证正文是纯文本（不含 HTML 标签）。
+func TestMCPNovelFlow(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp", nil)
+	req.Host = "dev.example.com"
+
+	sr, err := mcpToolNovelSearch(context.Background(), mcpCaller{}, req,
+		mcpArgs{"keyword": "美少女", "covers": float64(0)})
+	if err != nil {
+		t.Skipf("上游不可用，跳过: %v", err)
+	}
+	var search struct {
+		Count int `json:"count"`
+		Items []struct {
+			NovelID  string `json:"novel_id"`
+			CoverURL string `json:"cover_url"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(sr.Content[0].Text), &search); err != nil {
+		t.Fatalf("搜索解析失败: %v", err)
+	}
+	if search.Count == 0 {
+		t.Skip("小说搜索没有结果，跳过后续")
+	}
+	if search.Items[0].NovelID == "" {
+		t.Error("小说条目缺 novel_id")
+	}
+	if search.Items[0].CoverURL == "" {
+		t.Error("小说条目缺 cover_url（封面也应当给）")
+	}
+
+	// 详情：章节表分页 + 简介/标签字段
+	dr, err := mcpToolNovel(context.Background(), mcpCaller{}, req, mcpArgs{
+		"novel_id": search.Items[0].NovelID, "covers": float64(0), "chapters": float64(1),
+	})
+	if err != nil {
+		t.Fatalf("详情失败: %v", err)
+	}
+	var detail struct {
+		Title             string           `json:"title"`
+		ChapterCount      int              `json:"chapter_count"`
+		ChapterReturned   int              `json:"chapter_returned"`
+		ChapterNextOffset int              `json:"chapter_next_offset"`
+		Chapters          []map[string]any `json:"chapters"`
+	}
+	if err := json.Unmarshal([]byte(dr.Content[0].Text), &detail); err != nil {
+		t.Fatalf("详情解析失败: %v", err)
+	}
+	if detail.Title == "" {
+		t.Error("详情缺标题")
+	}
+	if detail.ChapterReturned > 1 {
+		t.Errorf("chapters=1 时返回了 %d 话", detail.ChapterReturned)
+	}
+	if detail.ChapterCount > detail.ChapterReturned && detail.ChapterNextOffset == 0 {
+		t.Error("还有更多章节时必须给 chapter_next_offset")
+	}
+	if len(detail.Chapters) == 0 {
+		t.Skip("没有章节，跳过正文验证")
+	}
+
+	// 正文：必须是纯文本
+	cid := pyStr(detail.Chapters[0]["chapter_id"])
+	cr, err := mcpToolNovelChapter(context.Background(), mcpCaller{}, req,
+		mcpArgs{"chapter_id": cid, "lang": "cn"})
+	if err != nil {
+		t.Fatalf("正文失败: %v", err)
+	}
+	var chap struct {
+		Content string `json:"content"`
+		Chars   int    `json:"chars"`
+		Lang    string `json:"lang"`
+	}
+	if err := json.Unmarshal([]byte(cr.Content[0].Text), &chap); err != nil {
+		t.Fatalf("正文解析失败: %v", err)
+	}
+	if chap.Lang != "cn" {
+		t.Errorf("lang 未被采纳，实际 %q", chap.Lang)
+	}
+	if strings.Contains(chap.Content, "<span") || strings.Contains(chap.Content, "</p>") {
+		t.Error("正文仍带 HTML 标签（应当已剥掉）")
+	}
+	if chap.Content != "" && chap.Chars == 0 {
+		t.Error("chars 应反映正文字符数")
+	}
+}
+
+// 写开关关闭时，小说发评论也不该出现在清单里（与 post_comment 同一纪律）。
+func TestMCPNovelWriteGate(t *testing.T) {
+	if mcpWriteEnabled() {
+		t.Skip("写开关打开时不适用")
+	}
+	for _, tool := range mcpToolCatalog() {
+		if pyStr(tool["name"]) == "post_novel_comment" {
+			t.Error("写开关关闭时不该把 post_novel_comment 列出来")
+		}
+	}
+	// 模型侧同样不该看到
+	for _, tool := range mcpToolList() {
+		if pyStr(tool["name"]) == "post_novel_comment" {
+			t.Error("tools/list 里不该出现 post_novel_comment")
+		}
+	}
+}

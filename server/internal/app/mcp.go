@@ -441,9 +441,14 @@ func mcpInitialize(params json.RawMessage) any {
 		},
 		"serverInfo": map[string]any{"name": mcpServerName, "version": mcpServerVersion},
 		// instructions 会作为系统提示的一部分给到模型，是最省事的「使用说明」载体。
-		"instructions": "这是 JM-Aura 漫画站的 MCP 接口。先用 search_comics 或 get_leaderboard 找作品，" +
-			"再用 get_comic 看简介与章节表；图片必须按页取：get_chapter_pages 拿到页码清单，" +
-			"再用 get_chapter_page_image 逐页取图（一次一张，不要试图一次拉整章，一章常有 80~130 页）。" +
+		"instructions": "这是 JM-Aura 漫画站的 MCP 接口，漫画与小说都支持。" +
+			"漫画：先用 search_comics 或 get_leaderboard 找作品，再用 get_comic 看简介与章节表" +
+			"（章节表默认只给前 40 话，用 chapter_offset 翻页）；图片必须按页取：" +
+			"get_chapter_pages 拿到页码清单，再用 get_chapter_page_image 逐页取图" +
+			"（一次一张，不要试图一次拉整章，一章常有 80~130 页）。" +
+			"小说（只有 jm 源）：search_novels / get_novel_list / get_random_novels 找书，" +
+			"get_novel 看简介与目录，get_novel_chapter 取正文（纯文本，lang=tw|cn 选语言），" +
+			"get_novel_comments 读评论。封面会作为图片一并发给你，不要以为只有链接。" +
 			"匿名即可读取公开内容；收藏、阅读历史、发评论需要账号，请在请求头带上 " +
 			"Authorization: Basic base64(账号:密码)，或直接带上站点的 jm_aura_sid cookie。",
 	}

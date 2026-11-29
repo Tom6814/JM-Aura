@@ -440,7 +440,8 @@ export default function McpPage() {
             ))}
           </Stack>
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1.5, lineHeight: 1.8 }}>
-            其中 {authCount} 个需要登录。搜索、详情、评论、榜单、随机与看图的工具匿名即可用。
+            其中 {authCount} 个需要登录。搜索、详情、评论、榜单、随机、看图与小说正文都匿名可用；
+            收藏、阅读历史与发评论需要带上账号。
           </Typography>
         </CardContent>
       </Card>
