@@ -208,7 +208,15 @@ function CodeBlock({ text }: { text: string }) {
   )
 }
 
-function AuthGenerator({ endpoint, oauth }: { endpoint: string; oauth: McpInfo['oauth'] }) {
+function AuthGenerator({
+  endpoint,
+  oauth,
+  sponsorOnly,
+}: {
+  endpoint: string
+  oauth: McpInfo['oauth']
+  sponsorOnly: boolean
+}) {
   const [account, setAccount] = useState('')
   const [password, setPassword] = useState('')
 
@@ -236,11 +244,27 @@ function AuthGenerator({ endpoint, oauth }: { endpoint: string; oauth: McpInfo['
   return (
     <Stack spacing={1.5}>
       <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.8 }}>
-        想让 AI 读你的收藏、阅读历史，或代你发评论，就填账号密码生成认证头。
+        {sponsorOnly ? (
+          <>
+            填你的赞助账号与密码，生成认证头。
+            <Box component="span" sx={{ fontWeight: 700 }}>
+              不填会被拒绝（401）
+            </Box>
+            ——这个接口不对匿名开放。
+          </>
+        ) : (
+          <>
+            想让 AI 读你的收藏、阅读历史，或代你发评论，就填账号密码生成认证头。
+            <Box component="span" sx={{ fontWeight: 700 }}>
+              不填就是匿名只读。
+            </Box>
+          </>
+        )}
+        认证头
         <Box component="span" sx={{ fontWeight: 700 }}>
           只在这台设备的浏览器里计算
         </Box>
-        ，不会发送到任何地方；密码也不会被保存。不填就是匿名只读。
+        ，不会发送到任何地方；密码也不会被保存。
       </Typography>
       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
         <TextField
@@ -412,7 +436,7 @@ export default function McpPage() {
       <Card sx={{ borderRadius: 3 }}>
         <CardContent>
           <SectionTitle>认证与配置</SectionTitle>
-          <AuthGenerator endpoint={d.endpoint} oauth={d.oauth} />
+          <AuthGenerator endpoint={d.endpoint} oauth={d.oauth} sponsorOnly={d.sponsor_only} />
         </CardContent>
       </Card>
 
