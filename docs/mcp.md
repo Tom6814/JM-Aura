@@ -32,6 +32,26 @@ Authorization: Basic base64(你的Aura账号:密码)
 > Basic 认证的密码会随请求发送，所以务必走 HTTPS。
 > 认证结果在服务端缓存 10 分钟，同一账号的连续调用不会反复跑密码哈希。
 
+## 权限：仅爱发电赞助者
+
+MCP **默认只对爱发电赞助者开放**（复用站点既有绑定模块 `store.HasAfdianBinding`，
+与「无损 PNG 下载」同一条规则：一单一账号、绑定一次永久有效、换绑覆盖旧的）。
+
+三种拒绝形态，客户端动作各不相同：
+
+| 情况 | 响应 | 客户端该做什么 |
+|---|---|---|
+| 没带凭据 | `401` + `WWW-Authenticate: Bearer resource_metadata=…` | 去走授权流程 |
+| 已登录但不是赞助者 | `403` + `insufficient_scope` | 别刷令牌，去站点「设置」绑订单号 |
+| 捐赠过但没绑订单号 | 同 403 | 同上 |
+
+授权环节也拦：非赞助者在授权页/令牌端点就会看到「需要爱发电赞助」，
+拿不到一个「能拿到但每次调用都被拒」的令牌——那种失败用户几乎无法自查。
+
+关掉门禁（自建部署/本地测试）：`JM_AURA_MCP_SPONSOR_ONLY=0`。
+
+> 注意这与「匿名可读公开内容」的默认口径不同：赞助状态挂在账号上，所以开启后匿名必然被拒。
+
 ## 只给三格输入的客户端（Gemini 等）
 
 Gemini 的「Connect to an MCP server」只给 **MCP Server URL + Client ID + Client secret**，
@@ -141,6 +161,7 @@ get_chapter_page_image { chapter_id, page: 37, width: 720 }
 |---|---|---|
 | `JM_AURA_MCP_ENABLE` | 开 | 设 `0`/`false` 关闭整个端点 |
 | `JM_AURA_MCP_WRITE` | 关 | 设 `1` 才注册 `post_comment` |
+| `JM_AURA_MCP_SPONSOR_ONLY` | 开 | 仅爱发电赞助者可用；设 `0` 关闭 |
 | `JM_AURA_MCP_REQUIRE_AUTH` | 关 | 设 `1` 后未登录请求一律 401，强制走 OAuth |
 | `JM_AURA_MCP_OAUTH_REDIRECT_HOSTS` | 空 | 逗号分隔，追加允许的回调域名 |
 | `JM_AURA_PUBLIC_BASE` | 空 | 显式指定对外基址，签 OAuth 元数据用 |
