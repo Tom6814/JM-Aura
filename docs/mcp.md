@@ -32,14 +32,44 @@ Authorization: Basic base64(你的Aura账号:密码)
 > Basic 认证的密码会随请求发送，所以务必走 HTTPS。
 > 认证结果在服务端缓存 10 分钟，同一账号的连续调用不会反复跑密码哈希。
 
+## 只给三格输入的客户端（Gemini 等）
+
+Gemini 的「Connect to an MCP server」只给 **MCP Server URL + Client ID + Client secret**，
+没有填自定义请求头的地方。本站为此内置了一个最小 OAuth 2.1 授权服务器，
+并约定 **Client ID 就是你的 Aura 账号、Client secret 就是你的 Aura 密码** ——
+不需要去任何第三方注册 OAuth 应用，账号体系始终只有站点这一套。
+
+客户端会走标准流程（探测元数据 → 动态注册 → 授权码 + PKCE）。若它弹本站的登录页，
+就在那一页填同一套账号密码。
+
+| 端点 | 用途 |
+|---|---|
+| `/.well-known/oauth-protected-resource` | RFC 9728 受保护资源元数据 |
+| `/.well-known/oauth-authorization-server` | RFC 8414 授权服务器元数据 |
+| `/api/mcp/oauth/register` | 动态客户端注册（RFC 7591，不存表） |
+| `/api/mcp/oauth/authorize` | 登录 + 授权页（本站自己的表单） |
+| `/api/mcp/oauth/token` | 换令牌；`authorization_code` 与 `client_credentials` 两种 |
+
+三个设计取舍：
+
+- **不新建令牌表**：`access_token` 就是站点会话 id。有效期 7 天、退出登录即吊销、
+  进程重启不失效，全部复用现成机制。
+- **授权码只在内存**：5 分钟、用一次即删，进程重启作废（重新点一次授权即可），
+  不换来一张需要清理和过期的磁盘表。
+- **PKCE 必查**，回调域名走白名单（Gemini / Claude / ChatGPT / 回环地址 + 本站自身）。
+  自建客户端调试时用 `JM_AURA_MCP_OAUTH_REDIRECT_HOSTS` 追加域名。
+
+> 强制所有请求都必须登录：设 `JM_AURA_MCP_REQUIRE_AUTH=1`。
+> 开启后未认证请求返回 HTTP 401 + `WWW-Authenticate`，客户端据此触发授权流程。
+
 ## 工具
 
 | 工具 | 权限 | 说明 |
 |---|---|---|
-| `search_comics` | 匿名 | 关键词搜索，返回 id / 标题 / 作者 / 标签 / 封面 |
-| `get_comic` | 匿名 | 简介、作者、标签、完整章节表 |
-| `get_chapter_pages` | 匿名 | 页码清单（纯文本）+ 每页地址 |
-| `get_chapter_page_image` | 匿名 | 单页图片，作为图像内容块返回 |
+| `search_comics` | 匿名 | 关键词搜索，返回 id / 标题 / 作者 / 标签 / 封面（默认附前 3 张封面图） |
+| `get_comic` | 匿名 | 简介、作者、标签、完整章节表 + 封面图 |
+| `get_chapter_pages` | 匿名 | 页码清单 + 每页地址；`previews=1..4` 时附开头几页的画面 |
+| `get_chapter_page_image` | 匿名 | 单页图片，**图像块排在第一位** |
 | `get_comments` | 匿名 | 评论区，分页 |
 | `get_leaderboard` | 匿名 | 榜单（jm：分类×排序；bika：时间段×浏览榜） |
 | `get_random` | 匿名 | 随机推荐 |
@@ -48,6 +78,24 @@ Authorization: Basic base64(你的Aura账号:密码)
 | `post_comment` | 登录 + 写开关 | 发评论（默认不注册此工具） |
 
 所有工具都接受 `source` 参数：`jm`（禁漫，默认）或 `bika`（哔咔）。
+
+列表类工具（`search_comics`、`get_leaderboard`、`get_random`、`get_comic`）都接受
+`covers` 参数：默认 3（详情页 1），`0` 表示只给链接、不要图。
+
+### 图片一律给图，不只给链接
+
+模型只有真看到画面才分得清「是不是这部」「这一段在讲什么」；只给 URL 它只能靠标题猜，
+而且会**误以为自己看过**。所以：
+
+- 封面：列表与详情默认附上（`covers` 控制张数）。
+- 章节页：`get_chapter_page_image` 的图像块**排在文本之前**。
+
+> 这是被一次真实事故逼出来的：Gemini 只拿到文本块（`{"bytes":...,"mime":...,"url":...}`），
+> 却基于「看过图」的错觉复述画面内容。原因是**客户端**把 MCP 图像块丢了
+> （已知问题：google/adk-python#8118、antigravity-cli#1828、copilot-cli#4536），
+> 只取工具结果的第一个块或干脆降级成 base64 文本。
+> 服务端能做的只有「把图排第一位、图放前、链接放后」；若客户端仍然只显示链接，
+> 说明它没有把图交给模型，应让用户自己打开链接，或换用支持图像块的客户端。
 
 ### 为什么图片要分两步取
 
@@ -69,6 +117,9 @@ get_chapter_page_image { chapter_id, page: 37, width: 720 }
 |---|---|---|
 | `JM_AURA_MCP_ENABLE` | 开 | 设 `0`/`false` 关闭整个端点 |
 | `JM_AURA_MCP_WRITE` | 关 | 设 `1` 才注册 `post_comment` |
+| `JM_AURA_MCP_REQUIRE_AUTH` | 关 | 设 `1` 后未登录请求一律 401，强制走 OAuth |
+| `JM_AURA_MCP_OAUTH_REDIRECT_HOSTS` | 空 | 逗号分隔，追加允许的回调域名 |
+| `JM_AURA_PUBLIC_BASE` | 空 | 显式指定对外基址，签 OAuth 元数据用 |
 
 `post_comment` 关闭时**不会出现在 `tools/list` 里** —— 模型不知道它存在，
 比「列出来但一调就报错」更干净，也不会诱导 AI 尝试发送。
@@ -78,7 +129,8 @@ get_chapter_page_image { chapter_id, page: 37, width: 720 }
 | 维度 | 额度 |
 |---|---|
 | 全部请求 | 120 次/分钟/IP |
-| 取图 | 30 次/分钟/IP |
+| 取图 | 30 次/分钟/IP（含封面与预览） |
+| 换令牌 | 60 次/分钟/IP |
 | 发评论 | 3 条/10 分钟/账号 |
 | 认证失败 | 10 次/5 分钟 后暂时锁定 |
 | 请求体 | 64KB（图片只在响应里，不受此限） |
@@ -86,6 +138,8 @@ get_chapter_page_image { chapter_id, page: 37, width: 720 }
 ## 缓存与性能
 
 - 章节图片结果按 `(源, 章节, 页, 宽度)` 缓存，上限 48MB LRU。实测重复取同一页 3ms。
+- 封面图复用站内封面链路（镜像回退 + 缩略图 LRU），并发上限 4 —— 上游对突发并发不友好，
+  给多了会挂连接。单张约 20~40KB。
 - 章节视图模板（`chapter_view_template`）的提取结果按章节缓存 2 小时。
   那个页面带时间戳参数、天生不可缓存，实测一次 0.6~1 秒；不缓存的话逐页取图会被它拖垮。
 - 反置乱复用阅读链路已有的解码缓存，同一页往往已被浏览器请求解过一次。
