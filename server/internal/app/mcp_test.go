@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"jmaura/internal/store"
 )
 
 // mcpPost 是测试里发一次 JSON-RPC 的便捷封装。
@@ -1183,5 +1185,106 @@ func TestMCPNovelWriteGate(t *testing.T) {
 		if pyStr(tool["name"]) == "post_novel_comment" {
 			t.Error("tools/list 里不该出现 post_novel_comment")
 		}
+	}
+}
+
+// —— 爱发电赞助者门禁 ——
+
+// 未登录：401 + WWW-Authenticate（客户端据此去走授权）。
+func TestMCPSponsorOnlyAnonymousIs401(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "1")
+	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("状态码 = %d, want 401", w.Code)
+	}
+	if h := w.Header().Get("WWW-Authenticate"); !strings.Contains(h, "resource_metadata") {
+		t.Errorf("WWW-Authenticate 应引导授权流程，实际 %q", h)
+	}
+}
+
+// 登录了但不是赞助者：403 + insufficient_scope，且提示怎么开通。
+func TestMCPSponsorOnlyNonSponsorIs403(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "1")
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("bob:pw-bob"))
+	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, func(r *http.Request) {
+		r.Header.Set("Authorization", auth)
+	})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("状态码 = %d, want 403", w.Code)
+	}
+	if h := w.Header().Get("WWW-Authenticate"); !strings.Contains(h, "insufficient_scope") {
+		t.Errorf("应返回 insufficient_scope，实际 %q", h)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "爱发电") {
+		t.Errorf("错误信息应说明需要爱发电赞助，实际 %s", body)
+	}
+	// 不能把「不是赞助者」说成「密码错误」，否则用户会去改密码。
+	if strings.Contains(body, "密码不正确") {
+		t.Error("权限问题不该被描述成凭据问题")
+	}
+}
+
+// 赞助者：正常放行。
+func TestMCPSponsorOnlySponsorAllowed(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "1")
+	// alice 已由 TestMain 建好；这里补一条爱发电绑定（复用站点既有绑定模块）。
+	if _, err := store.AfdianBind("alice", "20261129000001", "30"); err != nil {
+		t.Fatalf("绑定失败: %v", err)
+	}
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:pw-alice"))
+	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, func(r *http.Request) {
+		r.Header.Set("Authorization", auth)
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("赞助者应放行，状态码 = %d, body=%s", w.Code, w.Body.String())
+	}
+	// 换绑到另一单号后仍然有效（永久有效，不随订单新旧失效）。
+	if _, err := store.AfdianBind("alice", "20261129000002", "30"); err != nil {
+		t.Fatalf("换绑失败: %v", err)
+	}
+	w2 := mcpPost(t, `{"jsonrpc":"2.0","id":2,"method":"ping"}`, func(r *http.Request) {
+		r.Header.Set("Authorization", auth)
+	})
+	if w2.Code != http.StatusOK {
+		t.Errorf("换绑后仍应放行，状态码 = %d", w2.Code)
+	}
+}
+
+// 令牌端点的门禁：非赞助者不发令牌，赞助者发。
+func TestMCPSponsorOnlyTokenEndpoint(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "1")
+	mux := NewRouter()
+	post := func(user, pass string) *httptest.ResponseRecorder {
+		form := url.Values{
+			"grant_type":    {"client_credentials"},
+			"client_id":     {user},
+			"client_secret": {pass},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+	// bob 不是赞助者
+	if w := post("bob", "pw-bob"); w.Code != http.StatusForbidden {
+		t.Errorf("非赞助者换令牌 = %d, want 403（body=%s）", w.Code, w.Body.String())
+	}
+	// alice 已在上一条测试里绑定过；万一执行顺序不同，这里再确保一次
+	if _, err := store.AfdianBind("alice", "20261129000003", "30"); err != nil {
+		t.Fatalf("绑定失败: %v", err)
+	}
+	if w := post("alice", "pw-alice"); w.Code != http.StatusOK {
+		t.Errorf("赞助者换令牌 = %d, want 200（body=%s）", w.Code, w.Body.String())
+	}
+}
+
+// 关闭门禁后回到「匿名可读」的默认口径。
+func TestMCPSponsorOnlyCanBeDisabled(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "0")
+	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("关掉门禁后匿名应可调用，状态码 = %d", w.Code)
 	}
 }

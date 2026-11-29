@@ -81,6 +81,33 @@ func mcpWriteEnabled() bool {
 	return false
 }
 
+// mcpSponsorOnly 报告 MCP 是否只对爱发电赞助者开放。**默认开启**。
+//
+// 复用站点既有的赞助判定（store.HasAfdianBinding，与「无损 PNG 下载」同一条规则），
+// 不引入第二套会员体系：一个账号绑定过爱发电订单就永久有效，换绑会覆盖。
+//
+// 关掉它主要给自建部署与本地测试用（设 JM_AURA_MCP_SPONSOR_ONLY=0）。
+// 注意：赞助状态挂在**账号**上，所以开启后匿名调用必然被拒 —— 这与
+// 「匿名可读公开内容」的默认口径不同，是有意的产品选择。
+func mcpSponsorOnly() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("JM_AURA_MCP_SPONSOR_ONLY"))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
+// mcpCallerIsSponsor 报告该调用者是否为爱发电赞助者。
+//
+// 不做结果缓存：绑定表很小（一个账号一条），读一次文件的成本远小于
+// 「刚绑定完却被告知不是赞助者」这种要等缓存过期的困惑。
+func mcpCallerIsSponsor(caller mcpCaller) bool {
+	if caller.user == "" {
+		return false
+	}
+	return store.HasAfdianBinding(caller.user)
+}
+
 // —— JSON-RPC 2.0 信封 ——
 
 type mcpRequest struct {
@@ -360,6 +387,17 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 		mcpUnauthorized(w, r, req.ID, "需要授权：请使用本站账号登录后再连接")
 		return
 	}
+	// 赞助者门禁（默认开启）：站点账号 + 已绑定爱发电订单。
+	// 放在身份解析之后、分发之前 —— 未登录的请求先拿到 401 去走授权流程，
+	// 登录了但不是赞助者才拿到 403，两种情况的客户端动作完全不同。
+	if mcpSponsorOnly() && !mcpCallerIsSponsor(caller) {
+		if !caller.loggedIn() {
+			mcpUnauthorized(w, r, req.ID, "MCP 仅对爱发电赞助者开放：请先用本站账号连接")
+			return
+		}
+		mcpForbidden(w, r, req.ID)
+		return
+	}
 
 	result, rpcErr := mcpDispatch(ctx, caller, r, &req)
 	// 通知（无 id）不需要响应体，按规范回 202。
@@ -389,6 +427,30 @@ func mcpUnauthorized(w http.ResponseWriter, r *http.Request, id json.RawMessage,
 			Code:    mcpCodeInvalidRequest,
 			Message: msg,
 			Data:    map[string]any{"http_status": http.StatusUnauthorized},
+		},
+	})
+}
+
+// mcpForbidden 是「已认证但无权使用」的应答：403 + insufficient_scope。
+//
+// 用 403 而不是 200+isError：客户端据此知道「换令牌也没用，是权限问题」，
+// 不会陷入反复刷新令牌的循环。错误正文照给，好让用户看到该去哪儿开通。
+func mcpForbidden(w http.ResponseWriter, r *http.Request, id json.RawMessage) {
+	msg := "MCP 是爱发电赞助者专享：请先用本站账号登录，再到「设置」里绑定爱发电赞助订单号。"
+	w.Header().Set("WWW-Authenticate",
+		`Bearer error="insufficient_scope", error_description="`+
+			strings.ReplaceAll(msg, `"`, `'`)+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	writeJSON(w, http.StatusForbidden, mcpResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &mcpRPCError{
+			Code:    mcpCodeInvalidRequest,
+			Message: msg,
+			Data:    map[string]any{"http_status": http.StatusForbidden, "reason": "not_sponsor"},
 		},
 	})
 }
@@ -509,6 +571,10 @@ func handleMCPInfo(w http.ResponseWriter, r *http.Request) {
 		"tools":         mcpToolCatalog(),
 		// OAuth 走「本站账号就是客户端凭据」这套约定：Client ID 填账号、
 		// Client secret 填密码。页面据此给出说明，不用硬编码这些路径。
+		// 赞助者门禁状态：页面据此显示「爱发电赞助者专享」并给出绑定入口，
+		// 而不是让用户连上后才发现调不动。
+		"sponsor_only": mcpSponsorOnly(),
+		"sponsor_hint": "MCP 仅对爱发电赞助者开放：用本站账号连接，并在「设置」里绑定爱发电赞助订单号。",
 		"oauth": map[string]any{
 			"enabled":      mcpEnabled(),
 			"require_auth": mcpRequireAuth(),

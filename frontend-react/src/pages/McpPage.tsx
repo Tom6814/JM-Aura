@@ -45,6 +45,8 @@ interface McpInfo {
   server: { name: string; version: string }
   tools: McpToolItem[]
   limits: McpLimit[]
+  sponsor_only: boolean
+  sponsor_hint: string
   oauth: {
     enabled: boolean
     require_auth: boolean
@@ -77,6 +79,8 @@ function normalize(raw: unknown): McpInfo {
       token_endpoint: String(oauth.token_endpoint ?? ''),
       metadata: String(oauth.metadata ?? ''),
     },
+    sponsor_only: r.sponsor_only === true,
+    sponsor_hint: String(r.sponsor_hint ?? ''),
     tools: tools.map((t) => {
       const m = asRecord(t)
       return {
@@ -378,11 +382,22 @@ export default function McpPage() {
             {d.oauth.require_auth && (
               <Chip size="small" color="secondary" label="强制登录" />
             )}
+            {d.sponsor_only && (
+              <Chip size="small" color="warning" label="爱发电赞助者专享" />
+            )}
           </Stack>
           <Typography sx={{ lineHeight: 1.9, mb: 2 }}>
             这是给 AI 用的接口（Model Context Protocol）：接上之后，AI 能替你搜索作品、读简介与评论、
             逐页看漫画。下面这些填进客户端的 MCP 配置就能用。
           </Typography>
+
+          {d.sponsor_only && (
+            <Alert severity="warning" sx={{ mb: 2, lineHeight: 1.85 }}>
+              这个接口只对<Box component="span" sx={{ fontWeight: 700 }}>爱发电赞助者</Box>开放。
+              连接时要用本站账号，并先在站点「设置 → 爱发电赞助」里绑定赞助订单号；
+              否则会返回 403（不是地址填错，也不是密码错）。绑定一次永久有效。
+            </Alert>
+          )}
 
           <Typography variant="subtitle2" fontWeight={700} sx={{ mb: 1 }}>
             端点地址

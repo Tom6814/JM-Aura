@@ -296,6 +296,14 @@ func handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		oauthRenderLogin(w, http.StatusUnauthorized, p, err.Error(), r.Form.Get("username"))
 		return
 	}
+	// 账号对了但没绑定爱发电订单：在授权页就说清楚，不要发一个「能拿到但每次调用都被拒」
+	// 的令牌 —— 那种失败对用户几乎无法自查。
+	if mcpSponsorOnly() && !store.HasAfdianBinding(user) {
+		oauthRenderError(w, http.StatusForbidden, "需要爱发电赞助",
+			"MCP 是爱发电赞助者专享。请先用账号 "+user+" 登录站点，"+
+				"在「设置 → 爱发电赞助」里绑定你的赞助订单号，然后回到这里重新授权。")
+		return
+	}
 
 	// 手上正好有密码，顺手把上游会话补好，免得客户端刚授权就读不到收藏。
 	mcpEnsureJMCookies(ctx, mcpCaller{user: user}, r.Form.Get("password"))
@@ -434,6 +442,12 @@ func oauthTokenFromCredentials(w http.ResponseWriter, r *http.Request, ctx conte
 	user, _, err := mcpVerifyAuraAccount(ctx, id, secret)
 	if err != nil {
 		oauthTokenError(w, http.StatusUnauthorized, "invalid_client", err.Error())
+		return
+	}
+	// 与授权码流程同一道门禁：非赞助者不发令牌。
+	if mcpSponsorOnly() && !store.HasAfdianBinding(user) {
+		oauthTokenError(w, http.StatusForbidden, "access_denied",
+			"该账号不是爱发电赞助者：请先在站点「设置」里绑定赞助订单号")
 		return
 	}
 	// 与授权码流程一样，趁着有密码把上游会话补齐。
