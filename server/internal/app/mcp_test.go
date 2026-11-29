@@ -446,3 +446,105 @@ func TestMCPInfoShowsWriteWhenEnabled(t *testing.T) {
 		t.Error("写开关打开后清单里应有 post_comment")
 	}
 }
+
+// 路由层：GET/DELETE 必须由 handleMCP 回 405，而不是掉进 SPA 兜底变成 404。
+// 严格客户端会先用 GET 探活，404 会被判成「地址错了」。
+func TestMCPRouterNonPostIs405(t *testing.T) {
+	mux := NewRouter()
+	for _, m := range []string{http.MethodGet, http.MethodDelete, http.MethodPut} {
+		req := httptest.NewRequest(m, "/api/mcp", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s /api/mcp = %d, want 405", m, w.Code)
+		}
+		if got := w.Header().Get("Allow"); got != http.MethodPost {
+			t.Errorf("%s Allow = %q, want POST", m, got)
+		}
+	}
+}
+
+// POST 仍要正常到达 handler（确认不带方法前缀注册后没有被 SPA 抢走）。
+func TestMCPRouterPostReachesHandler(t *testing.T) {
+	mux := NewRouter()
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp", bytes.NewBufferString(body))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/mcp = %d, want 200", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+}
+
+// /.well-known/* 不能回 SPA 的 index.html：客户端拿到 200+HTML 会以为授权元数据存在却解析失败。
+func TestWellKnownNotServedAsSPA(t *testing.T) {
+	mux := NewRouter()
+	for _, p := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/mcp.json",
+	} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s = %d, want 404", p, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); strings.Contains(ct, "text/html") {
+			t.Errorf("%s 返回了 HTML（%s），会把客户端误导成有授权元数据", p, ct)
+		}
+	}
+}
+
+// 工具声明要给客户端足够信息：title 供人读、destructiveHint 必须显式 false（默认是 true）、
+// 需登录的工具要带 securitySchemes 才能被打上 Auth-required 徽章。
+func TestMCPToolAnnotationsAndSecuritySchemes(t *testing.T) {
+	var out map[string]any
+	w := mcpPost(t, `{"jsonrpc":"2.0","id":9,"method":"tools/list"}`, nil)
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	res, _ := out["result"].(map[string]any)
+	tools, _ := res["tools"].([]any)
+	if len(tools) == 0 {
+		t.Fatal("tools/list 为空")
+	}
+	authTools := 0
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		name := pyStr(tool["name"])
+		if pyStr(tool["title"]) == "" {
+			t.Errorf("%s 缺 title", name)
+		}
+		ann, _ := tool["annotations"].(map[string]any)
+		if ann == nil {
+			t.Errorf("%s 缺 annotations", name)
+			continue
+		}
+		if d, ok := ann["destructiveHint"]; !ok || d != false {
+			t.Errorf("%s 的 destructiveHint 必须是显式 false，实际 %v", name, d)
+		}
+		if _, ok := ann["readOnlyHint"]; !ok {
+			t.Errorf("%s 缺 readOnlyHint", name)
+		}
+		if _, ok := tool["securitySchemes"]; ok {
+			authTools++
+		}
+	}
+	// 收藏/历史至少两个工具需要登录；写开关开着时 post_comment 也算。
+	if authTools < 2 {
+		t.Errorf("声明 securitySchemes 的工具只有 %d 个，至少应有 2 个（收藏、历史）", authTools)
+	}
+	// 只读工具不该带 securitySchemes —— 免得客户端把公开数据也标成需要授权。
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		if pyStr(tool["name"]) == "search_comics" {
+			if _, ok := tool["securitySchemes"]; ok {
+				t.Error("search_comics 是匿名可用的，不该声明 securitySchemes")
+			}
+		}
+	}
+}

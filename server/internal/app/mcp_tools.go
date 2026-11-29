@@ -326,16 +326,31 @@ func mcpToolList() []map[string]any {
 		if t.Write && !write {
 			continue
 		}
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"name":        t.Name,
+			// title 是 2025-06-18 起给**人**看的短名，客户端（Gemini、Claude 桌面）
+			// 在工具列表里显示它而不是 name；缺了就只能露出 search_comics 这种下划线串。
+			"title":       t.Label,
 			"description": t.Description,
 			"inputSchema": t.InputSchema,
 			// 只读工具标记 readOnlyHint，客户端可据此决定是否免确认执行。
+			// destructiveHint 显式给 false：规范里它的**默认值是 true**，不写会被
+			// 客户端一律当成「可能删除数据」，发一条评论也弹危险确认。
+			// openWorldHint 给 true：这些工具都要实时访问外部漫画站，不是纯本地计算。
 			"annotations": map[string]any{
-				"readOnlyHint":  !t.Write,
-				"openWorldHint": false,
+				"readOnlyHint":    !t.Write,
+				"destructiveHint": false,
+				"openWorldHint":   true,
 			},
-		})
+		}
+		// 需要账号的工具声明认证方式（2025-06-18 的工具级 securitySchemes）。
+		// 客户端据此打「Auth-required」徽章；缺了就只能等调用失败才知道要登录。
+		if t.RequireAuth {
+			entry["securitySchemes"] = []map[string]any{
+				{"type": "http", "scheme": "basic"},
+			}
+		}
+		out = append(out, entry)
 	}
 	return out
 }

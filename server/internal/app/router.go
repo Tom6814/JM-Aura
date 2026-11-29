@@ -111,7 +111,16 @@ func NewRouter() *http.ServeMux {
 
 	// MCP 端点：只接受 POST（Streamable HTTP，无 SSE、无会话）。
 	// GET/DELETE 在 handler 内部回 405，这里不额外注册，避免被 SPA 兜底吞掉。
-	route(mux, http.MethodPost, "/api/mcp", handleMCP)
+	// MCP 端点必须**所有方法**都注册到 handleMCP。只注册 POST 时，GET/DELETE 会落到
+	// "/" 的 SPA 兜底变成 404 —— 而 MCP 规范要求「不提供 SSE 流」时明确回 405 + Allow: POST。
+	// 严格客户端（Gemini Dev Mode、部分 IDE 插件）会先用 GET 探活，404 会被判成
+	// 「地址写错」，直接连不上。方法判断交给 handleMCP 自己做。
+	// （不能写成无方法前缀的 "/api/mcp"：Go 的 mux 会判它与 "GET /" 优先级冲突而 panic。）
+	for _, m := range []string{
+		http.MethodPost, http.MethodGet, http.MethodDelete, http.MethodPut, http.MethodPatch,
+	} {
+		route(mux, m, "/api/mcp", handleMCP)
+	}
 	// 供前端「MCP 接口」页读取端点与工具清单（只读元信息，不含任何凭据）。
 	route(mux, http.MethodGet, "/api/mcp/info", handleMCPInfo)
 
@@ -144,6 +153,14 @@ func registerSPA(mux *http.ServeMux) {
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			httpDetail(w, http.StatusNotFound, "Not Found")
+			return
+		}
+		// /.well-known/* 是给机器看的协议元数据（RFC 8615），绝不能回 SPA 的 index.html：
+		// MCP 客户端会探测 oauth-protected-resource / oauth-authorization-server 来判断
+		// 是否需要授权，拿到 200 + HTML 会把「没有元数据」误读成「有元数据但解析不了」。
+		// 我们不支持 OAuth，明确回 404 JSON，客户端才会按「无需授权」继续匿名连接。
+		if strings.HasPrefix(r.URL.Path, "/.well-known/") {
+			httpDetail(w, http.StatusNotFound, "No such well-known resource")
 			return
 		}
 		p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
