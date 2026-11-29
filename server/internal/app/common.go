@@ -160,6 +160,13 @@ func plainSiteUserOf(r *http.Request) string {
 }
 
 func middlewareAllowPath(p string) bool {
+	// MCP 端点自己管身份（Basic 认证 / 站点 cookie），不能走站点中间件：
+	// 中间件会给每个没有 cookie 的请求分配一个新游客 id 并 onlineTouch，
+	// 而 MCP 客户端普遍不保存 cookie —— 每调一次工具就会多出一个「在线访客」，
+	// 站点的在线人数会被瞬间撑爆。这里直接放行，由 handleMCP 自行解析身份。
+	if p == "/api/mcp" {
+		return true
+	}
 	return !strings.HasPrefix(p, "/api/")
 }
 
@@ -397,6 +404,24 @@ func (l *rateLimiter) allow(key string, max int) bool {
 		l.sweepLocked(now)
 	}
 	return true
+}
+
+// exceeded 只读地判断某键在窗口内是否已达上限，不记账。
+//
+// 用于「先判断是否该拒绝、再决定要不要记一次」的场景（例如认证失败计数）：
+// 那种场景不能用 allow 兼任检查，否则每次被拒绝的请求本身也会消耗额度，
+// 正常用户会被自己的失败尝试永久锁死。
+func (l *rateLimiter) exceeded(key string, max int) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, t := range l.hits[key] {
+		if now.Sub(t) < l.window {
+			n++
+		}
+	}
+	return n >= max
 }
 
 // evictIfFull 表满时淘汰最老的键，保证限流表的大小始终有上界。

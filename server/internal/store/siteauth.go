@@ -4,6 +4,7 @@ import (
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
 	"os"
@@ -86,6 +87,49 @@ func IsAdmin(username string) bool {
 
 func hashPassword(password string, salt []byte) ([]byte, error) {
 	return pbkdf2.Key(sha256.New, password, salt, 200_000, 32)
+}
+
+// UserExists 报告站点账号是否存在。
+func UserExists(username string) bool {
+	u := NormUsername(username)
+	if u == "" {
+		return false
+	}
+	_, ok := loadUsers()[u]
+	return ok
+}
+
+// VerifyPassword 用与建号时相同的 pbkdf2 参数校验站点账号密码。
+//
+// 存在的意义：此前站点登录只把凭据交给上游 JM 验证，本地从不校验密码。
+// MCP 需要在「不访问上游」的前提下确认调用者确实是某个已存在的站点账号，
+// 否则持有任意一个上游账号的人就能顶替别人的站点账号（读收藏、发评论）。
+//
+// 比较用 subtle 常量时间，避免按字节提前返回泄露信息。
+func VerifyPassword(username, password string) bool {
+	u := NormUsername(username)
+	if u == "" || password == "" {
+		return false
+	}
+	info, _ := loadUsers()[u].(map[string]any)
+	if info == nil {
+		return false
+	}
+	saltB64, _ := info["salt_b64"].(string)
+	hashB64, _ := info["hash_b64"].(string)
+	salt, err := base64.StdEncoding.DecodeString(saltB64)
+	if err != nil || len(salt) == 0 {
+		return false
+	}
+	want, err := base64.StdEncoding.DecodeString(hashB64)
+	if err != nil || len(want) == 0 {
+		return false
+	}
+	got, err := hashPassword(password, salt)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
 func CreateUser(username, password string, admin bool) error {

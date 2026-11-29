@@ -1,0 +1,838 @@
+package app
+
+// MCP 工具定义与实现。
+//
+// 输出风格：一律返回**紧凑 JSON 文本**，字段名短、不夹带 raw。
+// 上游响应里那些 raw/badges/expinfo 对模型没有价值，却会成倍放大上下文与费用，
+// 所以每个工具都做一次显式投影，而不是把 provider 的结果直接序列化出去。
+//
+// 图片工具单独放在 mcp_image.go：它是唯一会产生「图像内容块」的工具，
+// 也是唯一需要解码 + 缩放（CPU 密集）的工具。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"jmaura/internal/provider"
+	"jmaura/internal/store"
+)
+
+// mcpTool 描述一个工具的元信息与执行体。
+type mcpTool struct {
+	Name        string
+	Description string
+	InputSchema map[string]any
+	// RequireAuth 为真时，匿名调用直接得到一条「怎么登录」的提示，
+	// 而不是一个看起来像上游故障的错误。
+	RequireAuth bool
+	// Write 为真时，只有 JM_AURA_MCP_WRITE 打开才会出现在 tools/list 里。
+	Write bool
+	Run   func(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error)
+}
+
+// —— 工具结果 ——
+
+type mcpContent struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+}
+
+type mcpToolResult struct {
+	Content []mcpContent `json:"content"`
+	IsError bool         `json:"isError,omitempty"`
+}
+
+// mcpJSONResult 把任意结构压成一段紧凑 JSON 文本内容。
+func mcpJSONResult(v any) mcpToolResult {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return mcpErrorResult("结果序列化失败: " + err.Error())
+	}
+	return mcpToolResult{Content: []mcpContent{{Type: "text", Text: string(b)}}}
+}
+
+func mcpErrorResult(msg string) mcpToolResult {
+	return mcpToolResult{IsError: true, Content: []mcpContent{{Type: "text", Text: msg}}}
+}
+
+// —— Schema 小工具 ——
+
+func mcpSchema(props map[string]any, required ...string) map[string]any {
+	s := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+func mcpProp(typ, desc string) map[string]any {
+	return map[string]any{"type": typ, "description": desc}
+}
+
+func mcpPropRange(typ, desc string, min, max int) map[string]any {
+	return map[string]any{"type": typ, "description": desc, "minimum": min, "maximum": max}
+}
+
+func mcpSourceProp() map[string]any {
+	return map[string]any{
+		"type":        "string",
+		"description": "内容源：jm（禁漫，默认）或 bika（哔咔）",
+		"enum":        []string{"jm", "bika"},
+	}
+}
+
+// mcpResolveSource 归一化 source 参数并确认该源已注册。
+func mcpResolveSource(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		s = string(provider.SourceJM)
+	}
+	if !provider.Has(s) {
+		return "", fmt.Errorf("不支持的内容源: %s", s)
+	}
+	return s, nil
+}
+
+// mcpBaseURL 还原外部可见的站点根地址，用于把相对路径变成可点击的绝对链接。
+func mcpBaseURL(r *http.Request) string {
+	scheme := "http"
+	if xf := strings.TrimSpace(strings.ToLower(r.Header.Get("X-Forwarded-Proto"))); xf != "" {
+		scheme = xf
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	host := r.Host
+	if host == "" {
+		return ""
+	}
+	return scheme + "://" + host
+}
+
+// —— 投影：把 provider 的结构压成模型友好的形状 ——
+
+func mcpCoverURL(r *http.Request, raw *string) string {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return ""
+	}
+	// 封面同样走上游图床，直链多半被 referer 拦；用站内代理并顺手要个 360px 宽的小图。
+	return mcpBaseURL(r) + "/api/image-proxy?url=" + url.QueryEscape(*raw) + "&w=360"
+}
+
+func mcpSummaryItem(r *http.Request, it v2ComicSummary, rank int) map[string]any {
+	m := map[string]any{
+		"comic_id": it.ComicID,
+		"title":    it.Title,
+	}
+	if it.Author != nil && strings.TrimSpace(*it.Author) != "" {
+		m["author"] = *it.Author
+	}
+	if len(it.Tags) > 0 {
+		m["tags"] = it.Tags
+	}
+	if c := mcpCoverURL(r, it.CoverURL); c != "" {
+		m["cover_url"] = c
+	}
+	if it.Views != nil {
+		m["views"] = *it.Views
+	}
+	if it.Likes != nil {
+		m["likes"] = *it.Likes
+	}
+	if rank > 0 {
+		m["rank"] = rank
+	}
+	m["source"] = it.Source
+	return m
+}
+
+// mcpMaskItems 套用该访客的内容屏蔽规则。
+//
+// 必须**新建切片**：provider 的结果可能是缓存里的共享切片，原地压缩会把缓存改坏
+// （v2MaskList 用 items[:0] 是安全的，因为它是那次请求独占的切片；这里未必）。
+func mcpMaskItems(caller mcpCaller, source string, out any) []v2ComicSummary {
+	items, ok := out.([]v2ComicSummary)
+	if !ok {
+		return nil
+	}
+	visitor := caller.user
+	if visitor == "" {
+		visitor = "anon"
+	}
+	rules := maskRulesFor(visitor, source)
+	if !rules.active() {
+		return items
+	}
+	kept := make([]v2ComicSummary, 0, len(items))
+	for _, it := range items {
+		if rules.reason(it) == "" {
+			kept = append(kept, it)
+		}
+	}
+	return kept
+}
+
+func mcpSummaries(r *http.Request, caller mcpCaller, source string, out any, ranked bool) map[string]any {
+	items := mcpMaskItems(caller, source, out)
+	list := make([]map[string]any, 0, len(items))
+	for i, it := range items {
+		rank := 0
+		if ranked {
+			rank = i + 1
+		}
+		list = append(list, mcpSummaryItem(r, it, rank))
+	}
+	return map[string]any{"source": source, "count": len(list), "items": list}
+}
+
+// —— 工具清单 ——
+
+func mcpToolDefs() []mcpTool {
+	tools := []mcpTool{
+		{
+			Name: "search_comics",
+			Description: "按关键词搜索漫画（标题/作者/标签）。返回作品 id、标题、作者、标签、封面。" +
+				"先用它找到 comic_id，再用 get_comic 看详情。",
+			InputSchema: mcpSchema(map[string]any{
+				"keyword": mcpProp("string", "搜索关键词"),
+				"page":    mcpPropRange("integer", "页码，从 1 开始", 1, 100),
+				"source":  mcpSourceProp(),
+			}, "keyword"),
+			Run: mcpToolSearch,
+		},
+		{
+			Name: "get_comic",
+			Description: "读取一部作品的详情：标题、作者、简介、标签、完整章节表（含每话的 chapter_id）。" +
+				"章节表是后续取图的入口。",
+			InputSchema: mcpSchema(map[string]any{
+				"comic_id": mcpProp("string", "作品 id（来自 search_comics 或 get_leaderboard）"),
+				"source":   mcpSourceProp(),
+			}, "comic_id"),
+			Run: mcpToolComic,
+		},
+		{
+			Name: "get_chapter_pages",
+			Description: "列出某一话的页码清单（只有文字，不含图片）。返回总页数与每页的序号、文件名、可直接打开的图片地址。" +
+				"看画面请用 get_chapter_page_image 逐页取图 —— 一章常有 80~130 页，不要一次性拉全。",
+			InputSchema: mcpSchema(map[string]any{
+				"chapter_id": mcpProp("string", "章节 id（来自 get_comic 的 chapters[].id）"),
+				"source":     mcpSourceProp(),
+			}, "chapter_id"),
+			Run: mcpToolChapterPages,
+		},
+		{
+			Name: "get_chapter_page_image",
+			Description: "取某一话的第 N 页，作为图像返回（可被直接观看），同时给出该页的图片地址。" +
+				"一次只返回一页；想连看多页就多调几次。",
+			InputSchema: mcpSchema(map[string]any{
+				"chapter_id": mcpProp("string", "章节 id"),
+				"page":       mcpPropRange("integer", "第几页，从 1 开始", 1, 5000),
+				"width":      mcpPropRange("integer", "返回图片宽度（像素），默认 720。越大越清晰、上下文开销也越大", 320, 1200),
+				"source":     mcpSourceProp(),
+			}, "chapter_id", "page"),
+			Run: mcpToolChapterImage,
+		},
+		{
+			Name: "get_comments",
+			Description: "读取一部作品的评论区（分页）。返回评论 id、昵称、正文、点赞数、时间。",
+			InputSchema: mcpSchema(map[string]any{
+				"comic_id": mcpProp("string", "作品 id"),
+				"page":     mcpPropRange("integer", "页码，从 1 开始", 1, 200),
+				"source":   mcpSourceProp(),
+			}, "comic_id"),
+			Run: mcpToolComments,
+		},
+		{
+			Name: "get_leaderboard",
+			Description: "读取榜单。jm 支持分类 + 排序 + 分页；bika 是「时间段 × 浏览榜」。返回带名次的作品列表。",
+			InputSchema: mcpSchema(map[string]any{
+				"source":   mcpSourceProp(),
+				"category": mcpProp("string", "jm：分类 id（默认 0=全部）；bika：榜单类型（目前只有 VC=浏览榜）"),
+				"sort":     mcpProp("string", "jm 排序：tf（今日热门）、mv（最多浏览）、mr（最新）、mp（最多图片）"),
+				"tag":      mcpProp("string", "jm 标签过滤"),
+				"period":   mcpProp("string", "bika 时间段：H24（24小时）、D7（7天）、D30（30天）"),
+				"page":     mcpPropRange("integer", "页码，从 1 开始", 1, 100),
+			}),
+			Run: mcpToolLeaderboard,
+		},
+		{
+			Name: "get_random",
+			Description: "随机取一批作品（各源固定 10 本），适合「随便看看」或给用户推荐。",
+			InputSchema: mcpSchema(map[string]any{"source": mcpSourceProp()}),
+			Run:         mcpToolRandom,
+		},
+		{
+			Name:        "get_my_favorites",
+			Description: "读取当前登录账号的云端收藏（分页）。需要登录。",
+			InputSchema: mcpSchema(map[string]any{
+				"source": mcpSourceProp(),
+				"page":   mcpPropRange("integer", "页码，从 1 开始", 1, 200),
+			}),
+			RequireAuth: true,
+			Run:         mcpToolFavorites,
+		},
+		{
+			Name:        "get_my_history",
+			Description: "读取当前登录账号在本站的阅读历史（最近优先）。需要登录。",
+			InputSchema: mcpSchema(map[string]any{
+				"limit": mcpPropRange("integer", "返回条数，默认 20", 1, 100),
+			}),
+			RequireAuth: true,
+			Run:         mcpToolHistory,
+		},
+		{
+			Name: "post_comment",
+			Description: "以当前登录账号的身份，在某个作品下发一条评论。这是不可撤销的公开操作：" +
+				"评论会立即出现在站点评论区，且无法通过本接口删除。发之前请向用户确认内容。",
+			InputSchema: mcpSchema(map[string]any{
+				"comic_id": mcpProp("string", "作品 id"),
+				"content":  mcpProp("string", "评论正文"),
+				"reply_to": mcpProp("string", "可选：回复某条评论的 id"),
+				"source":   mcpSourceProp(),
+			}, "comic_id", "content"),
+			RequireAuth: true,
+			Write:       true,
+			Run:         mcpToolPostComment,
+		},
+	}
+	return tools
+}
+
+// mcpToolList 返回 tools/list 的内容。写工具在开关关闭时直接不出现。
+func mcpToolList() []map[string]any {
+	write := mcpWriteEnabled()
+	out := []map[string]any{}
+	for _, t := range mcpToolDefs() {
+		if t.Write && !write {
+			continue
+		}
+		out = append(out, map[string]any{
+			"name":        t.Name,
+			"description": t.Description,
+			"inputSchema": t.InputSchema,
+			// 只读工具标记 readOnlyHint，客户端可据此决定是否免确认执行。
+			"annotations": map[string]any{
+				"readOnlyHint": !t.Write,
+				"openWorldHint": false,
+			},
+		})
+	}
+	return out
+}
+
+func mcpFindTool(name string) *mcpTool {
+	write := mcpWriteEnabled()
+	for _, t := range mcpToolDefs() {
+		if t.Name != name {
+			continue
+		}
+		if t.Write && !write {
+			return nil // 关闭时连「存在」都不承认
+		}
+		copied := t
+		return &copied
+	}
+	return nil
+}
+
+// mcpToolCall 处理 tools/call。
+func mcpToolCall(ctx context.Context, caller mcpCaller, r *http.Request, params json.RawMessage) (any, *mcpRPCError) {
+	var p struct {
+		Name      string  `json:"name"`
+		Arguments mcpArgs `json:"arguments"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &mcpRPCError{Code: mcpCodeInvalidParams, Message: "tools/call 参数格式错误"}
+	}
+	tool := mcpFindTool(strings.TrimSpace(p.Name))
+	if tool == nil {
+		return nil, &mcpRPCError{Code: mcpCodeInvalidParams, Message: "未知或未启用的工具: " + p.Name}
+	}
+	if tool.RequireAuth && !caller.loggedIn() {
+		return mcpErrorResult("该工具需要登录。请在请求头带上 Authorization: Basic base64(账号:密码)，" +
+			"或直接带上站点 cookie jm_aura_sid。匿名只能读取公开内容。"), nil
+	}
+	// 工具执行失败一律走 isError（模型可读、可自我修正），不用 JSON-RPC error：
+	// 后者在多数客户端里会被当成「连接/协议故障」直接中断对话。
+	res, err := tool.Run(ctx, caller, r, p.Arguments)
+	if err != nil {
+		return mcpErrorResult(err.Error()), nil
+	}
+	return res, nil
+}
+
+// —— 各工具实现 ——
+
+func mcpProvider(source string) (provider.Provider, error) {
+	p, err := provider.For(source)
+	if err != nil {
+		return nil, fmt.Errorf("不支持的内容源: %s", source)
+	}
+	return p, nil
+}
+
+func mcpToolSearch(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	kw := args.str("keyword")
+	if kw == "" {
+		return mcpToolResult{}, fmt.Errorf("keyword 不能为空")
+	}
+	page := mcpClamp(args.intOr("page", 1), 1, 100)
+	p, err := mcpProvider(source)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	out, err := p.Search(ctx, caller.identityFor(source), kw, page)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	res := mcpSummaries(r, caller, source, out, false)
+	res["keyword"] = kw
+	res["page"] = page
+	return mcpJSONResult(res), nil
+}
+
+func mcpToolComic(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	id := args.str("comic_id")
+	if id == "" {
+		return mcpToolResult{}, fmt.Errorf("comic_id 不能为空")
+	}
+	p, err := mcpProvider(source)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	out, err := p.ComicDetail(ctx, caller.identityFor(source), id)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	detail, ok := out.(v2ComicDetail)
+	if !ok {
+		return mcpToolResult{}, fmt.Errorf("详情格式异常")
+	}
+
+	// 命中内容屏蔽规则时，只回「被屏蔽」与原因，不把标题/简介/章节表带出去，
+	// 与前端详情页的遮挡行为保持一致。
+	visitor := caller.user
+	if visitor == "" {
+		visitor = "anon"
+	}
+	rules := maskRulesFor(visitor, source)
+	if rules.active() {
+		if reason := rules.reason(v2ComicSummary{
+			ComicID: detail.ComicID, Title: detail.Title, Author: detail.Author, Tags: detail.Tags,
+		}); reason != "" {
+			return mcpJSONResult(map[string]any{
+				"source": source, "comic_id": detail.ComicID,
+				"masked": true, "masked_reason": reason,
+			}), nil
+		}
+	}
+
+	m := map[string]any{
+		"source":        source,
+		"comic_id":      detail.ComicID,
+		"title":         detail.Title,
+		"is_favorite":   detail.IsFavorite,
+		"chapter_count": len(detail.Chapters),
+	}
+	if detail.Author != nil {
+		m["author"] = *detail.Author
+	}
+	if detail.Description != nil {
+		m["description"] = mcpTruncate(*detail.Description, 4000)
+	}
+	if len(detail.Tags) > 0 {
+		m["tags"] = detail.Tags
+	}
+	if c := mcpCoverURL(r, detail.CoverURL); c != "" {
+		m["cover_url"] = c
+	}
+	chapters := make([]map[string]any, 0, len(detail.Chapters))
+	for _, ch := range detail.Chapters {
+		chapters = append(chapters, map[string]any{
+			"chapter_id": ch.ID,
+			"title":      ch.Title,
+			"order":      ch.Order,
+		})
+	}
+	m["chapters"] = chapters
+	return mcpJSONResult(m), nil
+}
+
+func mcpToolChapterPages(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	id := args.str("chapter_id")
+	if id == "" {
+		return mcpToolResult{}, fmt.Errorf("chapter_id 不能为空")
+	}
+	detail, err := mcpChapterDetail(ctx, caller, source, id)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	pages := make([]map[string]any, 0, len(detail.Images))
+	for i, img := range detail.Images {
+		item := map[string]any{"page": i + 1, "name": img.Name}
+		if u := mcpPageURL(r, source, detail, i); u != "" {
+			item["url"] = u
+		}
+		pages = append(pages, item)
+	}
+	res := map[string]any{
+		"source":     source,
+		"chapter_id": id,
+		"count":      len(pages),
+		"pages":      pages,
+		"hint":       "取画面请用 get_chapter_page_image（一次一页）。",
+	}
+	if detail.Title != nil {
+		res["title"] = *detail.Title
+	}
+	return mcpJSONResult(res), nil
+}
+
+func mcpToolChapterImage(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	id := args.str("chapter_id")
+	if id == "" {
+		return mcpToolResult{}, fmt.Errorf("chapter_id 不能为空")
+	}
+	page := args.intOr("page", 0)
+	if page < 1 {
+		return mcpToolResult{}, fmt.Errorf("page 必须从 1 开始")
+	}
+	width := mcpClamp(args.intOr("width", mcpImageDefaultWidth), mcpImageMinWidth, mcpImageMaxWidth)
+
+	if !mcpImageLimiter.allow(remoteAddrKey(r), 30) {
+		return mcpToolResult{}, fmt.Errorf("取图过于频繁，请稍后再试")
+	}
+
+	data, mime, err := mcpChapterPageImage(ctx, caller, source, id, page, width)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+
+	// 「两者都给」：图像内容块供模型观看，同时给出可点击的地址供人或别的工具使用。
+	content := []mcpContent{}
+	text := fmt.Sprintf(`{"source":"%s","chapter_id":"%s","page":%d,"width":%d,"mime":"%s","bytes":%d}`,
+		source, id, page, width, mime, len(data))
+	if u := mcpChapterPageURL(r, caller, source, id, page); u != "" {
+		var payload map[string]any
+		if json.Unmarshal([]byte(text), &payload) == nil {
+			payload["url"] = u
+			if b, merr := json.Marshal(payload); merr == nil {
+				text = string(b)
+			}
+		}
+	}
+	content = append(content, mcpContent{Type: "text", Text: text})
+	content = append(content, mcpContent{
+		Type:     "image",
+		Data:     mcpBase64(data),
+		MimeType: mime,
+	})
+	return mcpToolResult{Content: content}, nil
+}
+
+func mcpToolComments(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	id := args.str("comic_id")
+	if id == "" {
+		return mcpToolResult{}, fmt.Errorf("comic_id 不能为空")
+	}
+	page := mcpClamp(args.intOr("page", 1), 1, 200)
+	identity := caller.identityFor(source)
+
+	var payload any
+	if source == string(provider.SourceBika) {
+		data, berr := bikaComments(ctx, identity, id, page)
+		if berr != nil {
+			return mcpToolResult{}, berr
+		}
+		payload = data
+	} else {
+		q := url.Values{}
+		q.Set("mode", "manhua")
+		q.Set("aid", id)
+		q.Set("page", strconv.Itoa(page))
+		ctx2, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, aerr := apiClient().APIGet(ctx2, "/forum", q, store.LoadCookies(identity))
+		if aerr != nil {
+			return mcpToolResult{}, aerr
+		}
+		payload = sanitizeCommentPayload(decodeAny(res.Data))
+	}
+
+	comments := mcpProjectComments(payload)
+	return mcpJSONResult(map[string]any{
+		"source":   source,
+		"comic_id": id,
+		"page":     page,
+		"count":    len(comments),
+		"comments": comments,
+	}), nil
+}
+
+func mcpToolLeaderboard(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	p, err := mcpProvider(source)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	q := provider.LeaderboardQuery{
+		Category: args.str("category"),
+		Sort:     args.str("sort"),
+		Tag:      args.str("tag"),
+		Period:   args.str("period"),
+		Page:     mcpClamp(args.intOr("page", 1), 1, 100),
+	}
+	out, err := p.Leaderboard(ctx, caller.identityFor(source), q)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	res := mcpSummaries(r, caller, source, out, true)
+	res["category"] = q.Category
+	if q.Sort != "" {
+		res["sort"] = q.Sort
+	}
+	if q.Period != "" {
+		res["period"] = q.Period
+	}
+	res["page"] = q.Page
+	return mcpJSONResult(res), nil
+}
+
+func mcpToolRandom(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	p, err := mcpProvider(source)
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	out, err := p.Random(ctx, caller.identityFor(source))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	return mcpJSONResult(mcpSummaries(r, caller, source, out, false)), nil
+}
+
+func mcpToolFavorites(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	page := mcpClamp(args.intOr("page", 1), 1, 200)
+	identity := caller.identityFor(source)
+
+	if source == string(provider.SourceBika) {
+		data, berr := bikaFavoriteList(ctx, identity, page)
+		if berr != nil {
+			return mcpToolResult{}, berr
+		}
+		return mcpJSONResult(mcpProjectPage(r, caller, source, data)), nil
+	}
+
+	if len(store.LoadCookies(identity)) == 0 {
+		return mcpToolResult{}, fmt.Errorf("当前账号还没有可用的 JM 登录态，请用 Basic 认证重新提供账号密码以刷新")
+	}
+	ctx2, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, aerr := apiClient().APIGet(ctx2, "/favorite", favoriteQuery(page, "0"), store.LoadCookies(identity))
+	if aerr != nil {
+		return mcpToolResult{}, aerr
+	}
+	data := adaptFavorites(decodeAny(res.Data))
+	items := []v2ComicSummary{}
+	if content, okc := data["content"].([]map[string]any); okc {
+		for _, it := range content {
+			if pyStr(it["album_id"]) == "" {
+				continue
+			}
+			items = append(items, v2SummaryFromAdapt(it, false))
+		}
+	}
+	filtered := mcpMaskItems(caller, source, items)
+	list := make([]map[string]any, 0, len(filtered))
+	for _, it := range filtered {
+		list = append(list, mcpSummaryItem(r, it, 0))
+	}
+	return mcpJSONResult(map[string]any{
+		"source": source, "page": page, "count": len(list), "items": list,
+	}), nil
+}
+
+func mcpToolHistory(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	limit := mcpClamp(args.intOr("limit", 20), 1, 100)
+	raw := store.AuraListHistory(caller.user, limit)
+	items := make([]map[string]any, 0, len(raw))
+	for _, it := range raw {
+		m := map[string]any{}
+		for _, k := range []string{"photo_id", "title", "album_title", "source", "type", "page_index", "timestamp"} {
+			if v, ok := it[k]; ok {
+				m[k] = v
+			}
+		}
+		items = append(items, m)
+	}
+	return mcpJSONResult(map[string]any{
+		"user": caller.user, "count": len(items), "items": items,
+	}), nil
+}
+
+func mcpToolPostComment(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
+	source, err := mcpResolveSource(args.str("source"))
+	if err != nil {
+		return mcpToolResult{}, err
+	}
+	id := args.str("comic_id")
+	content := strings.TrimSpace(args.str("content"))
+	if id == "" || content == "" {
+		return mcpToolResult{}, fmt.Errorf("comic_id 与 content 都不能为空")
+	}
+	if n := len([]rune(content)); n > 500 {
+		return mcpToolResult{}, fmt.Errorf("评论过长（%d 字），上限 500 字", n)
+	}
+	if !mcpCommentLimiter.allow("user:"+caller.user, 3) {
+		return mcpToolResult{}, fmt.Errorf("发评论过于频繁（10 分钟最多 3 条），请稍后再试")
+	}
+	replyTo := args.str("reply_to")
+	identity := caller.identityFor(source)
+
+	var err2 error
+	if source == string(provider.SourceBika) {
+		_, err2 = bikaSendComment(ctx, identity, id, content, replyTo)
+	} else {
+		form := url.Values{}
+		form.Set("comment", content)
+		form.Set("aid", id)
+		if replyTo != "" {
+			form.Set("comment_id", replyTo)
+		}
+		ctx2, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		_, err2 = apiClient().APIPost(ctx2, "/comment", form, store.LoadCookies(identity))
+	}
+
+	// 审计：发评论是不可撤销的公开动作，必须留下「谁、在哪、什么时候、结果如何」。
+	mcpAudit("post_comment user=%s source=%s comic=%s reply=%s chars=%d err=%v",
+		caller.user, source, id, replyTo, len([]rune(content)), err2)
+	if err2 != nil {
+		return mcpToolResult{}, fmt.Errorf("发送失败: %v", apiErrMsg(err2))
+	}
+	return mcpJSONResult(map[string]any{
+		"ok": true, "source": source, "comic_id": id, "chars": len([]rune(content)),
+		"note": "评论已发送并公开可见。",
+	}), nil
+}
+
+// —— 投影辅助 ——
+
+// mcpProjectComments 把上游评论压成 {cid, nickname, content, likes, time, reply_to}。
+// 上游每条评论有十几个字段（徽章、等级、经验、头像路径……），对模型全是噪音。
+func mcpProjectComments(payload any) []map[string]any {
+	out := []map[string]any{}
+	root, _ := payload.(map[string]any)
+	if root == nil {
+		return out
+	}
+	// JM 的接口把评论放在 data.list；bika 的既有适配层直接给 list。
+	listOwner := root
+	if inner, ok := root["data"].(map[string]any); ok {
+		listOwner = inner
+	}
+	list, _ := listOwner["list"].([]any)
+	for _, v := range list {
+		item, _ := v.(map[string]any)
+		if item == nil {
+			continue
+		}
+		m := map[string]any{
+			"cid":      pyStr(item["CID"]),
+			"nickname": firstNonEmpty(pyStr(item["nickname"]), pyStr(item["name"])),
+			"content":  mcpTruncate(pyStr(item["content"]), 1000),
+		}
+		if lk := pyStr(item["likes"]); lk != "" && lk != "0" {
+			m["likes"] = lk
+		}
+		if t := pyStr(item["addtime"]); t != "" {
+			m["time"] = t
+		}
+		if p := pyStr(item["parent_CID"]); p != "" && p != "0" {
+			m["reply_to"] = p
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// mcpProjectPage 处理「{items, folders, pages}」这类分页结果。
+func mcpProjectPage(r *http.Request, caller mcpCaller, source string, data any) map[string]any {
+	m, _ := data.(map[string]any)
+	items, _ := m["items"].([]v2ComicSummary)
+	filtered := mcpMaskItems(caller, source, items)
+	list := make([]map[string]any, 0, len(filtered))
+	for _, it := range filtered {
+		list = append(list, mcpSummaryItem(r, it, 0))
+	}
+	out := map[string]any{"source": source, "count": len(list), "items": list}
+	if p, ok := m["pages"]; ok {
+		out["pages"] = p
+	}
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// mcpTruncate 按「字符」截断（不是字节），避免把中文切成乱码。
+func mcpTruncate(s string, max int) string {
+	rs := []rune(s)
+	if len(rs) <= max {
+		return s
+	}
+	return string(rs[:max]) + "…"
+}
+
+func mcpClamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

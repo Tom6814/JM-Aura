@@ -258,17 +258,30 @@ func fetchJmChapter(ctx context.Context, ck map[string]string, photoID string) (
 	dom := pd.DataOriginalDomain
 	// JM /chapter API 常不返回 scramble_id / data_original_domain，
 	// 需回退 /chapter_view_template 提取（对齐 legacy handleChapter 与 Python 官方实现）。
+	// 先看缓存：那个页面带时间戳参数（v=ts），每次都是新 URL、不可缓存，实测 0.6~1 秒；
+	// 而提取出的 scramble_id 是算法常量、domain 只是优先域名提示（取图失败会自动换镜像），
+	// 所以同一话没有必要反复抓。
 	if sc == "" || sc == "0" || dom == nil || dom == "" {
-		if tpl, terr := apiClient().ChapterViewTemplate(ctx, photoID, ck); terr == nil {
-			tplInfo := parseChapterViewTemplate(string(tpl))
-			if (sc == "" || sc == "0") && tplInfo["scramble_id"] != nil {
-				if s, ok := tplInfo["scramble_id"].(string); ok && s != "" && s != "0" {
-					sc = s
+		cached, hit := chapterViewGet(photoID)
+		if !hit {
+			if tpl, terr := apiClient().ChapterViewTemplate(ctx, photoID, ck); terr == nil {
+				tplInfo := parseChapterViewTemplate(string(tpl))
+				cached = chapterViewEntry{
+					scramble: pyStr(tplInfo["scramble_id"]),
+					domain:   tplInfo["data_original_domain"],
+				}
+				// 只在真的提取到东西时才缓存：空结果缓存两小时会让这一话
+				// 在两小时内都拿不到 scramble_id（取图会得到乱图）。
+				if (cached.scramble != "" && cached.scramble != "0") || cached.domain != nil {
+					chapterViewPut(photoID, cached.scramble, cached.domain)
 				}
 			}
-			if (dom == nil || dom == "") && tplInfo["data_original_domain"] != nil {
-				dom = tplInfo["data_original_domain"]
-			}
+		}
+		if (sc == "" || sc == "0") && cached.scramble != "" && cached.scramble != "0" {
+			sc = cached.scramble
+		}
+		if (dom == nil || dom == "") && cached.domain != nil && cached.domain != "" {
+			dom = cached.domain
 		}
 	}
 	if sc == "" || sc == "0" {

@@ -1,0 +1,425 @@
+package app
+
+// MCP（Model Context Protocol）支持层。
+//
+// 设计约束（2026-11-29 与用户对齐）：
+//   - 传输走 Streamable HTTP，单端点、只回 application/json，不分配 Mcp-Session-Id，
+//     服务端完全无状态 —— 重启不掉线，也没有会话表需要清理。
+//   - 不引第三方 SDK：这里只需要 initialize / tools/list / tools/call / ping 四个方法，
+//     手写分发比拉一串依赖更符合「无 cgo、低占用」的项目底线。
+//   - 匿名可读；需要账号的数据（收藏/历史/发评论）靠 Basic 认证或站点会话 cookie 升级，
+//     不引入令牌表、授权页等任何新存储。
+//   - 本文件只负责协议与身份；工具实现在 mcp_tools.go，图片链路在 mcp_image.go。
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"jmaura/internal/jm"
+	"jmaura/internal/store"
+)
+
+const (
+	// mcpProtocolVersion 是我们实现的最新协议版本；更老的客户端版本也能协商成功。
+	mcpProtocolVersion = "2025-06-18"
+	mcpProtocolLegacy  = "2025-03-26"
+	mcpProtocolOldest  = "2024-11-05"
+
+	// mcpMaxBodyBytes 是请求体上限。MCP 的入参只有短文本与 id，64KB 绰绰有余；
+	// 真正的大对象（图片）只出现在**响应**里，不受此限。
+	mcpMaxBodyBytes = 64 << 10
+
+	mcpServerName    = "jm-aura"
+	mcpServerVersion = "1.0.0"
+
+	// mcpAnonIdentity 是匿名调用的固定隔离键。
+	// 不能用 Wrap 给每次请求新生成的游客 id（g:xxxx）：那样每一轮对话都是新身份，
+	// 上游缓存键被打散、命中率归零，等于把每个 AI 都当成新访客。
+	mcpAnonIdentity = "mcp:anon"
+)
+
+var (
+	// 全局限流：120 次/分钟/IP。MCP 客户端一轮对话通常只有个位数调用。
+	mcpLimiter = newRateLimiter(time.Minute)
+	// 图片单独限流：解码 + 缩放是 CPU 密集操作，不跟文本请求共享额度。
+	mcpImageLimiter = newRateLimiter(time.Minute)
+	// 发评论限流：10 分钟 3 条。写操作对外公开可见，额度必须小。
+	mcpCommentLimiter = newRateLimiter(10 * time.Minute)
+	// Basic 认证失败限流：防在线爆破。按 IP 计，5 分钟内 10 次失败即拒绝。
+	mcpBasicFailLimiter = newRateLimiter(5 * time.Minute)
+)
+
+// mcpEnabled 报告 MCP 端点是否开放。默认开启，显式设为 0/false/off 才关闭。
+func mcpEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("JM_AURA_MCP_ENABLE"))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
+// mcpWriteEnabled 报告是否开放写操作（发评论）。默认关闭。
+//
+// 关闭时发评论工具**不会出现在 tools/list 里** —— 模型压根不知道它存在，
+// 比「列出来但一调就报错」干净：既不会诱导 AI 尝试，也不占上下文。
+func mcpWriteEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("JM_AURA_MCP_WRITE"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// —— JSON-RPC 2.0 信封 ——
+
+type mcpRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type mcpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+type mcpResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *mcpRPCError    `json:"error,omitempty"`
+}
+
+// JSON-RPC 标准错误码
+const (
+	mcpCodeParse          = -32700
+	mcpCodeInvalidRequest = -32600
+	mcpCodeMethodNotFound = -32601
+	mcpCodeInvalidParams  = -32602
+	mcpCodeInternal       = -32603
+)
+
+// —— 调用者身份 ——
+
+// mcpCaller 是一次 MCP 调用的身份。user 为空表示匿名。
+//
+// 之所以存 user 而不是直接存 identity：identity 是「站点账号 + 源 + 上游账号」三段拼出来的，
+// 换源就变；而工具需要按每次调用的 source 现算，不能提前固定成 jm 的那一份。
+type mcpCaller struct {
+	user string
+}
+
+func (c mcpCaller) loggedIn() bool { return c.user != "" }
+
+// identityFor 返回该调用者在指定源下的上游隔离键，语义与 effIdentityFor 完全一致。
+func (c mcpCaller) identityFor(source string) string {
+	if c.user == "" {
+		return mcpAnonIdentity
+	}
+	if active := activeUserForSource(c.user, source); active != "" {
+		return c.user + "#" + source + "#" + active
+	}
+	return c.user
+}
+
+var errMCPBadCredentials = errors.New("账号或密码不正确")
+
+// mcpCredEntry 缓存「密码正确」这一结论，避免每个请求都跑一次 200k 轮 pbkdf2。
+type mcpCredEntry struct {
+	user    string
+	expires time.Time
+}
+
+var (
+	mcpCredMu    sync.Mutex
+	mcpCredCache = map[string]mcpCredEntry{} // key: sha256(user\x00pass)，最多 128 条
+)
+
+const (
+	mcpCredTTL      = 10 * time.Minute
+	mcpCredMaxItems = 128
+)
+
+func mcpCredKey(user, pass string) string {
+	h := sha256.New()
+	h.Write([]byte(user))
+	h.Write([]byte{0})
+	h.Write([]byte(pass))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// mcpCallerOf 解析请求身份。返回错误时调用方应回 401，**不能静默降级成匿名**：
+// 否则密码输错的客户端会以为自己以账号身份在操作，收藏、发评论全部落到匿名上。
+func mcpCallerOf(ctx context.Context, r *http.Request) (mcpCaller, error) {
+	// 1) 站点会话 cookie：浏览器里登录过就能直接复用，无需再传密码。
+	if ck, err := r.Cookie(store.SessionCookieName); err == nil {
+		if u := store.GetSessionUser(ck.Value); u != "" {
+			return mcpCaller{user: u}, nil
+		}
+	}
+	// 2) Authorization: Basic —— 主流 MCP 客户端都能发自定义头，这是最通用的方式。
+	if user, pass, ok := r.BasicAuth(); ok {
+		return mcpBasicLogin(ctx, user, pass)
+	}
+	return mcpCaller{}, nil
+}
+
+// mcpBasicLogin 用 Aura 账号（等同于站点登录用的那套凭据）认证一次。
+//
+// 关键点：账号**已存在**时必须本地校验密码，绝不能因为拿到了某个上游账号就直接绑定，
+// 否则任何持有任意 JM 账号的人都能顶替别人的站点账号读收藏与历史。
+func mcpBasicLogin(ctx context.Context, user, pass string) (mcpCaller, error) {
+	u := store.NormUsername(user)
+	if u == "" || pass == "" {
+		return mcpCaller{}, errMCPBadCredentials
+	}
+	ip := remoteAddrKeyHint(ctx)
+	key := mcpCredKey(u, pass)
+
+	mcpCredMu.Lock()
+	if e, ok := mcpCredCache[key]; ok && time.Now().Before(e.expires) {
+		mcpCredMu.Unlock()
+		return mcpCaller{user: e.user}, nil
+	}
+	mcpCredMu.Unlock()
+
+	// 先只读判断是否已被锁，再决定要不要记一次失败：
+	// 用 allow 兼任检查会让每次被拒的请求也消耗额度，正常用户会被自己的失败尝试永久锁死。
+	if mcpBasicFailLimiter.exceeded("fail:"+ip, 10) {
+		return mcpCaller{}, errors.New("认证失败次数过多，请稍后再试")
+	}
+
+	if store.UserExists(u) {
+		if !store.VerifyPassword(u, pass) {
+			mcpBasicFailLimiter.allow("fail:"+ip, 10)
+			return mcpCaller{}, errMCPBadCredentials
+		}
+	} else {
+		// 新账号：与站点登录一致 —— 先让上游验证一次，成功了才建档。
+		lr, _, _, lerr := jm.NewClient().Login(ctx, u, pass)
+		if lerr != nil || lr == nil {
+			mcpBasicFailLimiter.allow("fail:"+ip, 10)
+			return mcpCaller{}, errMCPBadCredentials
+		}
+		_ = store.CreateUser(u, pass, false)
+		_ = store.CredSet(u, u, pass)
+	}
+
+	caller := mcpCaller{user: u}
+	// 上游 cookie 可能不存在或已过期：手上有密码就顺手补一次，避免「登录了但读不到收藏」。
+	mcpEnsureJMCookies(ctx, caller, pass)
+
+	mcpCredMu.Lock()
+	if len(mcpCredCache) >= mcpCredMaxItems {
+		for k, v := range mcpCredCache {
+			if time.Now().After(v.expires) {
+				delete(mcpCredCache, k)
+			}
+		}
+		if len(mcpCredCache) >= mcpCredMaxItems {
+			mcpCredCache = map[string]mcpCredEntry{} // 仍满则整体重置，宁少缓存不涨内存
+		}
+	}
+	mcpCredCache[key] = mcpCredEntry{user: u, expires: time.Now().Add(mcpCredTTL)}
+	mcpCredMu.Unlock()
+	return caller, nil
+}
+
+// mcpEnsureJMCookies 在缺少上游会话时补一次登录。
+// 失败不报错：读公开内容不需要登录，只有收藏/历史这类工具会提示需要登录。
+func mcpEnsureJMCookies(ctx context.Context, caller mcpCaller, pass string) {
+	identity := caller.identityFor("jm")
+	if len(store.LoadCookies(identity)) > 0 {
+		return
+	}
+	active := store.CredActiveUsername(caller.user)
+	if active == "" {
+		active = caller.user
+	}
+	_, ck, _, err := jm.NewClient().Login(ctx, active, pass)
+	if err != nil {
+		return
+	}
+	if len(ck) > 0 {
+		_ = store.SaveCookies(identity, ck)
+	}
+}
+
+// ctxAddrKey 把「客户端 IP」塞进 context：身份解析发生在 handler 里，
+// 但限流键需要 IP，而 IP 只有 *http.Request 上有。用一个私有 key 传过去，
+// 避免为拿一个 IP 就把 *http.Request 一路塞进认证函数。
+type mcpCtxKey struct{}
+
+func mcpWithAddrKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, mcpCtxKey{}, key)
+}
+
+func remoteAddrKeyHint(ctx context.Context) string {
+	if v, ok := ctx.Value(mcpCtxKey{}).(string); ok {
+		return v
+	}
+	return "unknown"
+}
+
+// —— HTTP 入口 ——
+
+// handleMCP 是 MCP 的唯一端点：只接受 POST。
+// GET（服务端推送）与 DELETE（结束会话）都返回 405 —— 我们既不做 SSE 也没有会话。
+func handleMCP(w http.ResponseWriter, r *http.Request) {
+	if !mcpEnabled() {
+		httpDetail(w, http.StatusNotFound, "MCP disabled")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		httpDetail(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if !mcpLimiter.allow(remoteAddrKey(r), 120) {
+		w.Header().Set("Retry-After", "60")
+		httpDetail(w, http.StatusTooManyRequests, "Rate limit exceeded")
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, mcpMaxBodyBytes))
+	if err != nil {
+		mcpWriteRPC(w, nil, nil, &mcpRPCError{Code: mcpCodeParse, Message: "请求体过大或读取失败"})
+		return
+	}
+
+	var req mcpRequest
+	if jerr := json.Unmarshal(body, &req); jerr != nil {
+		mcpWriteRPC(w, nil, nil, &mcpRPCError{Code: mcpCodeParse, Message: "JSON 解析失败"})
+		return
+	}
+	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+		mcpWriteRPC(w, req.ID, nil, &mcpRPCError{Code: mcpCodeInvalidRequest, Message: "仅支持 JSON-RPC 2.0"})
+		return
+	}
+
+	ctx := mcpWithAddrKey(r.Context(), remoteAddrKey(r))
+	caller, cerr := mcpCallerOf(ctx, r)
+	if cerr != nil {
+		mcpWriteRPC(w, req.ID, nil, &mcpRPCError{
+			Code:    mcpCodeInvalidRequest,
+			Message: cerr.Error(),
+			Data:    map[string]any{"http_status": http.StatusUnauthorized},
+		})
+		return
+	}
+
+	result, rpcErr := mcpDispatch(ctx, caller, r, &req)
+	// 通知（无 id）不需要响应体，按规范回 202。
+	if len(req.ID) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	mcpWriteRPC(w, req.ID, result, rpcErr)
+}
+
+// mcpWriteRPC 输出单个 JSON-RPC 响应。
+// 注意这里**不写 HTTP 错误码**：MCP 的错误语义在 JSON-RPC 的 error 字段里，
+// 传输层永远 200，否则客户端会把业务错误当成连接故障。
+func mcpWriteRPC(w http.ResponseWriter, id json.RawMessage, result any, rpcErr *mcpRPCError) {
+	resp := mcpResponse{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr}
+	if len(resp.ID) == 0 {
+		resp.ID = json.RawMessage("null")
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// mcpDispatch 按方法分发。返回的 result 会被原样序列化进 JSON-RPC 的 result 字段。
+func mcpDispatch(ctx context.Context, caller mcpCaller, r *http.Request, req *mcpRequest) (any, *mcpRPCError) {
+	switch req.Method {
+	case "initialize":
+		return mcpInitialize(req.Params), nil
+	case "notifications/initialized", "notifications/cancelled":
+		return nil, nil
+	case "ping":
+		return map[string]any{}, nil
+	case "tools/list":
+		return map[string]any{"tools": mcpToolList()}, nil
+	case "tools/call":
+		return mcpToolCall(ctx, caller, r, req.Params)
+	default:
+		// resources/prompts 我们没声明能力，按协议应答「方法不存在」即可。
+		return nil, &mcpRPCError{Code: mcpCodeMethodNotFound, Message: "未知方法: " + req.Method}
+	}
+}
+
+func mcpInitialize(params json.RawMessage) any {
+	var p struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	_ = json.Unmarshal(params, &p)
+	version := mcpProtocolVersion
+	switch p.ProtocolVersion {
+	case mcpProtocolVersion, mcpProtocolLegacy, mcpProtocolOldest:
+		version = p.ProtocolVersion
+	}
+	return map[string]any{
+		"protocolVersion": version,
+		"capabilities": map[string]any{
+			// listChanged=false：工具集在进程生命周期内不变（写开关是启动时决定的）。
+			"tools": map[string]any{"listChanged": false},
+		},
+		"serverInfo": map[string]any{"name": mcpServerName, "version": mcpServerVersion},
+		// instructions 会作为系统提示的一部分给到模型，是最省事的「使用说明」载体。
+		"instructions": "这是 JM-Aura 漫画站的 MCP 接口。先用 search_comics 或 get_leaderboard 找作品，" +
+			"再用 get_comic 看简介与章节表；图片必须按页取：get_chapter_pages 拿到页码清单，" +
+			"再用 get_chapter_page_image 逐页取图（一次一张，不要试图一次拉整章，一章常有 80~130 页）。" +
+			"匿名即可读取公开内容；收藏、阅读历史、发评论需要账号，请在请求头带上 " +
+			"Authorization: Basic base64(账号:密码)，或直接带上站点的 jm_aura_sid cookie。",
+	}
+}
+
+// —— 参数小工具 ——
+
+// mcpArgs 是 tools/call 的入参容器。统一成 map 处理，各工具自己挑需要的键。
+type mcpArgs map[string]any
+
+func (a mcpArgs) str(key string) string {
+	v, _ := a[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func (a mcpArgs) intOr(key string, def int) int {
+	switch v := a[key].(type) {
+	case float64:
+		return int(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func (a mcpArgs) boolOr(key string, def bool) bool {
+	if v, ok := a[key].(bool); ok {
+		return v
+	}
+	return def
+}
+
+// mcpLogf 统一给 MCP 打日志，便于在容器日志里 grep。
+func mcpLogf(format string, args ...any) {
+	log.Printf("[mcp] "+format, args...)
+}

@@ -109,6 +109,10 @@ func NewRouter() *http.ServeMux {
 	route(mux, http.MethodPost, "/api/v2/cache/cleanup", handleV2CacheCleanup)
 	route(mux, http.MethodGet, "/api/v2/cache/stats", handleV2CacheStats)
 
+	// MCP 端点：只接受 POST（Streamable HTTP，无 SSE、无会话）。
+	// GET/DELETE 在 handler 内部回 405，这里不额外注册，避免被 SPA 兜底吞掉。
+	route(mux, http.MethodPost, "/api/mcp", handleMCP)
+
 	registerSPA(mux)
 	return mux
 }
