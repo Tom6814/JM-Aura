@@ -136,6 +136,23 @@ func bikaLeaderboardCategory(string) string { return "VC" }
 // GET /comics/leaderboard?tt={H24|D7|D30}&ct=VC，响应 data.comics[]，不分页。
 // 因此这里忽略 page/sort/tag，只认 period 与 category。
 func (bikaProvider) Leaderboard(ctx context.Context, identity string, q provider.LeaderboardQuery) (any, error) {
+	// 哔咔的榜单（comics/leaderboard）同样没有标签维度，只有「时间段 × 榜类」。
+	// 设了 tag 就改走高级搜索：它支持 keyword（标题/标签/作者都能命中），
+	// 这是哔咔唯一能按标签收敛结果的入口。此时时间段与榜类都不再适用。
+	if t := strings.TrimSpace(q.Tag); t != "" {
+		page := q.Page
+		if page < 1 {
+			page = 1
+		}
+		data, err := bikaCall(ctx, identity, func(tok string) (any, error) {
+			return bikaClient.AdvancedSearch(ctx, tok, t, page, nil, "dd")
+		})
+		if err != nil {
+			return nil, err
+		}
+		return bikaSummaries(data), nil
+	}
+
 	period, err := bikaLeaderboardPeriod(q.Period)
 	if err != nil {
 		return nil, err

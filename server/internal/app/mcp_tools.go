@@ -92,6 +92,28 @@ func mcpSourceProp() map[string]any {
 	}
 }
 
+// 章节表的返回口径。默认 40 话：足够覆盖「刚开始读」和「找最新一话」两种需求，
+// 又不会让上下文被一次详情调用吃掉。
+const (
+	mcpChapterDefaultReturn = 40
+	mcpChapterMaxReturn     = 500
+)
+
+// mcpChapterLimit 解析 chapters 参数：0 表示不限（显式要求全部）。
+func mcpChapterLimit(a mcpArgs, def int) int {
+	if _, ok := a["chapters"]; !ok {
+		return def
+	}
+	n := a.intOr("chapters", def)
+	if n <= 0 {
+		return 0
+	}
+	if n > mcpChapterMaxReturn {
+		n = mcpChapterMaxReturn
+	}
+	return n
+}
+
 // mcpCoverProp 是列表类工具的 covers 参数。
 //
 // 默认给图而不是只给链接：模型只有真看到封面才分得清「这部是不是它」，纯 URL 只能靠标题猜。
@@ -263,7 +285,18 @@ func mcpToolDefs() []mcpTool {
 			InputSchema: mcpSchema(map[string]any{
 				"comic_id": mcpProp("string", "作品 id（来自 search_comics 或 get_leaderboard）"),
 				"covers":   mcpCoverProp(),
-				"source":   mcpSourceProp(),
+				"chapters": map[string]any{
+					"type":        "integer",
+					"description": "返回多少话章节，默认 40。0 表示全部返回（长连载上千话，慎用）。",
+					"minimum":     0,
+					"maximum":     mcpChapterMaxReturn,
+				},
+				"chapter_offset": map[string]any{
+					"type":        "integer",
+					"description": "章节起始偏移，默认 0。要看后面的章节就设成上一次返回的 chapter_next_offset。",
+					"minimum":     0,
+				},
+				"source": mcpSourceProp(),
 			}, "comic_id"),
 			Run: mcpToolComic,
 		},
@@ -313,9 +346,11 @@ func mcpToolDefs() []mcpTool {
 			Run: mcpToolComments,
 		},
 		{
-			Name:        "get_leaderboard",
-			Label:       "榜单",
-			Description: "读取榜单。jm 支持分类 + 排序 + 分页；bika 是「时间段 × 浏览榜」。返回带名次的作品列表。",
+			Name:  "get_leaderboard",
+			Label: "榜单",
+			Description: "读取榜单。jm 支持分类 + 排序 + 分页；bika 是「时间段 × 浏览榜」。返回带名次的作品列表。" +
+				"给了 tag 就改按标签搜索（上游榜单接口没有标签维度）：此时 category/period 不生效，" +
+				"结果按今日热门排序，响应里会带 filtered_by_tag。",
 			InputSchema: mcpSchema(map[string]any{
 				"source":   mcpSourceProp(),
 				"category": mcpProp("string", "jm：分类 id（默认 0=全部）；bika：榜单类型（目前只有 VC=浏览榜）"),
@@ -548,13 +583,41 @@ func mcpToolComic(ctx context.Context, caller mcpCaller, r *http.Request, args m
 	if c := mcpCoverURL(r, detail.CoverURL); c != "" {
 		m["cover_url"] = c
 	}
-	chapters := make([]map[string]any, 0, len(detail.Chapters))
-	for _, ch := range detail.Chapters {
+	// 章节表默认只回前 40 话。
+	//
+	// 长连载有上千话，整表塞进上下文一次就是几十万字符 —— 模型读不完也记不住，
+	// 还把它真正需要的信息（简介、标签、前几话）挤到几乎看不见的位置。
+	// 但「只给一部分」必须显式交代总数与下一页入口，否则模型会以为这就是全部。
+	all := detail.Chapters
+	offset := args.intOr("chapter_offset", 0)
+	if offset < 0 {
+		offset = 0
+	}
+	limit := mcpChapterLimit(args, mcpChapterDefaultReturn)
+	window := all
+	if offset < len(window) {
+		window = window[offset:]
+	} else {
+		window = nil
+	}
+	if limit > 0 && len(window) > limit {
+		window = window[:limit]
+	}
+	chapters := make([]map[string]any, 0, len(window))
+	for _, ch := range window {
 		chapters = append(chapters, map[string]any{
 			"chapter_id": ch.ID,
 			"title":      ch.Title,
 			"order":      ch.Order,
 		})
+	}
+	m["chapter_offset"] = offset
+	m["chapter_returned"] = len(chapters)
+	if next := offset + len(chapters); next < len(all) {
+		m["chapter_next_offset"] = next
+		m["chapter_hint"] = fmt.Sprintf(
+			"章节表共 %d 话，这里只给了第 %d~%d 话。要看后面的，把 chapter_offset 设为 %d 再调一次。",
+			len(all), offset+1, next, next)
 	}
 	m["chapters"] = chapters
 
@@ -755,6 +818,15 @@ func mcpToolLeaderboard(ctx context.Context, caller mcpCaller, r *http.Request, 
 		res["period"] = q.Period
 	}
 	res["page"] = q.Page
+	// 标签筛选实际是「委托给搜索」实现的（两个上游的榜单接口都没有标签维度）。
+	// 必须显式告诉模型当前是按标签收敛的结果，否则它会把「结果变少」当成故障；
+	// 同时说明分类在这种情况下不生效，免得它以为做了 标签∩分类 的二维筛选。
+	if q.Tag != "" {
+		res["filtered_by_tag"] = q.Tag
+		res["note"] = "这是按标签搜索的结果（榜单接口本身不支持标签）。" +
+			"标签与分类不能叠加：有标签时 category 参数被忽略。"
+		delete(res, "category")
+	}
 	return mcpWithCovers(ctx, res, mcpMaskItems(caller, source, out), mcpCoverLimit(args, mcpCoverDefaultCount)), nil
 }
 

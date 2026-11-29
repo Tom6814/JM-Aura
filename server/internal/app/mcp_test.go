@@ -976,3 +976,93 @@ func TestMCPCoversFailureStillReturnsText(t *testing.T) {
 		t.Errorf("文本里应有作品数据: %s", res.Content[0].Text)
 	}
 }
+
+// 章节表默认只回 40 话，并给出下一页偏移。
+// 长连载上千话，整表塞进上下文会挤掉真正重要的信息（简介、标签、前几话）。
+func TestMCPChapterPagination(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp", nil)
+	res, err := mcpToolComic(context.Background(), mcpCaller{}, req, mcpArgs{
+		"comic_id": "1216570", "covers": float64(0),
+	})
+	if err != nil {
+		t.Skipf("上游不可用，跳过: %v", err)
+	}
+	var out struct {
+		ChapterCount      int `json:"chapter_count"`
+		ChapterReturned   int `json:"chapter_returned"`
+		ChapterOffset     int `json:"chapter_offset"`
+		ChapterNextOffset int `json:"chapter_next_offset"`
+		Chapters          []struct {
+			ChapterID string `json:"chapter_id"`
+		} `json:"chapters"`
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if out.ChapterReturned > mcpChapterDefaultReturn {
+		t.Errorf("默认返回 %d 话，超过上限 %d", out.ChapterReturned, mcpChapterDefaultReturn)
+	}
+	if out.ChapterReturned != len(out.Chapters) {
+		t.Errorf("chapter_returned=%d 与实际 %d 不符", out.ChapterReturned, len(out.Chapters))
+	}
+	if out.ChapterCount > out.ChapterReturned && out.ChapterNextOffset == 0 {
+		t.Error("还有更多章节时必须给出 chapter_next_offset")
+	}
+	// 显式要全部：不应再有 next_offset
+	res2, err := mcpToolComic(context.Background(), mcpCaller{}, req, mcpArgs{
+		"comic_id": "1216570", "covers": float64(0), "chapters": float64(0),
+	})
+	if err != nil {
+		t.Skipf("上游不可用，跳过: %v", err)
+	}
+	var out2 struct {
+		ChapterCount      int `json:"chapter_count"`
+		ChapterReturned   int `json:"chapter_returned"`
+		ChapterNextOffset int `json:"chapter_next_offset"`
+	}
+	_ = json.Unmarshal([]byte(res2.Content[0].Text), &out2)
+	if out2.ChapterNextOffset != 0 {
+		t.Errorf("chapters=0 时应返回全部，实际 next_offset=%d", out2.ChapterNextOffset)
+	}
+	if out2.ChapterReturned != out2.ChapterCount {
+		t.Errorf("chapters=0 应返回全部 %d 话，实际 %d", out2.ChapterCount, out2.ChapterReturned)
+	}
+}
+
+// 标签必须真的收敛结果。
+//
+// 上游 /categories/filter 对 t/tag/search_query 全部忽略（实测四种写法返回同样 80 条），
+// 所以标签只能走 /search；这条测试就是防止有人把它改回「传个 t 参数就算了」。
+func TestMCPLeaderboardTagFilters(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp", nil)
+	req.Host = "dev.example.com"
+	ids := func(args mcpArgs) ([]string, map[string]any) {
+		res, err := mcpToolLeaderboard(context.Background(), mcpCaller{}, req, args)
+		if err != nil {
+			t.Skipf("上游不可用，跳过: %v", err)
+		}
+		var out struct {
+			Items []struct {
+				ComicID string `json:"comic_id"`
+			} `json:"items"`
+			FilteredByTag string `json:"filtered_by_tag"`
+		}
+		_ = json.Unmarshal([]byte(res.Content[0].Text), &out)
+		list := make([]string, 0, len(out.Items))
+		for _, it := range out.Items {
+			list = append(list, it.ComicID)
+		}
+		return list, map[string]any{"filtered_by_tag": out.FilteredByTag}
+	}
+	base, _ := ids(mcpArgs{"source": "jm", "covers": float64(0)})
+	tagged, meta := ids(mcpArgs{"source": "jm", "covers": float64(0), "tag": "百合"})
+	if meta["filtered_by_tag"] != "百合" {
+		t.Errorf("响应里应标明 filtered_by_tag，实际 %v", meta["filtered_by_tag"])
+	}
+	if len(tagged) == 0 {
+		t.Fatal("按标签搜索不该为空")
+	}
+	if len(base) == len(tagged) && len(base) > 0 && base[0] == tagged[0] && base[1] == tagged[1] {
+		t.Error("带标签的结果与不带标签相同，说明 tag 又没生效")
+	}
+}

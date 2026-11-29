@@ -472,6 +472,34 @@ func v2FetchCategoryIDs(ctx context.Context, ck map[string]string) []string {
 // v2LeaderboardItems reproduces GetSearchCategoryReq2 emissions plus the
 // provider-side summary mapping (no category field).
 func v2LeaderboardItems(ctx context.Context, ck map[string]string, category string, page int, sort, tag string) ([]v2ComicSummary, error) {
+	// 标签筛选必须走 /search，不能走 /categories/filter。
+	//
+	// 实测（2026-11-29，对一个真实标签做了 4 种写法）：/categories/filter 对
+	// t / tag / search_query 三个参数**全部忽略**，四种写法返回完全相同的 80 条，
+	// 也就是说这个端点在服务端根本没有标签维度；以前我们传 t=tag 属于「看起来生效、
+	// 实际被静默丢弃」，同一关键词换几次结果都一模一样，非常容易被误判成「缓存问题」。
+	//
+	// 真正的标签入口是 /search 的 search_query（百合 / 觸手 / アナル 各返回不同结果），
+	// 且能与 o=tf|mv|mr 排序共存。代价是它与 c（分类 id）不能叠加 —— 上游在给了
+	// search_query 时会忽略 main_tag，所以设了 tag 就不再声称按分类过滤。
+	if t := strings.TrimSpace(tag); t != "" {
+		q := url.Values{}
+		q.Set("search_query", t)
+		if sort != "" {
+			q.Set("o", sort)
+		} else {
+			q.Set("o", "tf") // 标签浏览默认「今日热门」，与站点标签页一致
+		}
+		if page > 1 {
+			q.Set("page", strconv.Itoa(page))
+		}
+		res, err := apiClient().APIGet(ctx, "/search", q, ck)
+		if err != nil {
+			return nil, err
+		}
+		return v2SummariesFromSearch(decodeAny(res.Data)), nil
+	}
+
 	q := url.Values{}
 	if page > 1 {
 		q.Set("page", strconv.Itoa(page))
@@ -482,14 +510,18 @@ func v2LeaderboardItems(ctx context.Context, ck map[string]string, category stri
 	if category != "" {
 		q.Set("c", category)
 	}
-	if tag != "" {
-		q.Set("t", tag)
-	}
 	res, err := apiClient().APIGet(ctx, "/categories/filter", q, ck)
 	if err != nil {
 		return nil, err
 	}
-	items := adaptSearchResult(decodeAny(res.Data))
+	return v2SummariesFromSearch(decodeAny(res.Data)), nil
+}
+
+// v2SummariesFromSearch 把 /search 与 /categories/filter 共用的列表响应压成摘要。
+// 两个端点返回的结构一致，投影逻辑也必须一致，否则「标签搜索」出来的条目
+// 会缺作者/标签这类字段。
+func v2SummariesFromSearch(raw any) []v2ComicSummary {
+	items := adaptSearchResult(raw)
 	out := make([]v2ComicSummary, 0, len(items))
 	for _, it := range items {
 		if pyStr(it["album_id"]) == "" {
@@ -497,7 +529,7 @@ func v2LeaderboardItems(ctx context.Context, ck map[string]string, category stri
 		}
 		out = append(out, v2SummaryFromAdapt(it, false))
 	}
-	return out, nil
+	return out
 }
 
 func handleV2Login(w http.ResponseWriter, r *http.Request) {
