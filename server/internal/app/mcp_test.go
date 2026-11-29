@@ -369,3 +369,80 @@ func TestMCPPageOutOfRangeMessage(t *testing.T) {
 		}
 	}
 }
+
+// 页面用的元信息端点：字段要齐，且不能把凭证类信息带出去。
+func TestMCPInfoEndpoint(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_WRITE", "")
+	req := httptest.NewRequest(http.MethodGet, "/api/mcp/info", nil)
+	req.Host = "example.test"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	w := httptest.NewRecorder()
+	handleMCPInfo(w, req)
+
+	var out struct {
+		St   int `json:"st"`
+		Data struct {
+			Enabled      bool             `json:"enabled"`
+			WriteEnabled bool             `json:"write_enabled"`
+			Endpoint     string           `json:"endpoint"`
+			Protocol     string           `json:"protocol"`
+			Tools        []map[string]any `json:"tools"`
+			Limits       []map[string]any `json:"limits"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v", err)
+	}
+	if !out.Data.Enabled {
+		t.Error("默认应报告已启用")
+	}
+	if out.Data.WriteEnabled {
+		t.Error("默认不该报告写操作已启用")
+	}
+	// 端点必须是外部可见的绝对地址，否则页面上复制出来的配置没法用。
+	if out.Data.Endpoint != "https://example.test/api/mcp" {
+		t.Errorf("endpoint = %q", out.Data.Endpoint)
+	}
+	if out.Data.Protocol == "" || len(out.Data.Tools) == 0 || len(out.Data.Limits) == 0 {
+		t.Errorf("元信息不完整: %+v", out.Data)
+	}
+	for _, tool := range out.Data.Tools {
+		if pyStr(tool["name"]) == "" || pyStr(tool["label"]) == "" {
+			t.Errorf("工具缺少 name/label: %v", tool)
+		}
+		if pyStr(tool["name"]) == "post_comment" {
+			t.Error("写开关关闭时不该把 post_comment 列给页面")
+		}
+	}
+	// 页面只需要元信息，不该出现任何凭据字段。
+	body := w.Body.String()
+	for _, bad := range []string{"password", "token", "cookie", "secret"} {
+		if strings.Contains(strings.ToLower(body), bad) {
+			t.Errorf("元信息里出现了敏感字段名: %s", bad)
+		}
+	}
+}
+
+// 写开关打开后，页面清单里应当出现发评论，并标成写操作。
+func TestMCPInfoShowsWriteWhenEnabled(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_WRITE", "1")
+	req := httptest.NewRequest(http.MethodGet, "/api/mcp/info", nil)
+	w := httptest.NewRecorder()
+	handleMCPInfo(w, req)
+
+	found := false
+	for _, tool := range mcpToolCatalog() {
+		if pyStr(tool["name"]) == "post_comment" {
+			found = true
+			if tool["write"] != true {
+				t.Error("post_comment 应标记为写操作")
+			}
+			if tool["auth_required"] != true {
+				t.Error("post_comment 应要求登录")
+			}
+		}
+	}
+	if !found {
+		t.Error("写开关打开后清单里应有 post_comment")
+	}
+}

@@ -27,6 +27,9 @@ import (
 type mcpTool struct {
 	Name        string
 	Description string
+	// Label 是给人类界面用的短标签（「搜索漫画」这类）。
+	// 工具描述是写给模型看的长句，直接铺在页面上既占地方又难扫，所以单列一个短名。
+	Label       string
 	InputSchema map[string]any
 	// RequireAuth 为真时，匿名调用直接得到一条「怎么登录」的提示，
 	// 而不是一个看起来像上游故障的错误。
@@ -197,7 +200,8 @@ func mcpSummaries(r *http.Request, caller mcpCaller, source string, out any, ran
 func mcpToolDefs() []mcpTool {
 	tools := []mcpTool{
 		{
-			Name: "search_comics",
+			Name:  "search_comics",
+			Label: "搜索漫画",
 			Description: "按关键词搜索漫画（标题/作者/标签）。返回作品 id、标题、作者、标签、封面。" +
 				"先用它找到 comic_id，再用 get_comic 看详情。",
 			InputSchema: mcpSchema(map[string]any{
@@ -208,7 +212,8 @@ func mcpToolDefs() []mcpTool {
 			Run: mcpToolSearch,
 		},
 		{
-			Name: "get_comic",
+			Name:  "get_comic",
+			Label: "作品详情",
 			Description: "读取一部作品的详情：标题、作者、简介、标签、完整章节表（含每话的 chapter_id）。" +
 				"章节表是后续取图的入口。",
 			InputSchema: mcpSchema(map[string]any{
@@ -218,7 +223,8 @@ func mcpToolDefs() []mcpTool {
 			Run: mcpToolComic,
 		},
 		{
-			Name: "get_chapter_pages",
+			Name:  "get_chapter_pages",
+			Label: "章节页码清单",
 			Description: "列出某一话的页码清单（只有文字，不含图片）。返回总页数与每页的序号、文件名、可直接打开的图片地址。" +
 				"看画面请用 get_chapter_page_image 逐页取图 —— 一章常有 80~130 页，不要一次性拉全。",
 			InputSchema: mcpSchema(map[string]any{
@@ -228,7 +234,8 @@ func mcpToolDefs() []mcpTool {
 			Run: mcpToolChapterPages,
 		},
 		{
-			Name: "get_chapter_page_image",
+			Name:  "get_chapter_page_image",
+			Label: "单页图片",
 			Description: "取某一话的第 N 页，作为图像返回（可被直接观看），同时给出该页的图片地址。" +
 				"一次只返回一页；想连看多页就多调几次。",
 			InputSchema: mcpSchema(map[string]any{
@@ -240,7 +247,8 @@ func mcpToolDefs() []mcpTool {
 			Run: mcpToolChapterImage,
 		},
 		{
-			Name: "get_comments",
+			Name:        "get_comments",
+			Label:       "读评论",
 			Description: "读取一部作品的评论区（分页）。返回评论 id、昵称、正文、点赞数、时间。",
 			InputSchema: mcpSchema(map[string]any{
 				"comic_id": mcpProp("string", "作品 id"),
@@ -250,7 +258,8 @@ func mcpToolDefs() []mcpTool {
 			Run: mcpToolComments,
 		},
 		{
-			Name: "get_leaderboard",
+			Name:        "get_leaderboard",
+			Label:       "榜单",
 			Description: "读取榜单。jm 支持分类 + 排序 + 分页；bika 是「时间段 × 浏览榜」。返回带名次的作品列表。",
 			InputSchema: mcpSchema(map[string]any{
 				"source":   mcpSourceProp(),
@@ -263,13 +272,15 @@ func mcpToolDefs() []mcpTool {
 			Run: mcpToolLeaderboard,
 		},
 		{
-			Name: "get_random",
+			Name:        "get_random",
+			Label:       "随机推荐",
 			Description: "随机取一批作品（各源固定 10 本），适合「随便看看」或给用户推荐。",
 			InputSchema: mcpSchema(map[string]any{"source": mcpSourceProp()}),
 			Run:         mcpToolRandom,
 		},
 		{
 			Name:        "get_my_favorites",
+			Label:       "我的收藏",
 			Description: "读取当前登录账号的云端收藏（分页）。需要登录。",
 			InputSchema: mcpSchema(map[string]any{
 				"source": mcpSourceProp(),
@@ -280,6 +291,7 @@ func mcpToolDefs() []mcpTool {
 		},
 		{
 			Name:        "get_my_history",
+			Label:       "阅读历史",
 			Description: "读取当前登录账号在本站的阅读历史（最近优先）。需要登录。",
 			InputSchema: mcpSchema(map[string]any{
 				"limit": mcpPropRange("integer", "返回条数，默认 20", 1, 100),
@@ -288,7 +300,8 @@ func mcpToolDefs() []mcpTool {
 			Run:         mcpToolHistory,
 		},
 		{
-			Name: "post_comment",
+			Name:  "post_comment",
+			Label: "发评论",
 			Description: "以当前登录账号的身份，在某个作品下发一条评论。这是不可撤销的公开操作：" +
 				"评论会立即出现在站点评论区，且无法通过本接口删除。发之前请向用户确认内容。",
 			InputSchema: mcpSchema(map[string]any{
@@ -319,7 +332,7 @@ func mcpToolList() []map[string]any {
 			"inputSchema": t.InputSchema,
 			// 只读工具标记 readOnlyHint，客户端可据此决定是否免确认执行。
 			"annotations": map[string]any{
-				"readOnlyHint": !t.Write,
+				"readOnlyHint":  !t.Write,
 				"openWorldHint": false,
 			},
 		})

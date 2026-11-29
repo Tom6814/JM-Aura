@@ -112,6 +112,8 @@ func NewRouter() *http.ServeMux {
 	// MCP 端点：只接受 POST（Streamable HTTP，无 SSE、无会话）。
 	// GET/DELETE 在 handler 内部回 405，这里不额外注册，避免被 SPA 兜底吞掉。
 	route(mux, http.MethodPost, "/api/mcp", handleMCP)
+	// 供前端「MCP 接口」页读取端点与工具清单（只读元信息，不含任何凭据）。
+	route(mux, http.MethodGet, "/api/mcp/info", handleMCPInfo)
 
 	registerSPA(mux)
 	return mux

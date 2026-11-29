@@ -40,6 +40,7 @@ import MoreHorizIcon from '@mui/icons-material/MoreHoriz'
 import SearchIcon from '@mui/icons-material/Search'
 import SettingsIcon from '@mui/icons-material/Settings'
 import ShuffleIcon from '@mui/icons-material/Shuffle'
+import SmartToyIcon from '@mui/icons-material/SmartToy'
 import StarIcon from '@mui/icons-material/Star'
 import SwipeVerticalIcon from '@mui/icons-material/SwipeVertical'
 import ForumOutlinedIcon from '@mui/icons-material/ForumOutlined'
@@ -77,6 +78,7 @@ const AuraHistory = lazy(() => import('./pages/AuraHistory'))
 const Downloads = lazy(() => import('./pages/Downloads'))
 const Settings = lazy(() => import('./pages/Settings'))
 const Login = lazy(() => import('./pages/Login'))
+const McpPage = lazy(() => import('./pages/McpPage'))
 const NovelList = lazy(() => import('./pages/NovelList'))
 const NovelDetail = lazy(() => import('./pages/NovelDetail'))
 const NovelReader = lazy(() => import('./pages/NovelReader'))
@@ -102,6 +104,7 @@ const JM_PAGES: Array<[string, ReactNode]> = [
   ['history', <AuraHistory />],
   ['downloads', <Downloads />],
   ['settings', <Settings />],
+  ['mcp', <McpPage />],
   ['about', <About />],
   ['login', <Login />],
 ]
@@ -117,6 +120,7 @@ const BIKA_PAGES: Array<[string, ReactNode]> = [
   ['history', <AuraHistory />],
   ['downloads', <Downloads />],
   ['settings', <Settings />],
+  ['mcp', <McpPage />],
   ['about', <About />],
   ['login', <Login />],
 ]
@@ -159,6 +163,7 @@ const NAV_MINE: NavItem[] = [
   { to: '/history', label: '阅读历史', icon: <HistoryIcon /> },
   { to: '/downloads', label: '下载管理', icon: <DownloadIcon /> },
   { to: '/settings', label: '设置', icon: <SettingsIcon /> },
+  { to: '/mcp', label: 'MCP 接口', icon: <SmartToyIcon /> },
   { to: '/about', label: '关于', icon: <InfoOutlinedIcon /> },
 ]
 

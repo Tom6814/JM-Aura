@@ -423,3 +423,53 @@ func (a mcpArgs) boolOr(key string, def bool) bool {
 func mcpLogf(format string, args ...any) {
 	log.Printf("[mcp] "+format, args...)
 }
+
+// —— 给人类看的元信息（前端「MCP 接口」页） ——
+
+// handleMCPInfo 返回一屏元信息：端点、开关状态、工具清单、限流口径。
+//
+// 为什么要有这个端点：工具清单与限流口径的真相在后端。让前端硬编码一份，
+// 后端一改就必然漂移（页面写着 10 个工具、实际 9 个）。页面取一次即可，
+// 不轮询、不额外请求。
+func handleMCPInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, ok(map[string]any{
+		"enabled":       mcpEnabled(),
+		"write_enabled": mcpWriteEnabled(),
+		"endpoint":      mcpEndpointURL(r),
+		"protocol":      mcpProtocolVersion,
+		"server":        map[string]any{"name": mcpServerName, "version": mcpServerVersion},
+		"tools":         mcpToolCatalog(),
+		"limits": []map[string]any{
+			{"label": "全部请求", "value": "120 次/分钟/IP"},
+			{"label": "取图", "value": "30 次/分钟/IP"},
+			{"label": "发评论", "value": "3 条/10 分钟/账号"},
+		},
+	}, ""))
+}
+
+// mcpEndpointURL 给出外部可见的 MCP 端点绝对地址。
+func mcpEndpointURL(r *http.Request) string {
+	if base := mcpBaseURL(r); base != "" {
+		return base + "/api/mcp"
+	}
+	return "/api/mcp"
+}
+
+// mcpToolCatalog 是给页面用的精简清单：名字、短标签、是否需要登录、是否写操作。
+// 完整描述留在 tools/list 里给模型看，页面不需要那段长文本。
+func mcpToolCatalog() []map[string]any {
+	write := mcpWriteEnabled()
+	out := []map[string]any{}
+	for _, t := range mcpToolDefs() {
+		if t.Write && !write {
+			continue
+		}
+		out = append(out, map[string]any{
+			"name":          t.Name,
+			"label":         t.Label,
+			"auth_required": t.RequireAuth,
+			"write":         t.Write,
+		})
+	}
+	return out
+}
