@@ -30,10 +30,9 @@ func TestMain(m *testing.M) {
 	// config/ directory and a test run would write into real data.
 	store.SetDataDir(dir)
 	os.Setenv("JM_AURA_RECOMMEND_ADMIN", "mod")
-	// MCP 默认只对爱发电赞助者开放（JM_AURA_MCP_SPONSOR_ONLY 默认开）。
-	// 绝大多数 MCP 用例关心的是协议与工具行为，不该每条都去准备赞助绑定，
-	// 所以这里全局关掉；门禁本身由 TestMCPSponsorOnly* 用 t.Setenv 单独打开来测。
-	os.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "0")
+	// 赞助者门禁默认关闭（JM_AURA_MCP_SPONSOR_ONLY 未设即关）。
+	// 显式清空一次，避免开发机上残留的环境变量让默认值测试失真。
+	os.Unsetenv("JM_AURA_MCP_SPONSOR_ONLY")
 	for _, u := range []struct {
 		name  string
 		admin bool

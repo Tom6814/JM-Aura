@@ -1280,7 +1280,19 @@ func TestMCPSponsorOnlyTokenEndpoint(t *testing.T) {
 	}
 }
 
-// 关闭门禁后回到「匿名可读」的默认口径。
+// 默认关闭：不设环境变量时匿名可读（这是站点一直以来的口径）。
+func TestMCPSponsorOnlyDefaultOff(t *testing.T) {
+	t.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "")
+	if mcpSponsorOnly() {
+		t.Fatal("不设 JM_AURA_MCP_SPONSOR_ONLY 时门禁应当关闭")
+	}
+	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("默认应允许匿名调用，状态码 = %d", w.Code)
+	}
+}
+
+// 显式关闭时同样回到「匿名可读」口径。
 func TestMCPSponsorOnlyCanBeDisabled(t *testing.T) {
 	t.Setenv("JM_AURA_MCP_SPONSOR_ONLY", "0")
 	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)

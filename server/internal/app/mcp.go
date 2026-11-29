@@ -81,20 +81,22 @@ func mcpWriteEnabled() bool {
 	return false
 }
 
-// mcpSponsorOnly 报告 MCP 是否只对爱发电赞助者开放。**默认开启**。
+// mcpSponsorOnly 报告 MCP 是否只对爱发电赞助者开放。**默认关闭**。
 //
-// 复用站点既有的赞助判定（store.HasAfdianBinding，与「无损 PNG 下载」同一条规则），
+// 打开后复用站点既有的赞助判定（store.HasAfdianBinding，与「无损 PNG 下载」同一条规则），
 // 不引入第二套会员体系：一个账号绑定过爱发电订单就永久有效，换绑会覆盖。
 //
-// 关掉它主要给自建部署与本地测试用（设 JM_AURA_MCP_SPONSOR_ONLY=0）。
-// 注意：赞助状态挂在**账号**上，所以开启后匿名调用必然被拒 —— 这与
-// 「匿名可读公开内容」的默认口径不同，是有意的产品选择。
+// 默认关闭的理由：赞助状态挂在**账号**上，一旦开启就必然拒绝所有匿名调用，
+// 与「匿名可读公开内容」的默认口径相反。要不要把公开检索也收进付费墙，
+// 是运营决定，不该由代码替部署者拍板 —— 所以交给环境变量。
+//
+// 开启方式：JM_AURA_MCP_SPONSOR_ONLY=1（或 true/on/yes）。
 func mcpSponsorOnly() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("JM_AURA_MCP_SPONSOR_ONLY"))) {
-	case "0", "false", "off", "no":
-		return false
+	case "1", "true", "on", "yes":
+		return true
 	}
-	return true
+	return false
 }
 
 // mcpCallerIsSponsor 报告该调用者是否为爱发电赞助者。
