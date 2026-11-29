@@ -170,11 +170,35 @@ func mcpCallerOf(ctx context.Context, r *http.Request) (mcpCaller, error) {
 			return mcpCaller{user: u}, nil
 		}
 	}
-	// 2) Authorization: Basic —— 主流 MCP 客户端都能发自定义头，这是最通用的方式。
+	// 2) Authorization: Bearer —— OAuth 客户端（Gemini、Claude 桌面）走这条。
+	// 令牌本身就是站点会话 id，所以这里等价于 cookie，无需另建令牌表。
+	// 令牌无效时必须报错而不是退回匿名：否则客户端会以为已登录，
+	// 收藏/历史/发评论全部静默落到匿名身份上。
+	if tok := mcpBearerToken(r); tok != "" {
+		if u := store.GetSessionUser(tok); u != "" {
+			return mcpCaller{user: u}, nil
+		}
+		return mcpCaller{}, errors.New("访问令牌无效或已过期，请重新授权")
+	}
+	// 3) Authorization: Basic —— 主流 MCP 客户端都能发自定义头，这是最通用的方式。
 	if user, pass, ok := r.BasicAuth(); ok {
 		return mcpBasicLogin(ctx, user, pass)
 	}
 	return mcpCaller{}, nil
+}
+
+// mcpBearerToken 取出 Authorization: Bearer 里的令牌。
+func mcpBearerToken(r *http.Request) string {
+	h := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(h) < 7 || !strings.EqualFold(h[:7], "bearer ") {
+		return ""
+	}
+	tok := strings.TrimSpace(h[7:])
+	// 令牌是 base64url 的会话 id；长度异常的输入直接当无效，不去查会话表。
+	if len(tok) < 16 || len(tok) > 128 {
+		return ""
+	}
+	return tok
 }
 
 // mcpBasicLogin 用 Aura 账号（等同于站点登录用的那套凭据）认证一次。
@@ -182,9 +206,26 @@ func mcpCallerOf(ctx context.Context, r *http.Request) (mcpCaller, error) {
 // 关键点：账号**已存在**时必须本地校验密码，绝不能因为拿到了某个上游账号就直接绑定，
 // 否则任何持有任意 JM 账号的人都能顶替别人的站点账号读收藏与历史。
 func mcpBasicLogin(ctx context.Context, user, pass string) (mcpCaller, error) {
+	u, fresh, err := mcpVerifyAuraAccount(ctx, user, pass)
+	if err != nil {
+		return mcpCaller{}, err
+	}
+	caller := mcpCaller{user: u}
+	// 上游 cookie 可能不存在或已过期：手上有密码就顺手补一次，避免「登录了但读不到收藏」。
+	// 只在缓存未命中时补 —— 命中说明刚刚验证过，省掉一次文件读。
+	if fresh {
+		mcpEnsureJMCookies(ctx, caller, pass)
+	}
+	return caller, nil
+}
+
+// mcpVerifyAuraAccount 校验一组 Aura 账号密码，成功返回规范化用户名。
+// fresh 表示这次是真的跑了密码校验（而不是命中结论缓存）—— 调用方据此决定
+// 要不要顺手补上游 cookie，避免每个请求都读一次磁盘。
+func mcpVerifyAuraAccount(ctx context.Context, user, pass string) (normUser string, fresh bool, err error) {
 	u := store.NormUsername(user)
 	if u == "" || pass == "" {
-		return mcpCaller{}, errMCPBadCredentials
+		return "", false, errMCPBadCredentials
 	}
 	ip := remoteAddrKeyHint(ctx)
 	key := mcpCredKey(u, pass)
@@ -192,35 +233,31 @@ func mcpBasicLogin(ctx context.Context, user, pass string) (mcpCaller, error) {
 	mcpCredMu.Lock()
 	if e, ok := mcpCredCache[key]; ok && time.Now().Before(e.expires) {
 		mcpCredMu.Unlock()
-		return mcpCaller{user: e.user}, nil
+		return e.user, false, nil
 	}
 	mcpCredMu.Unlock()
 
 	// 先只读判断是否已被锁，再决定要不要记一次失败：
 	// 用 allow 兼任检查会让每次被拒的请求也消耗额度，正常用户会被自己的失败尝试永久锁死。
 	if mcpBasicFailLimiter.exceeded("fail:"+ip, 10) {
-		return mcpCaller{}, errors.New("认证失败次数过多，请稍后再试")
+		return "", false, errors.New("认证失败次数过多，请稍后再试")
 	}
 
 	if store.UserExists(u) {
 		if !store.VerifyPassword(u, pass) {
 			mcpBasicFailLimiter.allow("fail:"+ip, 10)
-			return mcpCaller{}, errMCPBadCredentials
+			return "", false, errMCPBadCredentials
 		}
 	} else {
 		// 新账号：与站点登录一致 —— 先让上游验证一次，成功了才建档。
 		lr, _, _, lerr := jm.NewClient().Login(ctx, u, pass)
 		if lerr != nil || lr == nil {
 			mcpBasicFailLimiter.allow("fail:"+ip, 10)
-			return mcpCaller{}, errMCPBadCredentials
+			return "", false, errMCPBadCredentials
 		}
 		_ = store.CreateUser(u, pass, false)
 		_ = store.CredSet(u, u, pass)
 	}
-
-	caller := mcpCaller{user: u}
-	// 上游 cookie 可能不存在或已过期：手上有密码就顺手补一次，避免「登录了但读不到收藏」。
-	mcpEnsureJMCookies(ctx, caller, pass)
 
 	mcpCredMu.Lock()
 	if len(mcpCredCache) >= mcpCredMaxItems {
@@ -235,7 +272,7 @@ func mcpBasicLogin(ctx context.Context, user, pass string) (mcpCaller, error) {
 	}
 	mcpCredCache[key] = mcpCredEntry{user: u, expires: time.Now().Add(mcpCredTTL)}
 	mcpCredMu.Unlock()
-	return caller, nil
+	return u, true, nil
 }
 
 // mcpEnsureJMCookies 在缺少上游会话时补一次登录。
@@ -313,11 +350,14 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 	ctx := mcpWithAddrKey(r.Context(), remoteAddrKey(r))
 	caller, cerr := mcpCallerOf(ctx, r)
 	if cerr != nil {
-		mcpWriteRPC(w, req.ID, nil, &mcpRPCError{
-			Code:    mcpCodeInvalidRequest,
-			Message: cerr.Error(),
-			Data:    map[string]any{"http_status": http.StatusUnauthorized},
-		})
+		// 强制认证模式下把「凭据不对」升级成真正的 HTTP 401 + WWW-Authenticate：
+		// 客户端只有看到这个头才知道该去授权（或重新授权），
+		// 回 200 + isError 的话它只会把错误原样念给用户听，不会重试。
+		mcpUnauthorized(w, r, req.ID, cerr.Error())
+		return
+	}
+	if mcpRequireAuth() && !caller.loggedIn() {
+		mcpUnauthorized(w, r, req.ID, "需要授权：请使用本站账号登录后再连接")
 		return
 	}
 
@@ -328,6 +368,29 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mcpWriteRPC(w, req.ID, result, rpcErr)
+}
+
+// mcpUnauthorized 是 401 应答：JSON-RPC 错误体照给（好让客户端把原因显示出来），
+// 但 HTTP 状态必须是 401 并带 WWW-Authenticate，客户端才会走授权流程。
+// resource_metadata 指向 RFC 9728 元数据，客户端据此找到授权服务器。
+func mcpUnauthorized(w http.ResponseWriter, r *http.Request, id json.RawMessage, msg string) {
+	if base := oauthBaseURL(r); base != "" {
+		w.Header().Set("WWW-Authenticate",
+			`Bearer resource_metadata="`+base+`/.well-known/oauth-protected-resource"`)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	writeJSON(w, http.StatusUnauthorized, mcpResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &mcpRPCError{
+			Code:    mcpCodeInvalidRequest,
+			Message: msg,
+			Data:    map[string]any{"http_status": http.StatusUnauthorized},
+		},
+	})
 }
 
 // mcpWriteRPC 输出单个 JSON-RPC 响应。
@@ -439,6 +502,18 @@ func handleMCPInfo(w http.ResponseWriter, r *http.Request) {
 		"protocol":      mcpProtocolVersion,
 		"server":        map[string]any{"name": mcpServerName, "version": mcpServerVersion},
 		"tools":         mcpToolCatalog(),
+		// OAuth 走「本站账号就是客户端凭据」这套约定：Client ID 填账号、
+		// Client secret 填密码。页面据此给出说明，不用硬编码这些路径。
+		"oauth": map[string]any{
+			"enabled":      mcpEnabled(),
+			"require_auth": mcpRequireAuth(),
+			"authorize":    oauthEndpointURL(r, "/api/mcp/oauth/authorize"),
+			// 键名带 endpoint 后缀不是为了啰嗦：元信息接口有一条守卫测试，
+			// 禁止出现 token/secret/password/cookie 这类裸字段名，
+			// 免得日后有人误以为这里会返回凭据。
+			"token_endpoint": oauthEndpointURL(r, "/api/mcp/oauth/token"),
+			"metadata":       oauthEndpointURL(r, "/.well-known/oauth-authorization-server"),
+		},
 		"limits": []map[string]any{
 			{"label": "全部请求", "value": "120 次/分钟/IP"},
 			{"label": "取图", "value": "30 次/分钟/IP"},

@@ -92,6 +92,21 @@ func mcpSourceProp() map[string]any {
 	}
 }
 
+// mcpCoverProp 是列表类工具的 covers 参数。
+//
+// 默认给图而不是只给链接：模型只有真看到封面才分得清「这部是不是它」，纯 URL 只能靠标题猜。
+// 但一页常有几十条结果，全给会把上下文塞满，所以默认只给前几张，并允许显式关掉。
+func mcpCoverProp() map[string]any {
+	return map[string]any{
+		"type": "integer",
+		"description": fmt.Sprintf(
+			"附带前几条结果的封面图，默认 %d 张，0 表示只给链接。最多 %d 张。",
+			mcpCoverDefaultCount, mcpCoverMaxCount),
+		"minimum": 0,
+		"maximum": mcpCoverMaxCount,
+	}
+}
+
 // mcpResolveSource 归一化 source 参数并确认该源已注册。
 func mcpResolveSource(raw string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -195,6 +210,33 @@ func mcpSummaries(r *http.Request, caller mcpCaller, source string, out any, ran
 	return map[string]any{"source": source, "count": len(list), "items": list}
 }
 
+// mcpWithCovers 把列表结果序列化，并在其后追加封面图像块。
+//
+// MCP 的 image 内容块没有标题，模型只能靠位置对齐，所以文本里要写明
+// 「后面这几张依次是 items[0..n] 的封面」。取图失败只是少几张图，
+// 绝不能让一次搜索因此失败 —— 封面是锦上添花。
+func mcpWithCovers(ctx context.Context, res map[string]any, items []v2ComicSummary, covers int) mcpToolResult {
+	if covers <= 0 || len(items) == 0 {
+		return mcpJSONResult(res)
+	}
+	raw := mcpRawCovers(items, covers)
+	if len(raw) == 0 {
+		return mcpJSONResult(res)
+	}
+	imgs := mcpCoverContents(ctx, raw)
+	if len(imgs) == 0 {
+		return mcpJSONResult(res)
+	}
+	n := len(imgs)
+	if n > len(items) {
+		n = len(items)
+	}
+	res["cover_note"] = fmt.Sprintf("这条消息里附了 %d 张封面图，依次对应 items[0] 到 items[%d]。", n, n-1)
+	out := mcpJSONResult(res)
+	out.Content = append(out.Content, imgs...)
+	return out
+}
+
 // —— 工具清单 ——
 
 func mcpToolDefs() []mcpTool {
@@ -207,6 +249,7 @@ func mcpToolDefs() []mcpTool {
 			InputSchema: mcpSchema(map[string]any{
 				"keyword": mcpProp("string", "搜索关键词"),
 				"page":    mcpPropRange("integer", "页码，从 1 开始", 1, 100),
+				"covers":  mcpCoverProp(),
 				"source":  mcpSourceProp(),
 			}, "keyword"),
 			Run: mcpToolSearch,
@@ -327,7 +370,7 @@ func mcpToolList() []map[string]any {
 			continue
 		}
 		entry := map[string]any{
-			"name":        t.Name,
+			"name": t.Name,
 			// title 是 2025-06-18 起给**人**看的短名，客户端（Gemini、Claude 桌面）
 			// 在工具列表里显示它而不是 name；缺了就只能露出 search_comics 这种下划线串。
 			"title":       t.Label,
@@ -427,7 +470,7 @@ func mcpToolSearch(ctx context.Context, caller mcpCaller, r *http.Request, args 
 	res := mcpSummaries(r, caller, source, out, false)
 	res["keyword"] = kw
 	res["page"] = page
-	return mcpJSONResult(res), nil
+	return mcpWithCovers(ctx, res, mcpMaskItems(caller, source, out), mcpCoverLimit(args, mcpCoverDefaultCount)), nil
 }
 
 func mcpToolComic(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
@@ -559,8 +602,16 @@ func mcpToolChapterImage(ctx context.Context, caller mcpCaller, r *http.Request,
 		return mcpToolResult{}, err
 	}
 
-	// 「两者都给」：图像内容块供模型观看，同时给出可点击的地址供人或别的工具使用。
-	content := []mcpContent{}
+	// 「两者都给」，但**图像必须排第一**：
+	// 有些客户端（Gemini 系、部分 CLI）只把工具结果的第一个块交给模型，
+	// 排在后面的图像块会被静默丢弃 —— 模型于是只看到一行「bytes/mime/url」元数据，
+	// 却以为自己看过图（实测过：Gemini 会据此编造画面内容）。
+	// 元数据文本仍有价值（页号、地址、可点击链接），所以放在图像之后而不是删掉。
+	content := []mcpContent{{
+		Type:     "image",
+		Data:     mcpBase64(data),
+		MimeType: mime,
+	}}
 	text := fmt.Sprintf(`{"source":"%s","chapter_id":"%s","page":%d,"width":%d,"mime":"%s","bytes":%d}`,
 		source, id, page, width, mime, len(data))
 	if u := mcpChapterPageURL(r, caller, source, id, page); u != "" {
@@ -573,11 +624,6 @@ func mcpToolChapterImage(ctx context.Context, caller mcpCaller, r *http.Request,
 		}
 	}
 	content = append(content, mcpContent{Type: "text", Text: text})
-	content = append(content, mcpContent{
-		Type:     "image",
-		Data:     mcpBase64(data),
-		MimeType: mime,
-	})
 	return mcpToolResult{Content: content}, nil
 }
 
@@ -653,7 +699,7 @@ func mcpToolLeaderboard(ctx context.Context, caller mcpCaller, r *http.Request, 
 		res["period"] = q.Period
 	}
 	res["page"] = q.Page
-	return mcpJSONResult(res), nil
+	return mcpWithCovers(ctx, res, mcpMaskItems(caller, source, out), mcpCoverLimit(args, mcpCoverDefaultCount)), nil
 }
 
 func mcpToolRandom(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {
@@ -669,7 +715,8 @@ func mcpToolRandom(ctx context.Context, caller mcpCaller, r *http.Request, args 
 	if err != nil {
 		return mcpToolResult{}, err
 	}
-	return mcpJSONResult(mcpSummaries(r, caller, source, out, false)), nil
+	return mcpWithCovers(ctx, mcpSummaries(r, caller, source, out, false),
+		mcpMaskItems(caller, source, out), mcpCoverLimit(args, mcpCoverDefaultCount)), nil
 }
 
 func mcpToolFavorites(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {

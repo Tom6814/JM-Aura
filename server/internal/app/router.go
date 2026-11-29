@@ -124,6 +124,19 @@ func NewRouter() *http.ServeMux {
 	// 供前端「MCP 接口」页读取端点与工具清单（只读元信息，不含任何凭据）。
 	route(mux, http.MethodGet, "/api/mcp/info", handleMCPInfo)
 
+	// OAuth 2.1 授权服务器（让只会走 OAuth 的客户端能用本站账号登录）。
+	// well-known 元数据必须能被匿名 GET：客户端在拿到任何令牌之前就要探这两个地址。
+	// 带 /api/mcp 后缀的形式是 RFC 9728 对「资源路径」的写法，两种都供上，
+	// 因为不同客户端挑选哪一个是各家实现细节。
+	route(mux, http.MethodGet, "/.well-known/oauth-protected-resource", handleOAuthProtectedResource)
+	route(mux, http.MethodGet, "/.well-known/oauth-protected-resource/api/mcp", handleOAuthProtectedResource)
+	route(mux, http.MethodGet, "/.well-known/oauth-authorization-server", handleOAuthServerMetadata)
+	route(mux, http.MethodGet, "/.well-known/oauth-authorization-server/api/mcp", handleOAuthServerMetadata)
+	route(mux, http.MethodGet, "/api/mcp/oauth/authorize", handleOAuthAuthorize)
+	route(mux, http.MethodPost, "/api/mcp/oauth/authorize", handleOAuthAuthorize)
+	route(mux, http.MethodPost, "/api/mcp/oauth/token", handleOAuthToken)
+	route(mux, http.MethodPost, "/api/mcp/oauth/register", handleOAuthRegister)
+
 	registerSPA(mux)
 	return mux
 }

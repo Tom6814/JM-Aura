@@ -12,8 +12,8 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"container/list"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"jmaura/internal/provider"
 )
@@ -284,4 +285,134 @@ func sniffImageType(raw []byte) string {
 // mcpBase64 是 base64 编码的薄封装。MCP 的 image 内容块要求裸 base64（不带 data: 前缀）。
 func mcpBase64(b []byte) string {
 	return base64.StdEncoding.EncodeToString(b)
+}
+
+// —— 封面图像块 ——
+//
+// 为什么需要：原先工具只回一个 cover_url 字符串，模型看到的是一行链接，
+// **看不到画面**。让它先看到封面再决定要不要细看，检索质量差别很大。
+//
+// 复用站内封面取图链路（coverFetchBody 的镜像回退 + imgThumbs 的字节上限 LRU），
+// 不另起一套抓取逻辑：封面会随机挂连接、同一张图在不同镜像上分辨率不同，
+// 这些坑那条链路已经踩平了。
+
+const (
+	// mcpCoverDefaultCount 是默认附带几张封面图。搜索结果一页常有几十条，
+	// 全给会把上下文塞满；默认 3 张足够让模型认出「是不是这部」。
+	mcpCoverDefaultCount = 3
+	mcpCoverMaxCount     = 8
+	// mcpCoverWidth 是封面图块的宽度。手机屏幕上一眼能认出的最小尺寸，
+	// 同时把单张控制在 20~40KB，三张的 base64 增量约 100KB。
+	mcpCoverWidth = 360
+)
+
+// mcpCoverImage 取一张封面的字节与 mime。失败返回 nil（调用方静默跳过）。
+func mcpCoverImage(ctx context.Context, rawURL string, width int) ([]byte, string) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, ""
+	}
+	cacheKey := strconv.Itoa(width) + "|" + u.String()
+	if data, ct, hit := imgThumbs.get(cacheKey); hit {
+		return data, ct
+	}
+	body, ct, _, ferr := coverFlightDo(ctx, cacheKey, func(c context.Context) ([]byte, string, int, error) {
+		b, ctype, e := coverFetchBody(c, u, width, false)
+		if e != nil {
+			return nil, "", 0, e
+		}
+		return b, ctype, http.StatusOK, nil
+	})
+	if ferr != nil || len(body) == 0 {
+		return nil, ""
+	}
+	if coverNeedsScale(body, width) {
+		if out, oct, ok := imgDownscale(body, width); ok {
+			imgThumbs.put(cacheKey, out, oct)
+			return out, oct
+		}
+		// 缩放失败就原样给：总比不给强，客户端自己会缩。
+	}
+	if ct == "" || !strings.HasPrefix(ct, "image/") {
+		ct = detectImageCT(body)
+	}
+	imgThumbs.put(cacheKey, body, ct)
+	return body, ct
+}
+
+// mcpCoverContents 并发取若干张封面，按入参顺序返回图像内容块。
+// 任何一张失败都只是少一张，不影响整次调用 —— 封面是锦上添花，不能拖垮搜索。
+func mcpCoverContents(ctx context.Context, rawURLs []string) []mcpContent {
+	if len(rawURLs) == 0 {
+		return nil
+	}
+	type slot struct {
+		data []byte
+		mime string
+	}
+	slots := make([]slot, len(rawURLs))
+	var wg sync.WaitGroup
+	// 上限 4 并发：封面取图是纯 IO 等待，但上游对突发并发不友好（会挂连接）。
+	sem := make(chan struct{}, 4)
+	for i, raw := range rawURLs {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, raw string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			data, mime := mcpCoverImage(ctx, raw, mcpCoverWidth)
+			slots[i] = slot{data: data, mime: mime}
+		}(i, raw)
+	}
+	wg.Wait()
+
+	out := make([]mcpContent, 0, len(rawURLs))
+	for _, s := range slots {
+		if len(s.data) == 0 {
+			continue
+		}
+		out = append(out, mcpContent{
+			Type:     "image",
+			Data:     mcpBase64(s.data),
+			MimeType: s.mime,
+		})
+	}
+	return out
+}
+
+// mcpCoverLimit 解析 covers 参数：缺省用 defaultCount，负数按 0 处理，超过上限则裁剪。
+func mcpCoverLimit(a mcpArgs, defaultCount int) int {
+	if _, ok := a["covers"]; !ok {
+		return defaultCount
+	}
+	n := a.intOr("covers", defaultCount)
+	if n < 0 {
+		n = 0
+	}
+	if n > mcpCoverMaxCount {
+		n = mcpCoverMaxCount
+	}
+	return n
+}
+
+// mcpRawCovers 取出前 n 条作品的上游封面地址（未代理的原始地址）。
+func mcpRawCovers(items []v2ComicSummary, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	out := make([]string, 0, n)
+	for _, it := range items {
+		if len(out) >= n {
+			break
+		}
+		if it.CoverURL == nil {
+			out = append(out, "")
+			continue
+		}
+		out = append(out, strings.TrimSpace(*it.CoverURL))
+	}
+	return out
 }

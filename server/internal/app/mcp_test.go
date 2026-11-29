@@ -2,12 +2,16 @@ package app
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mcpPost 是测试里发一次 JSON-RPC 的便捷封装。
@@ -414,13 +418,45 @@ func TestMCPInfoEndpoint(t *testing.T) {
 			t.Error("写开关关闭时不该把 post_comment 列给页面")
 		}
 	}
-	// 页面只需要元信息，不该出现任何凭据字段。
+	// 页面只需要元信息，不该出现任何凭据。
+	//
+	// 这里按**字段名精确匹配**而不是子串匹配：`token_endpoint`、`authorize` 这类
+	// 是公开的协议地址，含 "token" 三个字并不等于泄漏凭据；反过来，真正要防的是
+	// 「键就叫 token/secret/password，值是一串凭据」这种形状。
 	body := w.Body.String()
-	for _, bad := range []string{"password", "token", "cookie", "secret"} {
-		if strings.Contains(strings.ToLower(body), bad) {
-			t.Errorf("元信息里出现了敏感字段名: %s", bad)
+	for _, bad := range []string{"password", "token", "secret", "cookie", "access_token", "client_secret", "authorization"} {
+		needle := `"` + bad + `":`
+		if strings.Contains(strings.ToLower(body), needle) {
+			t.Errorf("元信息里出现了凭据字段名: %s", bad)
 		}
 	}
+	// 再兜一层：元信息里不该出现任何长随机串（令牌/会话 id 的形状）。
+	if mcpLooksLikeSecret(body) {
+		t.Error("元信息里出现了形似令牌的长随机串")
+	}
+}
+
+// mcpLooksLikeSecret 粗判字符串里是否藏着 base64url 长随机串（长度 >= 40 且字母数字混排）。
+func mcpLooksLikeSecret(s string) bool {
+	run := 0
+	hasDigit, hasAlpha := false, false
+	for _, ch := range s {
+		isAlnum := ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch == '-' || ch == '_'
+		if !isAlnum {
+			run, hasDigit, hasAlpha = 0, false, false
+			continue
+		}
+		run++
+		if ch >= '0' && ch <= '9' {
+			hasDigit = true
+		} else {
+			hasAlpha = true
+		}
+		if run >= 40 && hasDigit && hasAlpha {
+			return true
+		}
+	}
+	return false
 }
 
 // 写开关打开后，页面清单里应当出现发评论，并标成写操作。
@@ -479,14 +515,32 @@ func TestMCPRouterPostReachesHandler(t *testing.T) {
 	}
 }
 
-// /.well-known/* 不能回 SPA 的 index.html：客户端拿到 200+HTML 会以为授权元数据存在却解析失败。
-func TestWellKnownNotServedAsSPA(t *testing.T) {
+// /.well-known/* 绝不能被 SPA 兜底接住：
+//   - 我们实现的授权元数据必须返回 JSON 元数据；
+//   - 没实现的（比如 mcp.json）必须是 JSON 404，而不是 200 + index.html。
+//
+// 客户端拿到「200 + HTML」会把「没有元数据」误读成「有元数据但解析不了」，直接连不上。
+func TestWellKnownServesJSONNotSPA(t *testing.T) {
 	mux := NewRouter()
 	for _, p := range []string{
 		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/api/mcp",
 		"/.well-known/oauth-authorization-server",
-		"/.well-known/mcp.json",
+		"/.well-known/oauth-authorization-server/api/mcp",
 	} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Host = "dev.example.com"
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("%s = %d, want 200", p, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Errorf("%s Content-Type = %q, want application/json", p, ct)
+		}
+	}
+	// 没实现的 well-known 资源：JSON 404，不是 HTML。
+	for _, p := range []string{"/.well-known/mcp.json", "/.well-known/security.txt"} {
 		req := httptest.NewRequest(http.MethodGet, p, nil)
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
@@ -494,7 +548,7 @@ func TestWellKnownNotServedAsSPA(t *testing.T) {
 			t.Errorf("%s = %d, want 404", p, w.Code)
 		}
 		if ct := w.Header().Get("Content-Type"); strings.Contains(ct, "text/html") {
-			t.Errorf("%s 返回了 HTML（%s），会把客户端误导成有授权元数据", p, ct)
+			t.Errorf("%s 返回了 HTML（%s），会把客户端误导成有元数据", p, ct)
 		}
 	}
 }
@@ -546,5 +600,379 @@ func TestMCPToolAnnotationsAndSecuritySchemes(t *testing.T) {
 				t.Error("search_comics 是匿名可用的，不该声明 securitySchemes")
 			}
 		}
+	}
+}
+
+// —— OAuth 授权服务器 ——
+
+// 元数据必须自洽：授权端点、令牌端点、PKCE 支持都要声明，否则客户端干脆不发起授权。
+func TestOAuthMetadataSelfConsistent(t *testing.T) {
+	mux := NewRouter()
+	get := func(p string) map[string]any {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Host = "dev.example.com"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s = %d", p, w.Code)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s 不是 JSON: %v", p, err)
+		}
+		return out
+	}
+	pr := get("/.well-known/oauth-protected-resource")
+	if got := pyStr(pr["resource"]); got != "https://dev.example.com/api/mcp" {
+		t.Errorf("resource = %q", got)
+	}
+	servers, _ := pr["authorization_servers"].([]any)
+	if len(servers) != 1 || pyStr(servers[0]) != "https://dev.example.com" {
+		t.Errorf("authorization_servers = %v", pr["authorization_servers"])
+	}
+
+	md := get("/.well-known/oauth-authorization-server")
+	for _, k := range []string{
+		"issuer", "authorization_endpoint", "token_endpoint", "registration_endpoint",
+		"response_types_supported", "grant_types_supported", "code_challenge_methods_supported",
+	} {
+		if _, ok := md[k]; !ok {
+			t.Errorf("元数据缺 %s", k)
+		}
+	}
+	if got := pyStr(md["authorization_endpoint"]); got != "https://dev.example.com/api/mcp/oauth/authorize" {
+		t.Errorf("authorization_endpoint = %q（不能是相对路径，客户端会拼错）", got)
+	}
+	// 声明了 refresh_token 就必须真的支持；我们没实现，所以不能声明。
+	grants, _ := md["grant_types_supported"].([]any)
+	for _, g := range grants {
+		if pyStr(g) == "refresh_token" {
+			t.Error("没有实现 refresh_token，就不该声明它")
+		}
+	}
+}
+
+// 账号密码换令牌（client_id=账号、client_secret=密码），并用它真的调用工具。
+func TestOAuthClientCredentialsIssuesUsableToken(t *testing.T) {
+	mux := NewRouter()
+	form := url.Values{
+		"grant_type":    {"client_credentials"},
+		"client_id":     {"alice"},
+		"client_secret": {"pw-alice"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("令牌端点 = %d, body=%s", w.Code, w.Body.String())
+	}
+	var tok map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &tok)
+	access := pyStr(tok["access_token"])
+	if access == "" {
+		t.Fatal("没有 access_token")
+	}
+	if pyStr(tok["token_type"]) != "Bearer" {
+		t.Errorf("token_type = %v", tok["token_type"])
+	}
+	if strings.Contains(w.Body.String(), "pw-alice") {
+		t.Error("响应里不能回显密码")
+	}
+
+	// 令牌必须真的能当身份用：get_my_history 需要登录，匿名会失败。
+	body := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_my_history","arguments":{"limit":1}}}`
+	req2 := httptest.NewRequest(http.MethodPost, "/api/mcp", strings.NewReader(body))
+	req2.Header.Set("Authorization", "Bearer "+access)
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("带令牌调用 = %d, body=%s", w2.Code, w2.Body.String())
+	}
+	var rpc map[string]any
+	_ = json.Unmarshal(w2.Body.Bytes(), &rpc)
+	res, _ := rpc["result"].(map[string]any)
+	if res == nil {
+		t.Fatalf("缺少 result: %s", w2.Body.String())
+	}
+	// 若令牌没被认成 alice，这里会得到「需要登录」的 isError。
+	if res["isError"] == true {
+		content, _ := res["content"].([]any)
+		if len(content) > 0 {
+			first, _ := content[0].(map[string]any)
+			if txt := pyStr(first["text"]); strings.Contains(txt, "登录") {
+				t.Fatalf("令牌没有生效，工具仍认为未登录: %s", txt)
+			}
+		}
+	}
+}
+
+// 密码错误必须 invalid_client，不能签发令牌；也不能把密码写进错误信息。
+func TestOAuthClientCredentialsRejectsBadPassword(t *testing.T) {
+	mux := NewRouter()
+	form := url.Values{
+		"grant_type":    {"client_credentials"},
+		"client_id":     {"alice"},
+		"client_secret": {"wrong-pass"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("状态码 = %d, want 401", w.Code)
+	}
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if pyStr(out["error"]) != "invalid_client" {
+		t.Errorf("error = %v, want invalid_client", out["error"])
+	}
+	if strings.Contains(w.Body.String(), "wrong-pass") {
+		t.Error("错误响应里不能回显密码")
+	}
+}
+
+// 完整授权码流程：登录页 → 授权码 → PKCE 换令牌。顺带验证授权码不能重放。
+func TestOAuthAuthorizationCodeFlow(t *testing.T) {
+	mux := NewRouter()
+	verifier := strings.Repeat("v", 43)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	redirect := "https://claude.ai/api/mcp/auth_callback"
+
+	// 1) GET 授权页：应出表单，含隐藏字段，且不能把密码框值带出去。
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"test-client"},
+		"redirect_uri":          {redirect},
+		"state":                 {"st-123"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
+	req.Host = "dev.example.com"
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("授权页 = %d", w.Code)
+	}
+	page := w.Body.String()
+	for _, want := range []string{`name="username"`, `name="password"`, `name="code_challenge"`, challenge, "st-123"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("授权页缺少 %s", want)
+		}
+	}
+	if ct := w.Header().Get("Content-Security-Policy"); ct == "" {
+		t.Error("授权页应带 CSP")
+	}
+
+	// 2) POST 账号密码 → 302 带 code
+	form := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"test-client"},
+		"redirect_uri":          {redirect},
+		"state":                 {"st-123"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"username":              {"alice"},
+		"password":              {"pw-alice"},
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/authorize", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Host = "dev.example.com"
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusFound {
+		t.Fatalf("授权 POST = %d, body=%s", w.Code, w.Body.String())
+	}
+	loc, err := url.Parse(w.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("Location 解析失败: %v", err)
+	}
+	if !strings.HasPrefix(loc.String(), redirect) {
+		t.Fatalf("回跳地址不对: %s", loc)
+	}
+	code := loc.Query().Get("code")
+	if code == "" {
+		t.Fatal("没有拿到授权码")
+	}
+	if loc.Query().Get("state") != "st-123" {
+		t.Error("state 必须原样带回")
+	}
+
+	// 3) 换令牌
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirect},
+		"code_verifier": {verifier},
+		"client_id":     {"test-client"},
+	}
+	tokenOf := func(v url.Values) *httptest.ResponseRecorder {
+		rq := httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/token", strings.NewReader(v.Encode()))
+		rq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rw := httptest.NewRecorder()
+		mux.ServeHTTP(rw, rq)
+		return rw
+	}
+	w = tokenOf(tokForm)
+	if w.Code != http.StatusOK {
+		t.Fatalf("换令牌 = %d, body=%s", w.Code, w.Body.String())
+	}
+	var tok map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &tok)
+	if pyStr(tok["access_token"]) == "" {
+		t.Fatal("没有 access_token")
+	}
+
+	// 4) 授权码重放必须失败
+	if w = tokenOf(tokForm); w.Code != http.StatusBadRequest {
+		t.Errorf("授权码重放 = %d, want 400", w.Code)
+	}
+
+	// 5) PKCE 对不上的码不能换令牌
+	code2 := oauthSeedCodeForTest(t, "alice", challenge, "S256", redirect)
+	bad := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code2},
+		"redirect_uri":  {redirect},
+		"code_verifier": {strings.Repeat("w", 43)},
+	}
+	if w = tokenOf(bad); w.Code != http.StatusBadRequest {
+		t.Errorf("错误 verifier = %d, want 400", w.Code)
+	}
+}
+
+// 回调地址不在白名单时必须在本页报错，绝不跳转（否则授权码外泄）。
+func TestOAuthRejectsForeignRedirect(t *testing.T) {
+	mux := NewRouter()
+	q := url.Values{
+		"response_type": {"code"},
+		"client_id":     {"evil"},
+		"redirect_uri":  {"https://attacker.example/steal"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
+	req.Host = "dev.example.com"
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("状态码 = %d, want 400", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "" {
+		t.Errorf("不能跳转到非白名单地址，却给了 Location: %s", loc)
+	}
+	// 明文 http 的回调也要挡住（本机回环除外）。
+	if oauthRedirectAllowed("http://attacker.example/cb", "dev.example.com") {
+		t.Error("明文 http 的第三方回调必须被拒")
+	}
+	if !oauthRedirectAllowed("http://127.0.0.1:33418/callback", "dev.example.com") {
+		t.Error("本机回环回调应当放行（桌面客户端常用）")
+	}
+}
+
+// 无效令牌必须 401，且带上 resource_metadata 引导重新授权 —— 不能静默降级成匿名。
+func TestOAuthInvalidBearerIs401(t *testing.T) {
+	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, func(r *http.Request) {
+		r.Header.Set("Authorization", "Bearer "+strings.Repeat("z", 43))
+	})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("状态码 = %d, want 401", w.Code)
+	}
+	if h := w.Header().Get("WWW-Authenticate"); !strings.Contains(h, "resource_metadata") {
+		t.Errorf("WWW-Authenticate = %q，应包含 resource_metadata", h)
+	}
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if out["error"] == nil {
+		t.Error("应返回 JSON-RPC 错误体，让客户端能显示原因")
+	}
+}
+
+// oauthSeedCodeForTest 直接往授权码表里塞一条，用于构造异常分支的输入。
+func oauthSeedCodeForTest(t *testing.T, user, challenge, method, redirect string) string {
+	t.Helper()
+	code := oauthRandom(32)
+	if code == "" {
+		t.Fatal("随机源不可用")
+	}
+	oauthCodeMu.Lock()
+	oauthCodes[code] = oauthPendingCode{
+		user: user, challenge: challenge, method: method,
+		redirect: redirect, clientID: "test-client",
+		expires: time.Now().Add(oauthCodeTTL),
+	}
+	oauthCodeMu.Unlock()
+	return code
+}
+
+// 图像块必须排在文本块之前。
+//
+// 有客户端（Gemini 系、部分 CLI）只把工具结果的第一个内容块交给模型，
+// 后面的图像块会被静默丢弃 —— 模型于是只看到 bytes/mime/url 元数据，
+// 却以为自己看过图，进而编造画面内容。实测踩过，所以钉死这个顺序。
+func TestMCPPageImageBlockComesFirst(t *testing.T) {
+	res, err := mcpToolChapterImage(context.Background(), mcpCaller{}, httptest.NewRequest(
+		http.MethodPost, "/api/mcp", nil), mcpArgs{
+		"source":     "jm",
+		"chapter_id": "464548",
+		"page":       float64(1),
+		"width":      float64(360),
+	})
+	if err != nil {
+		t.Skipf("取上游图失败（网络/上游不可用），跳过: %v", err)
+	}
+	if len(res.Content) < 2 {
+		t.Fatalf("内容块太少: %d", len(res.Content))
+	}
+	if res.Content[0].Type != "image" {
+		t.Errorf("第一个内容块类型 = %q，必须是 image", res.Content[0].Type)
+	}
+	if res.Content[0].Data == "" || res.Content[0].MimeType == "" {
+		t.Error("图像块缺 data/mimeType")
+	}
+	if !strings.HasPrefix(res.Content[0].MimeType, "image/") {
+		t.Errorf("mimeType = %q", res.Content[0].MimeType)
+	}
+	// 元数据仍要在（人可点、可读），只是排后面。
+	if res.Content[1].Type != "text" || !strings.Contains(res.Content[1].Text, "url") {
+		t.Errorf("第二个内容块应是含 url 的文本: %+v", res.Content[1])
+	}
+}
+
+// covers 参数的口径：缺省给默认张数，显式 0 关掉，超大值被裁到上限。
+func TestMCPCoverLimit(t *testing.T) {
+	cases := []struct {
+		args mcpArgs
+		want int
+	}{
+		{mcpArgs{}, mcpCoverDefaultCount},
+		{mcpArgs{"covers": float64(0)}, 0},
+		{mcpArgs{"covers": float64(-5)}, 0},
+		{mcpArgs{"covers": float64(2)}, 2},
+		{mcpArgs{"covers": float64(999)}, mcpCoverMaxCount},
+		{mcpArgs{"covers": "3"}, 3},
+	}
+	for _, c := range cases {
+		if got := mcpCoverLimit(c.args, mcpCoverDefaultCount); got != c.want {
+			t.Errorf("covers=%v => %d, want %d", c.args["covers"], got, c.want)
+		}
+	}
+}
+
+// 封面取图失败不能拖垮整次搜索：结果里没有图像块也要有文本数据。
+func TestMCPCoversFailureStillReturnsText(t *testing.T) {
+	res := mcpWithCovers(context.Background(),
+		map[string]any{"source": "jm", "count": 1, "items": []map[string]any{{"comic_id": "1"}}},
+		[]v2ComicSummary{{ComicID: "1", Title: "x"}}, // 没有 CoverURL
+		mcpCoverDefaultCount)
+	if len(res.Content) == 0 {
+		t.Fatal("没有任何内容")
+	}
+	if res.Content[0].Type != "text" {
+		t.Errorf("第一个块应是 text，实际 %q", res.Content[0].Type)
+	}
+	if !strings.Contains(res.Content[0].Text, "comic_id") {
+		t.Errorf("文本里应有作品数据: %s", res.Content[0].Text)
 	}
 }

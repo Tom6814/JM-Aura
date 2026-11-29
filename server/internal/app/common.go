@@ -164,7 +164,9 @@ func middlewareAllowPath(p string) bool {
 	// 中间件会给每个没有 cookie 的请求分配一个新游客 id 并 onlineTouch，
 	// 而 MCP 客户端普遍不保存 cookie —— 每调一次工具就会多出一个「在线访客」，
 	// 站点的在线人数会被瞬间撑爆。这里直接放行，由 handleMCP 自行解析身份。
-	if p == "/api/mcp" {
+	// /api/mcp/oauth/* 同理：授权页与令牌端点自带限流，且授权页一旦被塞了游客 cookie
+	// 就会在浏览器里留下一个「在线访客」，同样是污染。
+	if p == "/api/mcp" || strings.HasPrefix(p, "/api/mcp/") {
 		return true
 	}
 	return !strings.HasPrefix(p, "/api/")

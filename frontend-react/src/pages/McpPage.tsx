@@ -45,6 +45,13 @@ interface McpInfo {
   server: { name: string; version: string }
   tools: McpToolItem[]
   limits: McpLimit[]
+  oauth: {
+    enabled: boolean
+    require_auth: boolean
+    authorize: string
+    token_endpoint: string
+    metadata: string
+  }
 }
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -56,12 +63,20 @@ function normalize(raw: unknown): McpInfo {
   const tools = Array.isArray(r.tools) ? r.tools : []
   const limits = Array.isArray(r.limits) ? r.limits : []
   const server = asRecord(r.server)
+  const oauth = asRecord(r.oauth)
   return {
     enabled: r.enabled === true,
     write_enabled: r.write_enabled === true,
     endpoint: String(r.endpoint ?? ''),
     protocol: String(r.protocol ?? ''),
     server: { name: String(server.name ?? ''), version: String(server.version ?? '') },
+    oauth: {
+      enabled: oauth.enabled === true,
+      require_auth: oauth.require_auth === true,
+      authorize: String(oauth.authorize ?? ''),
+      token_endpoint: String(oauth.token_endpoint ?? ''),
+      metadata: String(oauth.metadata ?? ''),
+    },
     tools: tools.map((t) => {
       const m = asRecord(t)
       return {
@@ -189,7 +204,7 @@ function CodeBlock({ text }: { text: string }) {
   )
 }
 
-function AuthGenerator({ endpoint }: { endpoint: string }) {
+function AuthGenerator({ endpoint, oauth }: { endpoint: string; oauth: McpInfo['oauth'] }) {
   const [account, setAccount] = useState('')
   const [password, setPassword] = useState('')
 
@@ -283,6 +298,38 @@ function AuthGenerator({ endpoint }: { endpoint: string }) {
         字段名以客户端文档为准；只要支持「HTTP 类型 + 自定义请求头」，填 URL 和上面的
         Authorization 即可。
       </Typography>
+
+      {oauth.enabled && (
+        <>
+          <Divider />
+          <Typography variant="subtitle2" fontWeight={700}>
+            只会走 OAuth 的客户端（Gemini、Claude 桌面）
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.9 }}>
+            这类客户端没有填自定义请求头的地方，只给「地址 + Client ID + Client secret」三格。
+            本站在那两个位置收的就是{' '}
+            <Box component="span" sx={{ fontWeight: 700 }}>
+              你自己的 Aura 账号和密码
+            </Box>
+            ，不需要去任何第三方注册 OAuth 应用：
+          </Typography>
+          <Stack component="ol" sx={{ m: 0, pl: 2.5, '& li': { mb: 0.75 } }}>
+            <Typography component="li" variant="body2" sx={{ lineHeight: 1.8 }}>
+              MCP Server URL 填上面的端点地址
+            </Typography>
+            <Typography component="li" variant="body2" sx={{ lineHeight: 1.8 }}>
+              Client ID 填 Aura 账号，Client secret 填 Aura 密码
+            </Typography>
+            <Typography component="li" variant="body2" sx={{ lineHeight: 1.8 }}>
+              若它随后弹出本站的授权登录页，就在那一页填同一套账号密码；之后它自己保存令牌，不再问
+            </Typography>
+          </Stack>
+          <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.8 }}>
+            令牌就是本站的登录会话（7 天），退出登录即失效。密码只在服务端校验，不会存明文、
+            也不会回传给客户端。
+          </Typography>
+        </>
+      )}
     </Stack>
   )
 }
@@ -328,6 +375,9 @@ export default function McpPage() {
               label={d.write_enabled ? '允许发评论' : '只读'}
             />
             <Chip size="small" variant="outlined" label={`协议 ${d.protocol}`} />
+            {d.oauth.require_auth && (
+              <Chip size="small" color="secondary" label="强制登录" />
+            )}
           </Stack>
           <Typography sx={{ lineHeight: 1.9, mb: 2 }}>
             这是给 AI 用的接口（Model Context Protocol）：接上之后，AI 能替你搜索作品、读简介与评论、
@@ -347,7 +397,7 @@ export default function McpPage() {
       <Card sx={{ borderRadius: 3 }}>
         <CardContent>
           <SectionTitle>认证与配置</SectionTitle>
-          <AuthGenerator endpoint={d.endpoint} />
+          <AuthGenerator endpoint={d.endpoint} oauth={d.oauth} />
         </CardContent>
       </Card>
 
