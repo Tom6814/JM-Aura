@@ -272,7 +272,14 @@ func mcpToolDefs() []mcpTool {
 				"看画面请用 get_chapter_page_image 逐页取图 —— 一章常有 80~130 页，不要一次性拉全。",
 			InputSchema: mcpSchema(map[string]any{
 				"chapter_id": mcpProp("string", "章节 id（来自 get_comic 的 chapters[].id）"),
-				"source":     mcpSourceProp(),
+				"previews": map[string]any{
+					"type":        "integer",
+					"description": "顺带取前几页的画面（每页一张图），默认 0 只给清单。判断画风时给 1~3 张就够。",
+					"minimum":     0,
+					"maximum":     mcpPreviewMaxCount,
+				},
+				"width":  mcpPropRange("integer", "预览图宽度，默认 720", 320, 1200),
+				"source": mcpSourceProp(),
 			}, "chapter_id"),
 			Run: mcpToolChapterPages,
 		},
@@ -541,6 +548,16 @@ func mcpToolComic(ctx context.Context, caller mcpCaller, r *http.Request, args m
 		})
 	}
 	m["chapters"] = chapters
+
+	// 详情页也有封面：同样按「要图片不要链接」处理，默认附带。
+	if mcpCoverLimit(args, 1) > 0 && detail.CoverURL != nil {
+		if imgs := mcpCoverContents(ctx, []string{strings.TrimSpace(*detail.CoverURL)}); len(imgs) > 0 {
+			m["cover_note"] = "这条消息里附了 1 张封面图（本条作品的封面）。"
+			out := mcpJSONResult(m)
+			out.Content = append(out.Content, imgs...)
+			return out, nil
+		}
+	}
 	return mcpJSONResult(m), nil
 }
 
@@ -575,7 +592,37 @@ func mcpToolChapterPages(ctx context.Context, caller mcpCaller, r *http.Request,
 	if detail.Title != nil {
 		res["title"] = *detail.Title
 	}
-	return mcpJSONResult(res), nil
+
+	// 预览页：清单是「有什么」，预览图是「长什么样」。默认不取（一章常有上百页，
+	// 全塞进去等于把上下文打爆），但不需要额外调用就能看一眼开头几页。
+	want := mcpClamp(args.intOr("previews", 0), 0, mcpPreviewMaxCount)
+	if len(pages) > 0 && want > len(pages) {
+		want = len(pages)
+	}
+	if want <= 0 {
+		return mcpJSONResult(res), nil
+	}
+	width := mcpClamp(args.intOr("width", mcpImageDefaultWidth), mcpImageMinWidth, mcpImageMaxWidth)
+	imgs := make([]mcpContent, 0, want)
+	for i := 1; i <= want; i++ {
+		if !mcpImageLimiter.allow(remoteAddrKey(r), 30) {
+			break // 预览是附赠，额度用完就少给几张，不影响清单
+		}
+		data, mime, ferr := mcpChapterPageImage(ctx, caller, source, id, i, width)
+		if ferr != nil || len(data) == 0 {
+			continue
+		}
+		imgs = append(imgs, mcpContent{Type: "image", Data: mcpBase64(data), MimeType: mime})
+	}
+	out := mcpJSONResult(res)
+	if len(imgs) > 0 {
+		res["preview_note"] = fmt.Sprintf("这条消息里附了前 %d 页的画面，依次是第 1 到第 %d 页。", len(imgs), len(imgs))
+		out = mcpJSONResult(res)
+		// 图像排在文本之后没关系：清单本身是这些工具的主要产出；
+		// 但如果客户端只取第一个块，我们退化成「只有清单」，不会误导。
+		out.Content = append(out.Content, imgs...)
+	}
+	return out, nil
 }
 
 func mcpToolChapterImage(ctx context.Context, caller mcpCaller, r *http.Request, args mcpArgs) (mcpToolResult, error) {

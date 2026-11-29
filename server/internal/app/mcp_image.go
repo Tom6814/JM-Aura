@@ -301,6 +301,9 @@ const (
 	// 全给会把上下文塞满；默认 3 张足够让模型认出「是不是这部」。
 	mcpCoverDefaultCount = 3
 	mcpCoverMaxCount     = 8
+	// mcpPreviewMaxCount 限制「章节页预览」一次最多取几页。
+	// 上限压得很低：每页都是一次上游取图 + 解码，且每张都要占上下文。
+	mcpPreviewMaxCount = 4
 	// mcpCoverWidth 是封面图块的宽度。手机屏幕上一眼能认出的最小尺寸，
 	// 同时把单张控制在 20~40KB，三张的 base64 增量约 100KB。
 	mcpCoverWidth = 360
