@@ -79,6 +79,7 @@ const Downloads = lazy(() => import('./pages/Downloads'))
 const Settings = lazy(() => import('./pages/Settings'))
 const Login = lazy(() => import('./pages/Login'))
 const McpPage = lazy(() => import('./pages/McpPage'))
+const OAuthAuthorize = lazy(() => import('./pages/OAuthAuthorize'))
 const NovelList = lazy(() => import('./pages/NovelList'))
 const NovelDetail = lazy(() => import('./pages/NovelDetail'))
 const NovelReader = lazy(() => import('./pages/NovelReader'))
@@ -105,6 +106,8 @@ const JM_PAGES: Array<[string, ReactNode]> = [
   ['downloads', <Downloads />],
   ['settings', <Settings />],
   ['mcp', <McpPage />],
+  // OAuth 授权页：由 /api/mcp/oauth/authorize 重定向进来，不是导航入口
+  ['oauth/authorize', <OAuthAuthorize />],
   ['about', <About />],
   ['login', <Login />],
 ]

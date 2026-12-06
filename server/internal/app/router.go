@@ -132,8 +132,10 @@ func NewRouter() *http.ServeMux {
 	route(mux, http.MethodGet, "/.well-known/oauth-protected-resource/api/mcp", handleOAuthProtectedResource)
 	route(mux, http.MethodGet, "/.well-known/oauth-authorization-server", handleOAuthServerMetadata)
 	route(mux, http.MethodGet, "/.well-known/oauth-authorization-server/api/mcp", handleOAuthServerMetadata)
+	// 授权入口只做「把人送到站内授权页」：GET 重定向，不渲染任何 HTML。
+	// 发码由站内页面调 /api/mcp/oauth/confirm 完成（JSON）。
 	route(mux, http.MethodGet, "/api/mcp/oauth/authorize", handleOAuthAuthorize)
-	route(mux, http.MethodPost, "/api/mcp/oauth/authorize", handleOAuthAuthorize)
+	route(mux, http.MethodPost, "/api/mcp/oauth/confirm", handleOAuthConfirm)
 	route(mux, http.MethodPost, "/api/mcp/oauth/token", handleOAuthToken)
 	route(mux, http.MethodPost, "/api/mcp/oauth/register", handleOAuthRegister)
 

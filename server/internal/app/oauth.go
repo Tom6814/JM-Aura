@@ -24,7 +24,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
-	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -253,69 +252,112 @@ func oauthParamsOf(r *http.Request) oauthAuthorizeParams {
 	return p
 }
 
-// handleOAuthAuthorize 是登录 + 授权页。
+// handleOAuthAuthorize 是授权入口。
 //
-// GET 出表单，POST 校验账号密码并发放授权码。表单是同源 POST，不依赖任何 cookie，
-// 所以客户端所在的浏览器有没有登录过本站都不影响。
+// 它**自己不渲染页面**：直接把浏览器送到站点自己的界面去 ——
+//   - 未登录 → /login?next=<本地址>，登录页登录完自动跳回来；
+//   - 已登录 → /oauth/authorize?...，那是 React 应用里的一个普通页面，
+//     与站点共用主题、组件与登录态。
+//
+// 为什么不再自带一个 HTML 登录页：站点已经有一套界面与主题，自己再写一份
+// 必然风格不一致（第一次上线就被指出「样式跟站内完全不同」），而且深浅色、
+// 字体、交互细节都得单独维护。复用 SPA 是唯一不会漂移的做法。
 func handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	if !mcpEnabled() {
 		httpDetail(w, http.StatusNotFound, "MCP disabled")
 		return
 	}
-	// GET/POST 都要处理；别的动词一律 405。
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
+	if r.Method != http.MethodGet {
+		// 只支持 authorization code + 浏览器重定向（response_mode=query）。
+		w.Header().Set("Allow", "GET")
+		httpDetail(w, http.StatusMethodNotAllowed,
+			"只支持 GET：请让浏览器打开这个地址（response_mode 必须是 query）")
+		return
+	}
+
+	// 带着站点会话就直接进授权页；否则先去登录，登录后回到同一个地址。
+	if oauthSessionUser(r) == "" {
+		next := r.URL.RequestURI()
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/login?next="+url.QueryEscape(next), http.StatusFound)
+		return
+	}
+
+	// 交给 SPA 页面（同源相对路径，避免反向代理/端口导致拼错绝对地址）。
+	// 参数原样带过去，由页面调 /api/mcp/oauth/confirm 完成校验与发码。
+	target := "/oauth/authorize"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// handleOAuthConfirm 由站内授权页调用：校验参数、发授权码、回一个「该跳去哪」。
+//
+// 拆成两步（页面 → 本接口 → 浏览器跳转）而不是让表单直接 POST：
+// 发码逻辑只留一个入口，且页面能把失败渲染成站内的 Alert，
+// 不需要为每种错误再写一页 HTML。
+func handleOAuthConfirm(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		httpDetail(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-	p := oauthParamsOf(r)
-
-	// 回调地址不合法就**绝不跳转**，只在本页报错：否则就是开放重定向 + 授权码外泄。
-	if !oauthRedirectAllowed(p.redirectURI, r.Host) {
-		oauthRenderError(w, http.StatusBadRequest,
-			"回调地址不被允许",
-			"客户端传来的 redirect_uri 不在白名单内，为安全起见本站不会跳转。"+
-				"如果你在自建客户端里调试，可以用 JM_AURA_MCP_OAUTH_REDIRECT_HOSTS 追加域名。")
-		return
-	}
-	if r.Form.Get("response_type") != "code" {
-		oauthRenderError(w, http.StatusBadRequest, "不支持的授权类型",
-			"本站只支持 response_type=code。")
+	// 必须带站点会话：授权是「你本人的授权」，不能由别的账号代为点确定。
+	user := oauthSessionUser(r)
+	if user == "" {
+		httpDetail(w, http.StatusUnauthorized, "请先登录站点账号")
 		return
 	}
 
-	if r.Method == http.MethodGet {
-		oauthRenderLogin(w, http.StatusOK, p, "", "")
+	var body struct {
+		ResponseType string `json:"response_type"`
+		ClientID     string `json:"client_id"`
+		RedirectURI  string `json:"redirect_uri"`
+		State        string `json:"state"`
+		Challenge    string `json:"code_challenge"`
+		Method       string `json:"code_challenge_method"`
+		Scope        string `json:"scope"`
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	if err != nil || json.Unmarshal(raw, &body) != nil {
+		httpDetail(w, http.StatusBadRequest, "请求体解析失败")
 		return
 	}
-
-	// POST：真校验账号密码。
-	ctx := mcpWithAddrKey(r.Context(), remoteAddrKey(r))
-	user, _, err := mcpVerifyAuraAccount(ctx, r.Form.Get("username"), r.Form.Get("password"))
-	if err != nil {
-		oauthRenderLogin(w, http.StatusUnauthorized, p, err.Error(), r.Form.Get("username"))
+	// 回调地址不合法就**绝不跳转**，只回错误：否则就是开放重定向 + 授权码外泄。
+	if !oauthRedirectAllowed(strings.TrimSpace(body.RedirectURI), r.Host) {
+		httpDetail(w, http.StatusBadRequest,
+			"客户端传来的回调地址不在白名单内，为安全起见本站不会跳转。"+
+				"自建客户端调试可用 JM_AURA_MCP_OAUTH_REDIRECT_HOSTS 追加域名。")
 		return
 	}
-	// 账号对了但没绑定爱发电订单：在授权页就说清楚，不要发一个「能拿到但每次调用都被拒」
-	// 的令牌 —— 那种失败对用户几乎无法自查。
+	if body.ResponseType != "code" {
+		httpDetail(w, http.StatusBadRequest, "只支持 response_type=code")
+		return
+	}
 	if mcpSponsorOnly() && !store.HasAfdianBinding(user) {
-		oauthRenderError(w, http.StatusForbidden, "需要爱发电赞助",
-			"MCP 是爱发电赞助者专享。请先用账号 "+user+" 登录站点，"+
-				"在「设置 → 爱发电赞助」里绑定你的赞助订单号，然后回到这里重新授权。")
+		httpDetail(w, http.StatusForbidden,
+			"MCP 是爱发电赞助者专享：请先在「设置 → 爱发电赞助」里绑定赞助订单号。")
 		return
 	}
 
-	// 手上正好有密码，顺手把上游会话补好，免得客户端刚授权就读不到收藏。
-	mcpEnsureJMCookies(ctx, mcpCaller{user: user}, r.Form.Get("password"))
+	redirect := strings.TrimSpace(body.RedirectURI)
+	method := strings.TrimSpace(body.Method)
+	if strings.EqualFold(method, "S256") {
+		method = "S256"
+	} else {
+		method = "plain"
+	}
 
 	code := oauthRandom(32)
 	if code == "" {
-		oauthRenderError(w, http.StatusInternalServerError, "生成授权码失败", "服务端随机源不可用，请重试。")
+		httpDetail(w, http.StatusInternalServerError, "生成授权码失败，请重试")
 		return
 	}
 	oauthCodeMu.Lock()
 	if len(oauthCodes) >= oauthCodeMax {
-		// 先清过期的；仍满则整体丢弃 —— 授权码只活 5 分钟，丢一批最多少点一次授权。
 		now := time.Now()
 		for k, v := range oauthCodes {
 			if now.After(v.expires) {
@@ -328,27 +370,27 @@ func handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	oauthCodes[code] = oauthPendingCode{
 		user:      user,
-		challenge: p.challenge,
-		method:    p.method,
-		redirect:  p.redirectURI,
-		clientID:  p.clientID,
+		challenge: strings.TrimSpace(body.Challenge),
+		method:    method,
+		redirect:  redirect,
+		clientID:  body.ClientID,
 		expires:   time.Now().Add(oauthCodeTTL),
 	}
 	oauthCodeMu.Unlock()
 
-	// 回跳时带上 iss（RFC 9207），客户端可据此防混流攻击。
+	// 用户此刻已登录站点，但上游 JM 的 cookie 可能过期了，顺手补一次。
+	mcpEnsureJMCookies(r.Context(), mcpCaller{user: user}, "")
+
 	sep := "?"
-	if strings.Contains(p.redirectURI, "?") {
+	if strings.Contains(redirect, "?") {
 		sep = "&"
 	}
-	loc := p.redirectURI + sep + "code=" + url.QueryEscape(code)
-	if p.state != "" {
-		loc += "&state=" + url.QueryEscape(p.state)
+	loc := redirect + sep + "code=" + url.QueryEscape(code)
+	if body.State != "" {
+		loc += "&state=" + url.QueryEscape(body.State)
 	}
 	loc += "&iss=" + url.QueryEscape(oauthBaseURL(r))
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	http.Redirect(w, r, loc, http.StatusFound)
+	writeJSON(w, http.StatusOK, map[string]any{"redirect": loc})
 }
 
 // —— 令牌端点 ——
@@ -497,180 +539,23 @@ func oauthTokenError(w http.ResponseWriter, status int, code, desc string) {
 	})
 }
 
-// —— 页面渲染 ——
-//
-// 这两页是**站点之外唯一的对外 HTML**，所以样式必须与站点同一套语言：
-// 墨韵纸感的暖色表面、衬线标题、4px 品牌渐变条、圆角卡片。
-// 手写 HTML 而不是上模板：整页几百字节，引 html/template 只为拼一个表单不划算，
-// 而且这里每个插值都过了 html.EscapeString，风险面比模板引擎更小。
-//
-// 颜色直接抄 frontend-react/src/theme.ts 的 M3 令牌（浅/深两套），
-// 不引 CSS 变量之外的任何依赖 —— 这页要在任何 MCP 客户端的内置浏览器里跑起来。
-
-const oauthPageCSS = `
-:root{
-  color-scheme:light dark;
-  --surface:#F7EEDD;--paper:#F2E8D5;--on-surface:#221A14;--on-variant:#52443A;
-  --outline:#D8C2B4;--primary:#825500;--on-primary:#FFFFFF;
-  --error:#BA1A1A;--error-bg:#FFDAD6;--hover:rgba(34,26,20,.05);
-  --brand:linear-gradient(135deg,#FFB74D 0%,#FB8C00 50%,#F4511E 100%);
-  --serif:"Noto Serif SC","Source Han Serif SC","Songti SC",SimSun,Georgia,serif;
-  --sans:'Inter','SF Pro Text',-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;
-}
-@media (prefers-color-scheme:dark){
-  :root{--surface:#1E1812;--paper:#241D16;--on-surface:#EDE0DC;--on-variant:#D0C3BB;
-  --outline:#4E433B;--primary:#FFB74D;--on-primary:#4A2C00;
-  --error:#F2B8B5;--error-bg:#4A1F1B;--hover:rgba(255,255,255,.06);}
-}
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-  padding:24px 18px;background:var(--surface);color:var(--on-surface);
-  font:15px/1.6 var(--sans);
-  background-image:radial-gradient(120% 80% at 50% 0%,rgba(251,140,0,.10),transparent 62%);}
-.card{width:100%;max-width:420px;background:var(--paper);border:1px solid var(--outline);
-  border-radius:28px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.08)}
-@media (prefers-color-scheme:dark){.card{box-shadow:0 10px 30px rgba(0,0,0,.5)}}
-.stripe{height:4px;background:var(--brand)}
-.body{padding:26px 24px 20px}
-h1{margin:0;font-family:var(--serif);font-size:22px;font-weight:600;letter-spacing:.02em;text-align:center}
-.sub{margin:5px 0 0;font-size:13.5px;color:var(--on-variant);text-align:center}
-.who{margin:18px 0 0;padding:12px 14px;border-radius:16px;background:var(--hover);
-  font-size:12.5px;line-height:1.75;color:var(--on-variant)}
-.who b{color:var(--on-surface);font-weight:600;word-break:break-all}
-.err{margin:16px 0 0;padding:11px 13px;border-radius:14px;background:var(--error-bg);
-  color:var(--error);font-size:13px}
-label{display:block;margin-top:14px;font-size:12.5px;color:var(--on-variant)}
-input{display:block;width:100%;margin-top:6px;padding:12px 13px;font-size:15px;font-family:inherit;
-  color:var(--on-surface);background:transparent;border:1px solid var(--outline);
-  border-radius:14px;outline:none;-webkit-appearance:none;appearance:none}
-input:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(251,140,0,.20)}
-button{width:100%;margin-top:20px;padding:13px;font-size:15px;font-weight:600;font-family:inherit;
-  border:0;border-radius:16px;background:var(--primary);color:var(--on-primary);cursor:pointer}
-button:hover{filter:brightness(1.06)}
-button:active{filter:brightness(.96)}
-.foot{margin:14px 0 0;font-size:11.5px;line-height:1.75;color:var(--on-variant);opacity:.92}
-.foot+.foot{margin-top:8px}
-.foot a{color:inherit}
-`
-
-// oauthPageCSSHeaders 是所有授权页共用的响应头。
-//
-// 关键点：**不要设 form-action**。
-// 授权页的表单提交会 302 回客户端，而 Chrome 把「表单提交后的重定向」也纳入
-// form-action 检查 —— 设成 'self' 时回跳 code.googleusercontent.com 会被直接拦掉，
-// 现象是「点了登录没有任何反应」（控制台报 form-action 违规）。
-// 这个教训是实测出来的，别为「看起来更严」把它加回来。
-func oauthPageCSSHeaders(w http.ResponseWriter) {
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
-}
-
-func oauthClientLabel(clientID string) string {
-	if clientID == "" {
-		return "一个 MCP 客户端"
-	}
-	if len(clientID) > 40 {
-		clientID = clientID[:40] + "…"
-	}
-	return "「" + clientID + "」"
-}
-
-// oauthRenderLogin 输出登录 + 授权页。
-func oauthRenderLogin(w http.ResponseWriter, status int, p oauthAuthorizeParams, errMsg, username string) {
-	host := ""
-	if u, err := url.Parse(p.redirectURI); err == nil {
-		host = u.Host
-	}
-	var b strings.Builder
-	b.WriteString(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">`)
-	b.WriteString(`<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`)
-	b.WriteString(`<meta name="color-scheme" content="light dark">`)
-	b.WriteString(`<meta name="robots" content="noindex,nofollow">`)
-	b.WriteString(`<title>授权登录 · JM-Aura</title><style>`)
-	b.WriteString(oauthPageCSS)
-	b.WriteString(`</style></head><body><main class="card"><div class="stripe"></div><div class="body">`)
-	b.WriteString(`<h1>JM-Aura</h1><p class="sub">授权登录</p>`)
-	b.WriteString(`<div class="who">`)
-	b.WriteString(html.EscapeString(oauthClientLabel(p.clientID)))
-	b.WriteString(` 请求以你的站点账号身份访问`)
-	if host != "" {
-		b.WriteString(`<br>授权后返回 <b>`)
-		b.WriteString(html.EscapeString(host))
-		b.WriteString(`</b>`)
-	}
-	b.WriteString(`</div>`)
-	if errMsg != "" {
-		b.WriteString(`<p class="err">`)
-		b.WriteString(html.EscapeString(errMsg))
-		b.WriteString(`</p>`)
-	}
-	// novalidate：不依赖浏览器原生校验气泡（各客户端内置浏览器表现不一），
-	// 空值交给服务端回一句人话。
-	b.WriteString(`<form method="post" action="/api/mcp/oauth/authorize" novalidate>`)
-	for _, kv := range [][2]string{
-		{"response_type", "code"},
-		{"client_id", p.clientID},
-		{"redirect_uri", p.redirectURI},
-		{"state", p.state},
-		{"code_challenge", p.challenge},
-		{"code_challenge_method", p.method},
-		{"scope", p.scope},
-	} {
-		if kv[1] == "" {
-			continue
-		}
-		b.WriteString(`<input type="hidden" name="`)
-		b.WriteString(html.EscapeString(kv[0]))
-		b.WriteString(`" value="`)
-		b.WriteString(html.EscapeString(kv[1]))
-		b.WriteString(`">`)
-	}
-	b.WriteString(`<label>账号<input name="username" value="`)
-	b.WriteString(html.EscapeString(username))
-	b.WriteString(`" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required autofocus></label>`)
-	b.WriteString(`<label>密码<input name="password" type="password" autocomplete="current-password" required></label>`)
-	b.WriteString(`<button type="submit">授权并继续</button></form>`)
-	b.WriteString(`<p class="foot">这是站点的登录页：密码只用于校验是否本人，不会交给客户端。</p>`)
-	b.WriteString(`<p class="foot">授权后该客户端可读取你的收藏与阅读历史；若站点开放写操作，也能以你的身份发表评论。</p>`)
-	b.WriteString(`</div></main></body></html>`)
-
-	oauthPageCSSHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte(b.String()))
-}
-
-// oauthRenderError 输出与授权页同款的错误页。
-func oauthRenderError(w http.ResponseWriter, status int, title, detail string) {
-	var b strings.Builder
-	b.WriteString(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">`)
-	b.WriteString(`<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`)
-	b.WriteString(`<meta name="color-scheme" content="light dark">`)
-	b.WriteString(`<meta name="robots" content="noindex,nofollow"><title>`)
-	b.WriteString(html.EscapeString(title))
-	b.WriteString(` · JM-Aura</title><style>`)
-	b.WriteString(oauthPageCSS)
-	b.WriteString(`</style></head><body><main class="card"><div class="stripe"></div><div class="body">`)
-	b.WriteString(`<h1>`)
-	b.WriteString(html.EscapeString(title))
-	b.WriteString(`</h1><p class="sub">`)
-	b.WriteString(html.EscapeString(detail))
-	b.WriteString(`</p><p class="foot">可以直接关闭这个页面，回到你的 AI 客户端重试。</p>`)
-	b.WriteString(`</div></main></body></html>`)
-
-	oauthPageCSSHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte(b.String()))
-}
-
 func oauthEndpointURL(r *http.Request, path string) string {
 	if base := oauthBaseURL(r); base != "" {
 		return base + path
 	}
 	return path
+}
+
+// oauthSessionUser 直接从会话 cookie 解析当前站点用户。
+//
+// 为什么不用 siteUserOf：那个值由站点中间件写进 context，而 /api/mcp/* 路径
+// 被 middlewareAllowPath 豁免了（避免给每个 AI 请求发游客 cookie、撑爆在线人数），
+// 于是这里拿不到 —— 之前 confirm 因此对所有人返回 401。
+// 授权是「读会话」，不需要中间件那套游客/在线统计，直接读 cookie 最干净。
+func oauthSessionUser(r *http.Request) string {
+	ck, err := r.Cookie(store.SessionCookieName)
+	if err != nil || ck.Value == "" {
+		return ""
+	}
+	return store.GetSessionUser(ck.Value)
 }

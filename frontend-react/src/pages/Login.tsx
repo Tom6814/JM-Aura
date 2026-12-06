@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import Alert from '@mui/material/Alert'
 import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
@@ -21,8 +21,18 @@ import { api, ApiError } from '../api'
 import { useAuth } from '../auth'
 import { useRegisterTarget } from '../components'
 
+/** 只接受站内相对路径的 next，挡掉 //evil.com 这类协议相对地址（开放重定向）。 */
+function safeNext(raw: string | null): string {
+  const v = (raw || '').trim()
+  if (!v.startsWith('/') || v.startsWith('//') || v.startsWith('/\\')) return ''
+  return v
+}
+
 export default function Login() {
   const navigate = useNavigate()
+  const [params] = useSearchParams()
+  // 登录后要回哪儿：由服务端（OAuth 授权入口）用 ?next= 交过来。
+  const next = safeNext(params.get('next'))
   const { user, loading, refresh } = useAuth()
   const { url } = useRegisterTarget()
   const [username, setUsername] = useState('')
@@ -41,7 +51,8 @@ export default function Login() {
     try {
       await api.post('/api/site/login', { username: username.trim(), password })
       await refresh()
-      navigate('/', { replace: true })
+      // 有 next 就回原处（OAuth 授权流程必须回来，否则用户会卡在首页）。
+      navigate(next || '/', { replace: true })
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '登录失败，请重试')
     } finally {

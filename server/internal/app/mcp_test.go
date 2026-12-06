@@ -735,15 +735,14 @@ func TestOAuthClientCredentialsRejectsBadPassword(t *testing.T) {
 	}
 }
 
-// 完整授权码流程：登录页 → 授权码 → PKCE 换令牌。顺带验证授权码不能重放。
+// 完整授权码流程（走站内 SPA 授权页那条路）：
+// 未登录 → 跳登录页；已登录 → 跳站内授权页；确认接口发码；PKCE 换令牌；授权码不可重放。
 func TestOAuthAuthorizationCodeFlow(t *testing.T) {
 	mux := NewRouter()
 	verifier := strings.Repeat("v", 43)
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 	redirect := "https://claude.ai/api/mcp/auth_callback"
-
-	// 1) GET 授权页：应出表单，含隐藏字段，且不能把密码框值带出去。
 	q := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {"test-client"},
@@ -752,58 +751,100 @@ func TestOAuthAuthorizationCodeFlow(t *testing.T) {
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
+	authURL := "/api/mcp/oauth/authorize?" + q.Encode()
+
+	// 1) 未登录：必须把人送到登录页，并把原地址塞进 next
+	req := httptest.NewRequest(http.MethodGet, authURL, nil)
 	req.Host = "dev.example.com"
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("授权页 = %d", w.Code)
+	if w.Code != http.StatusFound {
+		t.Fatalf("未登录时 = %d, want 302", w.Code)
 	}
-	page := w.Body.String()
-	for _, want := range []string{`name="username"`, `name="password"`, `name="code_challenge"`, challenge, "st-123"} {
-		if !strings.Contains(page, want) {
-			t.Errorf("授权页缺少 %s", want)
-		}
+	loc := w.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/login?next=") {
+		t.Fatalf("未登录应跳登录页，实际 %q", loc)
 	}
-	if ct := w.Header().Get("Content-Security-Policy"); ct == "" {
-		t.Error("授权页应带 CSP")
+	nextURL, _ := url.Parse(loc)
+	if got := nextURL.Query().Get("next"); got != authURL {
+		t.Errorf("next 应带上完整授权地址，实际 %q", got)
 	}
 
-	// 2) POST 账号密码 → 302 带 code
-	form := url.Values{
-		"response_type":         {"code"},
-		"client_id":             {"test-client"},
-		"redirect_uri":          {redirect},
-		"state":                 {"st-123"},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"username":              {"alice"},
-		"password":              {"pw-alice"},
+	// 2) 已登录：跳到站内授权页（React 页面），服务端不再返回任何 HTML
+	sid, err := store.CreateSession("alice")
+	if err != nil || sid == "" {
+		t.Fatalf("建会话失败: %v", err)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/authorize", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	cookie := &http.Cookie{Name: store.SessionCookieName, Value: sid}
+	req = httptest.NewRequest(http.MethodGet, authURL, nil)
 	req.Host = "dev.example.com"
+	req.AddCookie(cookie)
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 	if w.Code != http.StatusFound {
-		t.Fatalf("授权 POST = %d, body=%s", w.Code, w.Body.String())
+		t.Fatalf("已登录时 = %d, want 302", w.Code)
 	}
-	loc, err := url.Parse(w.Header().Get("Location"))
-	if err != nil {
-		t.Fatalf("Location 解析失败: %v", err)
+	loc = w.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/oauth/authorize?") {
+		t.Fatalf("已登录应跳站内授权页，实际 %q", loc)
 	}
-	if !strings.HasPrefix(loc.String(), redirect) {
-		t.Fatalf("回跳地址不对: %s", loc)
+	// 必须是站内页面（同源相对路径）。注意 redirect_uri 会作为参数出现在 query 里，
+	// 所以只能判「是不是站内路径」，不能判「有没有出现客户端域名」。
+	if !strings.HasPrefix(loc, "/oauth/authorize?") || strings.HasPrefix(loc, "http") {
+		t.Errorf("必须跳站内授权页，实际 %q", loc)
 	}
-	code := loc.Query().Get("code")
+
+	// 3) 站内授权页点「授权」→ 调 confirm 拿跳转地址
+	confirmBody, _ := json.Marshal(map[string]any{
+		"response_type":         "code",
+		"client_id":             "test-client",
+		"redirect_uri":          redirect,
+		"state":                 "st-123",
+		"code_challenge":        challenge,
+		"code_challenge_method": "S256",
+	})
+	confirm := func(ck *http.Cookie) *httptest.ResponseRecorder {
+		rq := httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/confirm", bytes.NewReader(confirmBody))
+		rq.Host = "dev.example.com"
+		rq.Header.Set("Content-Type", "application/json")
+		if ck != nil {
+			rq.AddCookie(ck)
+		}
+		rw := httptest.NewRecorder()
+		mux.ServeHTTP(rw, rq)
+		return rw
+	}
+	// 没有会话不能确认：授权必须是你本人点的
+	if rw := confirm(nil); rw.Code != http.StatusUnauthorized {
+		t.Errorf("无会话确认 = %d, want 401", rw.Code)
+	}
+
+	w = confirm(cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("确认接口 = %d, body=%s", w.Code, w.Body.String())
+	}
+	var confirmed struct {
+		Redirect string `json:"redirect"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &confirmed); err != nil {
+		t.Fatalf("确认响应解析失败: %v", err)
+	}
+	locURL, err := url.Parse(confirmed.Redirect)
+	if err != nil || !strings.HasPrefix(confirmed.Redirect, redirect) {
+		t.Fatalf("回跳地址不对: %q", confirmed.Redirect)
+	}
+	code := locURL.Query().Get("code")
 	if code == "" {
 		t.Fatal("没有拿到授权码")
 	}
-	if loc.Query().Get("state") != "st-123" {
+	if locURL.Query().Get("state") != "st-123" {
 		t.Error("state 必须原样带回")
 	}
+	if locURL.Query().Get("iss") == "" {
+		t.Error("应带上 iss（RFC 9207）")
+	}
 
-	// 3) 换令牌
+	// 4) 换令牌
 	tokForm := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
@@ -828,12 +869,12 @@ func TestOAuthAuthorizationCodeFlow(t *testing.T) {
 		t.Fatal("没有 access_token")
 	}
 
-	// 4) 授权码重放必须失败
+	// 5) 授权码重放必须失败
 	if w = tokenOf(tokForm); w.Code != http.StatusBadRequest {
 		t.Errorf("授权码重放 = %d, want 400", w.Code)
 	}
 
-	// 5) PKCE 对不上的码不能换令牌
+	// 6) PKCE 对不上的码不能换令牌
 	code2 := oauthSeedCodeForTest(t, "alice", challenge, "S256", redirect)
 	bad := url.Values{
 		"grant_type":    {"authorization_code"},
@@ -846,25 +887,30 @@ func TestOAuthAuthorizationCodeFlow(t *testing.T) {
 	}
 }
 
-// 回调地址不在白名单时必须在本页报错，绝不跳转（否则授权码外泄）。
+// 回调地址不在白名单时必须报错，绝不跳转（否则就是开放重定向 + 授权码外泄）。
 func TestOAuthRejectsForeignRedirect(t *testing.T) {
 	mux := NewRouter()
-	q := url.Values{
-		"response_type": {"code"},
-		"client_id":     {"evil"},
-		"redirect_uri":  {"https://attacker.example/steal"},
+	sid, err := store.CreateSession("alice")
+	if err != nil || sid == "" {
+		t.Fatalf("建会话失败: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
-	req.Host = "dev.example.com"
+	body, _ := json.Marshal(map[string]any{
+		"response_type": "code",
+		"client_id":     "evil",
+		"redirect_uri":  "https://attacker.example/steal",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/mcp/oauth/confirm", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: store.SessionCookieName, Value: sid})
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("状态码 = %d, want 400", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "" {
-		t.Errorf("不能跳转到非白名单地址，却给了 Location: %s", loc)
+	if strings.Contains(w.Body.String(), "code=") {
+		t.Error("被拒的回调不能拿到任何授权码")
 	}
-	// 明文 http 的回调也要挡住（本机回环除外）。
+	// 明文 http 的第三方回调也要挡住（本机回环除外）。
 	if oauthRedirectAllowed("http://attacker.example/cb", "dev.example.com") {
 		t.Error("明文 http 的第三方回调必须被拒")
 	}
@@ -1298,70 +1344,5 @@ func TestMCPSponsorOnlyCanBeDisabled(t *testing.T) {
 	w := mcpPost(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("关掉门禁后匿名应可调用，状态码 = %d", w.Code)
-	}
-}
-
-// 授权页的 CSP **不能**含 form-action。
-//
-// Chrome 会把「表单提交后的 302 重定向」也纳入 form-action 检查：设成 'self' 时，
-// 提交后回跳客户端回调（如 oauth-redirect.googleusercontent.com）会被直接拦掉，
-// 用户看到的是「点了登录什么都没发生」。实测踩过，这里钉死。
-func TestOAuthAuthorizeCSPHasNoFormAction(t *testing.T) {
-	mux := NewRouter()
-	q := url.Values{
-		"response_type":         {"code"},
-		"client_id":             {"gemini"},
-		"redirect_uri":          {"https://oauth-redirect.googleusercontent.com/r/x"},
-		"code_challenge":        {"abc"},
-		"code_challenge_method": {"S256"},
-	}
-	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
-	req.Host = "dev.example.com"
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("授权页 = %d", w.Code)
-	}
-	csp := strings.ToLower(w.Header().Get("Content-Security-Policy"))
-	if csp == "" {
-		t.Fatal("授权页应带 CSP")
-	}
-	if strings.Contains(csp, "form-action") {
-		t.Errorf("CSP 不能含 form-action（会拦掉回跳客户端的 302）：%s", csp)
-	}
-	// 基本的收敛仍要在：不许加载外部脚本、不许被嵌套。
-	for _, want := range []string{"default-src 'none'", "frame-ancestors 'none'"} {
-		if !strings.Contains(csp, want) {
-			t.Errorf("CSP 缺少 %q：%s", want, csp)
-		}
-	}
-}
-
-// 授权页要和站点同一套视觉语言：品牌渐变条 + 衬线标题 + 站点主题色。
-func TestOAuthAuthorizePageMatchesSiteTheme(t *testing.T) {
-	mux := NewRouter()
-	q := url.Values{
-		"response_type": {"code"},
-		"client_id":     {"gemini"},
-		"redirect_uri":  {"https://oauth-redirect.googleusercontent.com/r/x"},
-	}
-	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
-	req.Host = "dev.example.com"
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	page := w.Body.String()
-	for _, want := range []string{
-		"linear-gradient(135deg,#FFB74D", // 品牌渐变（与 BRAND_GRADIENT 一致）
-		"#F7EEDD",                        // 浅色 surface
-		"#1E1812",                        // 深色 surface
-		"Noto Serif SC",                  // 衬线标题字族
-		"prefers-color-scheme",           // 跟随系统深浅色
-	} {
-		if !strings.Contains(page, want) {
-			t.Errorf("授权页缺少站点主题要素 %q", want)
-		}
-	}
-	if strings.Contains(page, "form-action") {
-		t.Error("页面不应再出现 form-action")
 	}
 }
