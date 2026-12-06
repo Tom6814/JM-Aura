@@ -383,7 +383,8 @@ function ConnectCard({ info }: { info: McpInfo }) {
                   Client ID / Client secret
                 </Typography>
                 <Typography variant="body2" sx={{ lineHeight: 1.8 }}>
-                  分别填你的站点账号与密码。若客户端随后弹出本站授权页，就在那一页填同一套。
+                  分别填你的站点账号与密码。客户端随后会打开本站的授权页：
+                  未登录会先让你登录一次，登录后点「授权并继续」即完成，之后它自己保存令牌。
                 </Typography>
               </Stack>
               <Divider />
