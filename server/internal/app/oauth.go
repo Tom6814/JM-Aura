@@ -498,6 +498,76 @@ func oauthTokenError(w http.ResponseWriter, status int, code, desc string) {
 }
 
 // —— 页面渲染 ——
+//
+// 这两页是**站点之外唯一的对外 HTML**，所以样式必须与站点同一套语言：
+// 墨韵纸感的暖色表面、衬线标题、4px 品牌渐变条、圆角卡片。
+// 手写 HTML 而不是上模板：整页几百字节，引 html/template 只为拼一个表单不划算，
+// 而且这里每个插值都过了 html.EscapeString，风险面比模板引擎更小。
+//
+// 颜色直接抄 frontend-react/src/theme.ts 的 M3 令牌（浅/深两套），
+// 不引 CSS 变量之外的任何依赖 —— 这页要在任何 MCP 客户端的内置浏览器里跑起来。
+
+const oauthPageCSS = `
+:root{
+  color-scheme:light dark;
+  --surface:#F7EEDD;--paper:#F2E8D5;--on-surface:#221A14;--on-variant:#52443A;
+  --outline:#D8C2B4;--primary:#825500;--on-primary:#FFFFFF;
+  --error:#BA1A1A;--error-bg:#FFDAD6;--hover:rgba(34,26,20,.05);
+  --brand:linear-gradient(135deg,#FFB74D 0%,#FB8C00 50%,#F4511E 100%);
+  --serif:"Noto Serif SC","Source Han Serif SC","Songti SC",SimSun,Georgia,serif;
+  --sans:'Inter','SF Pro Text',-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;
+}
+@media (prefers-color-scheme:dark){
+  :root{--surface:#1E1812;--paper:#241D16;--on-surface:#EDE0DC;--on-variant:#D0C3BB;
+  --outline:#4E433B;--primary:#FFB74D;--on-primary:#4A2C00;
+  --error:#F2B8B5;--error-bg:#4A1F1B;--hover:rgba(255,255,255,.06);}
+}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+  padding:24px 18px;background:var(--surface);color:var(--on-surface);
+  font:15px/1.6 var(--sans);
+  background-image:radial-gradient(120% 80% at 50% 0%,rgba(251,140,0,.10),transparent 62%);}
+.card{width:100%;max-width:420px;background:var(--paper);border:1px solid var(--outline);
+  border-radius:28px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.08)}
+@media (prefers-color-scheme:dark){.card{box-shadow:0 10px 30px rgba(0,0,0,.5)}}
+.stripe{height:4px;background:var(--brand)}
+.body{padding:26px 24px 20px}
+h1{margin:0;font-family:var(--serif);font-size:22px;font-weight:600;letter-spacing:.02em;text-align:center}
+.sub{margin:5px 0 0;font-size:13.5px;color:var(--on-variant);text-align:center}
+.who{margin:18px 0 0;padding:12px 14px;border-radius:16px;background:var(--hover);
+  font-size:12.5px;line-height:1.75;color:var(--on-variant)}
+.who b{color:var(--on-surface);font-weight:600;word-break:break-all}
+.err{margin:16px 0 0;padding:11px 13px;border-radius:14px;background:var(--error-bg);
+  color:var(--error);font-size:13px}
+label{display:block;margin-top:14px;font-size:12.5px;color:var(--on-variant)}
+input{display:block;width:100%;margin-top:6px;padding:12px 13px;font-size:15px;font-family:inherit;
+  color:var(--on-surface);background:transparent;border:1px solid var(--outline);
+  border-radius:14px;outline:none;-webkit-appearance:none;appearance:none}
+input:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(251,140,0,.20)}
+button{width:100%;margin-top:20px;padding:13px;font-size:15px;font-weight:600;font-family:inherit;
+  border:0;border-radius:16px;background:var(--primary);color:var(--on-primary);cursor:pointer}
+button:hover{filter:brightness(1.06)}
+button:active{filter:brightness(.96)}
+.foot{margin:14px 0 0;font-size:11.5px;line-height:1.75;color:var(--on-variant);opacity:.92}
+.foot+.foot{margin-top:8px}
+.foot a{color:inherit}
+`
+
+// oauthPageCSSHeaders 是所有授权页共用的响应头。
+//
+// 关键点：**不要设 form-action**。
+// 授权页的表单提交会 302 回客户端，而 Chrome 把「表单提交后的重定向」也纳入
+// form-action 检查 —— 设成 'self' 时回跳 code.googleusercontent.com 会被直接拦掉，
+// 现象是「点了登录没有任何反应」（控制台报 form-action 违规）。
+// 这个教训是实测出来的，别为「看起来更严」把它加回来。
+func oauthPageCSSHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+}
 
 func oauthClientLabel(clientID string) string {
 	if clientID == "" {
@@ -509,8 +579,7 @@ func oauthClientLabel(clientID string) string {
 	return "「" + clientID + "」"
 }
 
-// oauthRenderLogin 输出登录页。手写 HTML 而不是上模板：整页几百字节，
-// 引 html/template 只为拼一个表单不划算，而且这里每个插值都过了 html.EscapeString。
+// oauthRenderLogin 输出登录 + 授权页。
 func oauthRenderLogin(w http.ResponseWriter, status int, p oauthAuthorizeParams, errMsg, username string) {
 	host := ""
 	if u, err := url.Parse(p.redirectURI); err == nil {
@@ -518,46 +587,30 @@ func oauthRenderLogin(w http.ResponseWriter, status int, p oauthAuthorizeParams,
 	}
 	var b strings.Builder
 	b.WriteString(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">`)
-	b.WriteString(`<meta name="viewport" content="width=device-width,initial-scale=1">`)
+	b.WriteString(`<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`)
+	b.WriteString(`<meta name="color-scheme" content="light dark">`)
 	b.WriteString(`<meta name="robots" content="noindex,nofollow">`)
 	b.WriteString(`<title>授权登录 · JM-Aura</title><style>`)
-	b.WriteString(`:root{color-scheme:light dark}`)
-	b.WriteString(`*{box-sizing:border-box}`)
-	b.WriteString(`body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;`)
-	b.WriteString(`background:#F7F4FB;color:#1B1726;font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}`)
-	b.WriteString(`@media (prefers-color-scheme:dark){body{background:#131118;color:#EDE9F5}}`)
-	b.WriteString(`.card{width:100%;max-width:370px;padding:28px;border-radius:16px;background:#fff;box-shadow:0 8px 32px rgba(0,0,0,.10)}`)
-	b.WriteString(`@media (prefers-color-scheme:dark){.card{background:#1D1A26;box-shadow:0 8px 32px rgba(0,0,0,.5)}}`)
-	b.WriteString(`h1{margin:0 0 6px;font-size:19px;font-weight:650;letter-spacing:.01em}`)
-	b.WriteString(`.sub{margin:0 0 20px;font-size:13.5px;opacity:.72}`)
-	b.WriteString(`label{display:block;margin-bottom:14px;font-size:13px;opacity:.8}`)
-	b.WriteString(`input{display:block;width:100%;margin-top:6px;padding:11px 12px;font-size:15px;border-radius:10px;`)
-	b.WriteString(`border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit;outline:none}`)
-	b.WriteString(`input:focus{border-color:#9B6BFF;box-shadow:0 0 0 3px rgba(155,107,255,.18)}`)
-	b.WriteString(`button{width:100%;margin-top:6px;padding:12px;font-size:15px;font-weight:600;border:0;border-radius:10px;`)
-	b.WriteString(`background:#7B4DFF;color:#fff;cursor:pointer}`)
-	b.WriteString(`button:hover{background:#6B3DEB}`)
-	b.WriteString(`.err{margin:0 0 16px;padding:10px 12px;border-radius:10px;font-size:13px;`)
-	b.WriteString(`background:rgba(255,86,86,.12);color:#C62828}`)
-	b.WriteString(`@media (prefers-color-scheme:dark){.err{color:#FF9B9B}}`)
-	b.WriteString(`.foot{margin:18px 0 0;font-size:12px;line-height:1.65;opacity:.6}`)
-	b.WriteString(`.foot+.foot{margin-top:8px}`)
-	b.WriteString(`</style></head><body><main class="card">`)
-	b.WriteString(`<h1>授权登录</h1><p class="sub">`)
+	b.WriteString(oauthPageCSS)
+	b.WriteString(`</style></head><body><main class="card"><div class="stripe"></div><div class="body">`)
+	b.WriteString(`<h1>JM-Aura</h1><p class="sub">授权登录</p>`)
+	b.WriteString(`<div class="who">`)
 	b.WriteString(html.EscapeString(oauthClientLabel(p.clientID)))
-	b.WriteString(` 请求以你的 JM-Aura 账号身份访问`)
+	b.WriteString(` 请求以你的站点账号身份访问`)
 	if host != "" {
-		b.WriteString(`<br>回跳至 <b>`)
+		b.WriteString(`<br>授权后返回 <b>`)
 		b.WriteString(html.EscapeString(host))
 		b.WriteString(`</b>`)
 	}
-	b.WriteString(`</p>`)
+	b.WriteString(`</div>`)
 	if errMsg != "" {
 		b.WriteString(`<p class="err">`)
 		b.WriteString(html.EscapeString(errMsg))
 		b.WriteString(`</p>`)
 	}
-	b.WriteString(`<form method="post" action="/api/mcp/oauth/authorize">`)
+	// novalidate：不依赖浏览器原生校验气泡（各客户端内置浏览器表现不一），
+	// 空值交给服务端回一句人话。
+	b.WriteString(`<form method="post" action="/api/mcp/oauth/authorize" novalidate>`)
 	for _, kv := range [][2]string{
 		{"response_type", "code"},
 		{"client_id", p.clientID},
@@ -581,46 +634,40 @@ func oauthRenderLogin(w http.ResponseWriter, status int, p oauthAuthorizeParams,
 	b.WriteString(`" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required autofocus></label>`)
 	b.WriteString(`<label>密码<input name="password" type="password" autocomplete="current-password" required></label>`)
 	b.WriteString(`<button type="submit">授权并继续</button></form>`)
-	b.WriteString(`<p class="foot">这是 JM-Aura 自己的登录页。密码只用于校验是否本人，不会交给客户端。</p>`)
+	b.WriteString(`<p class="foot">这是站点的登录页：密码只用于校验是否本人，不会交给客户端。</p>`)
 	b.WriteString(`<p class="foot">授权后该客户端可读取你的收藏与阅读历史；若站点开放写操作，也能以你的身份发表评论。</p>`)
-	b.WriteString(`</main></body></html>`)
+	b.WriteString(`</div></main></body></html>`)
 
+	oauthPageCSSHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	// 登录页不该被任何页面嵌入，也不该把带参数的地址通过 Referer 带给第三方。
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(b.String()))
 }
 
+// oauthRenderError 输出与授权页同款的错误页。
 func oauthRenderError(w http.ResponseWriter, status int, title, detail string) {
 	var b strings.Builder
 	b.WriteString(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">`)
-	b.WriteString(`<meta name="viewport" content="width=device-width,initial-scale=1">`)
-	b.WriteString(`<meta name="robots" content="noindex,nofollow"><title>授权失败 · JM-Aura</title><style>`)
-	b.WriteString(`body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;`)
-	b.WriteString(`background:#F7F4FB;color:#1B1726;font:15px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}`)
-	b.WriteString(`@media (prefers-color-scheme:dark){body{background:#131118;color:#EDE9F5}}`)
-	b.WriteString(`.box{max-width:420px;padding:26px;border-radius:14px;background:#fff;box-shadow:0 8px 32px rgba(0,0,0,.10)}`)
-	b.WriteString(`@media (prefers-color-scheme:dark){.box{background:#1D1A26}}`)
-	b.WriteString(`h1{margin:0 0 10px;font-size:17px}p{margin:0;font-size:13.5px;opacity:.72}`)
-	b.WriteString(`</style></head><body><div class="box"><h1>`)
+	b.WriteString(`<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`)
+	b.WriteString(`<meta name="color-scheme" content="light dark">`)
+	b.WriteString(`<meta name="robots" content="noindex,nofollow"><title>`)
 	b.WriteString(html.EscapeString(title))
-	b.WriteString(`</h1><p>`)
+	b.WriteString(` · JM-Aura</title><style>`)
+	b.WriteString(oauthPageCSS)
+	b.WriteString(`</style></head><body><main class="card"><div class="stripe"></div><div class="body">`)
+	b.WriteString(`<h1>`)
+	b.WriteString(html.EscapeString(title))
+	b.WriteString(`</h1><p class="sub">`)
 	b.WriteString(html.EscapeString(detail))
-	b.WriteString(`</p></div></body></html>`)
+	b.WriteString(`</p><p class="foot">可以直接关闭这个页面，回到你的 AI 客户端重试。</p>`)
+	b.WriteString(`</div></main></body></html>`)
+
+	oauthPageCSSHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(b.String()))
 }
 
-// oauthEndpointURL 拼出绝对地址；拿不到 host 时回落相对路径（页面自会处理）。
 func oauthEndpointURL(r *http.Request, path string) string {
 	if base := oauthBaseURL(r); base != "" {
 		return base + path

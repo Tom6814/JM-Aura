@@ -1300,3 +1300,68 @@ func TestMCPSponsorOnlyCanBeDisabled(t *testing.T) {
 		t.Fatalf("关掉门禁后匿名应可调用，状态码 = %d", w.Code)
 	}
 }
+
+// 授权页的 CSP **不能**含 form-action。
+//
+// Chrome 会把「表单提交后的 302 重定向」也纳入 form-action 检查：设成 'self' 时，
+// 提交后回跳客户端回调（如 oauth-redirect.googleusercontent.com）会被直接拦掉，
+// 用户看到的是「点了登录什么都没发生」。实测踩过，这里钉死。
+func TestOAuthAuthorizeCSPHasNoFormAction(t *testing.T) {
+	mux := NewRouter()
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"gemini"},
+		"redirect_uri":          {"https://oauth-redirect.googleusercontent.com/r/x"},
+		"code_challenge":        {"abc"},
+		"code_challenge_method": {"S256"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
+	req.Host = "dev.example.com"
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("授权页 = %d", w.Code)
+	}
+	csp := strings.ToLower(w.Header().Get("Content-Security-Policy"))
+	if csp == "" {
+		t.Fatal("授权页应带 CSP")
+	}
+	if strings.Contains(csp, "form-action") {
+		t.Errorf("CSP 不能含 form-action（会拦掉回跳客户端的 302）：%s", csp)
+	}
+	// 基本的收敛仍要在：不许加载外部脚本、不许被嵌套。
+	for _, want := range []string{"default-src 'none'", "frame-ancestors 'none'"} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("CSP 缺少 %q：%s", want, csp)
+		}
+	}
+}
+
+// 授权页要和站点同一套视觉语言：品牌渐变条 + 衬线标题 + 站点主题色。
+func TestOAuthAuthorizePageMatchesSiteTheme(t *testing.T) {
+	mux := NewRouter()
+	q := url.Values{
+		"response_type": {"code"},
+		"client_id":     {"gemini"},
+		"redirect_uri":  {"https://oauth-redirect.googleusercontent.com/r/x"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/mcp/oauth/authorize?"+q.Encode(), nil)
+	req.Host = "dev.example.com"
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	page := w.Body.String()
+	for _, want := range []string{
+		"linear-gradient(135deg,#FFB74D", // 品牌渐变（与 BRAND_GRADIENT 一致）
+		"#F7EEDD",                        // 浅色 surface
+		"#1E1812",                        // 深色 surface
+		"Noto Serif SC",                  // 衬线标题字族
+		"prefers-color-scheme",           // 跟随系统深浅色
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("授权页缺少站点主题要素 %q", want)
+		}
+	}
+	if strings.Contains(page, "form-action") {
+		t.Error("页面不应再出现 form-action")
+	}
+}
