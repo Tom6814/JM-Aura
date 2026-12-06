@@ -71,8 +71,27 @@ Gemini 的「Connect to an MCP server」只给 **MCP Server URL + Client ID + Cl
 | `/.well-known/oauth-protected-resource` | RFC 9728 受保护资源元数据 |
 | `/.well-known/oauth-authorization-server` | RFC 8414 授权服务器元数据 |
 | `/api/mcp/oauth/register` | 动态客户端注册（RFC 7591，不存表） |
-| `/api/mcp/oauth/authorize` | 登录 + 授权页（本站自己的表单） |
+| `/api/mcp/oauth/authorize` | 授权入口：**只做跳转**，不渲染任何 HTML |
+| `/api/mcp/oauth/confirm` | 站内授权页调用的 JSON 接口：校验参数、发授权码 |
 | `/api/mcp/oauth/token` | 换令牌；`authorization_code` 与 `client_credentials` 两种 |
+
+授权界面**不是**服务端渲染的页面，而是站点自己的 React 页面 `/oauth/authorize`：
+
+```
+客户端打开 /api/mcp/oauth/authorize?...
+  ├─ 未登录 → 302 /login?next=<原地址>   （站内登录页，登录后自动回来）
+  └─ 已登录 → 302 /oauth/authorize?...   （站内授权页，与站点同主题同组件）
+                └─ 点「授权并继续」→ POST /api/mcp/oauth/confirm → 返回跳转地址
+                      └─ 浏览器整页跳到客户端回调，带上 code/state/iss
+```
+
+这样做的好处是授权页永远跟着站点主题走（深浅色、字体、组件都一致），
+不需要为授权再维护一份独立样式。
+
+> 踩坑记录：早期版本让服务端自己渲染登录页，并加了 `form-action 'self'` 的 CSP。
+> Chrome 会把「表单提交后的 302 重定向」也纳入 form-action 检查，于是提交后回跳客户端
+> 被直接拦掉，现象是**点了登录毫无反应**。现在页面在站内、由 JS 触发跳转，不存在这个限制；
+> 若日后又出现服务端渲染的表单页，别给 form-action。
 
 三个设计取舍：
 
