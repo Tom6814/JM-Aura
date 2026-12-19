@@ -1,0 +1,4538 @@
+use crate::{
+    bika::Bika,
+    img::Img,
+    jm::{Jm, IMAGE_DOMAINS},
+    state::{create_session, hash_pw, norm_user, random_b64, session_user, verify_pw, Store},
+    util::*,
+};
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+    Extension, Json, Router,
+};
+use base64::{engine::general_purpose, Engine as _};
+use bytes::Bytes;
+use futures::StreamExt;
+use include_dir::{include_dir, Dir};
+use rand::RngCore;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+static WEBDIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../server/internal/app/webdist");
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Store,
+    pub jm: Jm,
+    pub bika: Bika,
+    pub img: Img,
+    pub dl: crate::download::Dl,
+    pub online: Arc<dashmap::DashMap<String, i64>>,
+}
+#[derive(Clone)]
+pub struct Identity {
+    pub user: String,
+    pub site_user: String,
+    pub guest: bool,
+}
+pub fn qv(q: &HashMap<String, String>, k: &str, def: &str) -> String {
+    q.get(k).cloned().unwrap_or_else(|| def.into())
+}
+pub fn qi(q: &HashMap<String, String>, k: &str, def: i64) -> i64 {
+    q.get(k).and_then(|x| x.parse().ok()).unwrap_or(def)
+}
+fn env(data: Value) -> Json<Value> {
+    Json(ok(data))
+}
+fn fail(st: i64, msg: &str) -> Json<Value> {
+    Json(errst(st, msg))
+}
+
+static PACKED_HIT: AtomicU64 = AtomicU64::new(0);
+static PACKED_MISS: AtomicU64 = AtomicU64::new(0);
+struct PackedJson {
+    plain: Bytes,
+    gzip: Bytes,
+    exp: i64,
+}
+static JSON_RESP_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Arc<PackedJson>>> =
+    once_cell::sync::Lazy::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(32 * 1024 * 1024)
+            .weigher(|_: &String, v: &Arc<PackedJson>| -> u32 {
+                (v.plain.len() + v.gzip.len() + 128).min(u32::MAX as usize) as u32
+            })
+            .build()
+    });
+fn packed_lookup(key: &str, h: &HeaderMap) -> Option<Response> {
+    let accepts_gzip = h
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|x| x.to_str().ok())
+        .map(|x| x.split(',').any(|v| v.trim().starts_with("gzip")))
+        .unwrap_or(false);
+    let cache_key = format!("{key}|gz:{accepts_gzip}");
+    let p = JSON_RESP_CACHE.get(&cache_key)?;
+    if p.exp <= now() {
+        return None;
+    }
+    PACKED_HIT.fetch_add(1, Ordering::Relaxed);
+    let body = if accepts_gzip {
+        p.gzip.clone()
+    } else {
+        p.plain.clone()
+    };
+    let mut r = Response::new(Body::from(body));
+    let hs = r.headers_mut();
+    hs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    hs.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    hs.insert("x-response-cache", HeaderValue::from_static("hit"));
+    if accepts_gzip {
+        hs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Some(r)
+}
+fn packed_json(key: String, ttl: u64, h: &HeaderMap, data: Value) -> Response {
+    packed_value(key, ttl, h, data, true)
+}
+fn packed_raw_json(key: String, ttl: u64, h: &HeaderMap, data: Value) -> Response {
+    packed_value(key, ttl, h, data, false)
+}
+fn packed_value(key: String, ttl: u64, h: &HeaderMap, data: Value, wrap: bool) -> Response {
+    let accepts_gzip = h
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|x| x.to_str().ok())
+        .map(|x| x.split(',').any(|v| v.trim().starts_with("gzip")))
+        .unwrap_or(false);
+    let cache_key = format!("{key}|gz:{accepts_gzip}");
+    if let Some(p) = JSON_RESP_CACHE.get(&cache_key) {
+        if p.exp > now() {
+            PACKED_HIT.fetch_add(1, Ordering::Relaxed);
+            let body = if accepts_gzip {
+                p.gzip.clone()
+            } else {
+                p.plain.clone()
+            };
+            let mut r = Response::new(Body::from(body));
+            let hs = r.headers_mut();
+            hs.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            hs.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+            hs.insert("x-response-cache", HeaderValue::from_static("hit"));
+            if accepts_gzip {
+                hs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            return r;
+        }
+    }
+
+    PACKED_MISS.fetch_add(1, Ordering::Relaxed);
+    let body_value = if wrap { ok(data) } else { data };
+    let plain = Bytes::from(serde_json::to_vec(&body_value).unwrap_or_else(|_| b"null".to_vec()));
+    let gzip = {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(
+            Vec::with_capacity(plain.len() / 3 + 64),
+            flate2::Compression::new(6),
+        );
+        let _ = e.write_all(&plain);
+        Bytes::from(e.finish().unwrap_or_else(|_| plain.to_vec()))
+    };
+    let p = Arc::new(PackedJson {
+        plain: plain.clone(),
+        gzip: gzip.clone(),
+        exp: now() + ttl as i64,
+    });
+    JSON_RESP_CACHE.insert(cache_key, p.clone());
+    let body = if accepts_gzip { gzip } else { plain };
+    let mut r = Response::new(Body::from(body));
+    let hs = r.headers_mut();
+    hs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    hs.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    hs.insert("x-response-cache", HeaderValue::from_static("miss"));
+    if accepts_gzip {
+        hs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    r
+}
+fn uncached_rule(st: &AppState, id: &Identity, src: &str) -> bool {
+    !rule_active(&filter_rule(&st.store, &id.user, src))
+}
+fn json_resp_cache_stats() -> Value {
+    json!({"entries":JSON_RESP_CACHE.entry_count(),"bytes":JSON_RESP_CACHE.weighted_size(),"hits":PACKED_HIT.load(Ordering::Relaxed),"misses":PACKED_MISS.load(Ordering::Relaxed)})
+}
+fn parse_cookies(h: &HeaderMap) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for v in h.get_all(header::COOKIE) {
+        if let Ok(s) = v.to_str() {
+            for p in s.split(';') {
+                if let Some((a, b)) = p.trim().split_once('=') {
+                    out.insert(a.into(), b.into());
+                }
+            }
+        }
+    }
+    out
+}
+pub async fn identity_mw(
+    State(st): State<AppState>,
+    mut req: Request<Body>,
+    next: middleware::Next,
+) -> Response {
+    let c = parse_cookies(req.headers());
+    let mut site = String::new();
+    if let Some(sid) = c.get("jm_aura_sid") {
+        site = session_user(&st.store, sid);
+    }
+    if site.is_empty() {
+        if let Some(auth) = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|x| x.to_str().ok())
+        {
+            if let Some(tok) = auth.strip_prefix("Bearer ") {
+                if let Some(rec) = OAUTH_TOKENS.get(tok) {
+                    site = s(rec.get("user"));
+                }
+            }
+            if site.is_empty() {
+                if let Some(b64) = auth.strip_prefix("Basic ") {
+                    if let Ok(raw) = general_purpose::STANDARD.decode(b64) {
+                        if let Ok(txt) = String::from_utf8(raw) {
+                            if let Some((u, p)) = txt.split_once(':') {
+                                let nu = norm_user(u);
+                                if verify_pw(&st.store.doc("site_users.json"), &nu, p) {
+                                    site = nu;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut user = site.clone();
+    let mut newgid = None;
+    if user.is_empty() {
+        if let Some(g) = c
+            .get("jm_aura_gid")
+            .filter(|x| x.len() >= 8 && x.len() < 100)
+        {
+            user = format!("g:{g}");
+        } else {
+            let g = random_b64(18);
+            user = format!("g:{g}");
+            newgid = Some(g);
+        }
+    }
+    st.online.insert(user.clone(), now());
+    let id = Identity {
+        user: user.clone(),
+        site_user: site,
+        guest: user.starts_with("g:"),
+    };
+    req.extensions_mut().insert(id);
+    let mut resp = next.run(req).await;
+    if let Some(g) = newgid {
+        if let Ok(v) = HeaderValue::from_str(&format!(
+            "jm_aura_gid={g}; Path=/; Max-Age=31536000; SameSite=Lax"
+        )) {
+            resp.headers_mut().insert(header::SET_COOKIE, v);
+        }
+    }
+    let cutoff = now() - 120;
+    st.online.retain(|_, v| *v > cutoff);
+    resp
+}
+fn id_of(req: &axum::http::request::Parts) -> Identity {
+    req.extensions
+        .get::<Identity>()
+        .cloned()
+        .unwrap_or(Identity {
+            user: "anon".into(),
+            site_user: String::new(),
+            guest: true,
+        })
+}
+fn cookies_for(st: &Store, id: &Identity) -> HashMap<String, String> {
+    st.read_cookies(&id.user)
+}
+fn bytes_resp(data: Bytes, ct: &str, cache: &str) -> Response {
+    let len = data.len();
+    let mut r = Response::new(Body::from(data));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(ct).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_str(cache).unwrap_or(HeaderValue::from_static("no-cache")),
+    );
+    r.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&len.to_string()).unwrap(),
+    );
+    r
+}
+fn mime(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
+    let mut p = req.uri().path().trim_start_matches('/').to_string();
+    if p.is_empty() {
+        p = "index.html".into()
+    }
+    if p.contains("..") {
+        p = "index.html".into()
+    }
+    let ae = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut name = p.clone();
+    let mut enc = "";
+    if ae.contains("br") && WEBDIST.get_file(format!("{p}.br")).is_some() {
+        name = format!("{p}.br");
+        enc = "br"
+    } else if ae.contains("gzip") && WEBDIST.get_file(format!("{p}.gz")).is_some() {
+        name = format!("{p}.gz");
+        enc = "gzip"
+    }
+    let missing_file = !WEBDIST.get_file(&p).is_some() && p.contains('.');
+    let f = WEBDIST
+        .get_file(&name)
+        .or_else(|| WEBDIST.get_file(&p))
+        .or_else(|| {
+            if missing_file {
+                None
+            } else {
+                WEBDIST.get_file(if enc == "br" {
+                    "index.html.br"
+                } else if enc == "gzip" {
+                    "index.html.gz"
+                } else {
+                    "index.html"
+                })
+            }
+        });
+    let Some(f) = f else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let isindex = p == "index.html" || !p.contains('.');
+    let mut r = Response::new(Body::from(Bytes::from_static(f.contents())));
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(if isindex {
+            "text/html; charset=utf-8"
+        } else {
+            mime(&p)
+        }),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if isindex {
+            "no-cache"
+        } else {
+            "public, max-age=31536000, immutable"
+        }),
+    );
+    if !enc.is_empty() {
+        h.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_str(enc).unwrap(),
+        );
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    r
+}
+
+pub async fn site_login(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let u = norm_user(body.get("username").and_then(|x| x.as_str()).unwrap_or(""));
+    let pw = body.get("password").and_then(|x| x.as_str()).unwrap_or("");
+    if u.is_empty() || pw.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(errst(1002, "Username and password required")),
+        )
+            .into_response();
+    }
+    match st.jm.login(&u, pw).await {
+        Err(e) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(errst(1002, &format!("JM Login failed: {e}"))),
+            )
+                .into_response()
+        }
+        Ok((_raw, captured)) => {
+            let salt = random_b64(16);
+            let sb = general_purpose::STANDARD
+                .decode(&salt)
+                .unwrap_or_else(|_| salt.as_bytes().to_vec());
+            let h = hash_pw(pw, &sb);
+            st.store.update("site_users.json",json!({}),true,|d|{let old_admin=d.get(&u).and_then(|x|x.get("is_admin")).and_then(|x|x.as_bool()).unwrap_or(false);d.as_object_mut().unwrap().insert(u.clone(),json!({"salt_b64":general_purpose::STANDARD.encode(&sb),"hash_b64":general_purpose::STANDARD.encode(h),"is_admin":old_admin,"created_at":now()}));});
+            cred_set(&st, &u, &u, pw);
+            st.store.write_cookies(&u, &captured);
+            jm_profile_store(&st, &u, &_raw);
+            let sid = create_session(&st.store, &u);
+            let mut resp=Json(ok(json!({"username":u,"is_admin":st.store.doc("site_users.json").get(&u).and_then(|x|x.get("is_admin")).and_then(|x|x.as_bool()).unwrap_or(false)}))).into_response();
+            if let Ok(v) = HeaderValue::from_str(&format!(
+                "jm_aura_sid={sid}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax"
+            )) {
+                resp.headers_mut().insert(header::SET_COOKIE, v);
+            }
+            resp
+        }
+    }
+}
+pub async fn site_me(State(st): State<AppState>, id: Extension<Identity>) -> Json<Value> {
+    let id = id.0;
+    if id.site_user.is_empty() {
+        return fail(1014, "未登录");
+    }
+    let admin = st
+        .store
+        .doc("site_users.json")
+        .get(&id.site_user)
+        .and_then(|x| x.get("is_admin"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    env(json!({"username":id.site_user,"is_admin":admin}))
+}
+pub async fn site_logout(State(st): State<AppState>, req: Request<Body>) -> Response {
+    if let Some(c) = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|x| x.to_str().ok())
+    {
+        for p in c.split(';') {
+            if let Some((a, b)) = p.trim().split_once('=') {
+                if a == "jm_aura_sid" {
+                    st.store.update("site_sessions.json", json!({}), true, |d| {
+                        d.as_object_mut().unwrap().remove(b);
+                    });
+                }
+            }
+        }
+    }
+    let mut resp = Json(ok(json!({"status":"success"}))).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("jm_aura_sid=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax"),
+    );
+    resp
+}
+pub async fn site_online(State(st): State<AppState>) -> Json<Value> {
+    env(json!({"online":st.online.len()}))
+}
+pub async fn config_get(State(st): State<AppState>, id: Extension<Identity>) -> Json<Value> {
+    let id = id.0;
+    let u = if id.site_user.is_empty() {
+        String::new()
+    } else {
+        crate::api::cred_user(&st, &id.site_user)
+    };
+    Json(
+        json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":!u.is_empty(),"data":{"username":u,"is_logged_in":!id.user.is_empty()}}),
+    )
+}
+pub fn cred_active(st: &AppState, site: &str) -> String {
+    let d = st.store.doc("credentials.json");
+    s(d.pointer(&format!("/users/{}/active", site)))
+}
+pub fn cred_get(st: &AppState, site: &str) -> (String, String) {
+    let d = st.store.doc("credentials.json");
+    let mut u = cred_active(st, site);
+    if u.is_empty() {
+        let mut keys: Vec<String> = d
+            .pointer(&format!("/users/{}/accounts", site))
+            .and_then(|x| x.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        u = keys.first().cloned().unwrap_or_default()
+    }
+    let p = s(d.pointer(&format!("/users/{}/accounts/{}/password_plain", site, u)));
+    (u, p)
+}
+pub fn cred_set(st: &AppState, site: &str, user: &str, pass: &str) {
+    st.store
+        .update("credentials.json", json!({"v":2,"users":{}}), true, |d| {
+            if !d.is_object() {
+                *d = json!({"v":2,"users":{}})
+            }
+            let root = d.as_object_mut().unwrap();
+            if !root.contains_key("users") {
+                root.insert("users".into(), json!({}));
+            }
+            let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+            if !users.contains_key(site) {
+                users.insert(site.into(), json!({"accounts":{}}));
+            }
+            let b = users.get_mut(site).unwrap().as_object_mut().unwrap();
+            if !b.contains_key("accounts") {
+                b.insert("accounts".into(), json!({}));
+            }
+            let acc = b.get_mut("accounts").unwrap().as_object_mut().unwrap();
+            acc.insert(
+                user.into(),
+                json!({"password_plain":pass,"password_keyring":false}),
+            );
+            b.insert("active".into(), json!(user));
+        });
+}
+pub fn cred_clear(st: &AppState, site: &str) {
+    st.store
+        .update("credentials.json", json!({"v":2,"users":{}}), true, |d| {
+            if let Some(b) = d
+                .pointer_mut(&format!("/users/{site}"))
+                .and_then(|x| x.as_object_mut())
+            {
+                b.insert("accounts".into(), json!({}));
+                b.remove("active");
+            }
+        });
+}
+pub fn cred_user(st: &AppState, site: &str) -> String {
+    cred_active(st, site)
+}
+pub async fn credentials_get(State(st): State<AppState>, id: Extension<Identity>) -> Json<Value> {
+    let id = id.0;
+    let u = cred_user(&st, &id.site_user);
+    env(json!({"has_saved":!u.is_empty(),"username":u}))
+}
+pub async fn credentials_del(State(st): State<AppState>, id: Extension<Identity>) -> Json<Value> {
+    let id = id.0;
+    if !id.site_user.is_empty() {
+        cred_clear(&st, &id.site_user)
+    }
+    env(json!({"status":"success"}))
+}
+
+fn parsev(b: &Bytes) -> Result<Value, String> {
+    serde_json::from_slice(b).map_err(|e| e.to_string())
+}
+fn v2sum(item: &Value, withcat: bool) -> Option<Value> {
+    let mut x = comic_summary(item)?;
+    let mut m = item.clone();
+    if let Some(o) = m.as_object_mut() {
+        o.insert(
+            "album_id".into(),
+            x.get("comic_id").cloned().unwrap_or_default(),
+        );
+    }
+    if std::env::var("JM_AURA_LIST_RAW")
+        .map(|x| matches!(x.as_str(), "1" | "true" | "on"))
+        .unwrap_or(false)
+    {
+        x.as_object_mut()?.insert("raw".into(), m);
+    }
+    if !withcat {
+        x.as_object_mut()?.remove("category");
+    }
+    Some(x)
+}
+fn v2list(data: &Value, withcat: bool) -> Vec<Value> {
+    let empty = vec![];
+    let a = data
+        .get("content")
+        .or(data.get("list"))
+        .and_then(|x| x.as_array())
+        .unwrap_or(&empty);
+    a.iter().filter_map(|x| v2sum(x, withcat)).collect()
+}
+async fn jm_data(
+    st: &AppState,
+    id: &Identity,
+    path: &str,
+    q: Vec<(String, String)>,
+    shared: bool,
+) -> Result<Value, String> {
+    let ck = st.store.read_cookies(&id.user);
+    let b = st.jm.get(path, q, ck, shared).await?;
+    parsev(&b)
+}
+fn collect_cover_urls(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for k in ["image", "cover_url"] {
+                if let Some(x) = m.get(k).and_then(|x| x.as_str()) {
+                    if x.starts_with("http") && !out.iter().any(|y| y == x) {
+                        out.push(x.into())
+                    }
+                }
+            }
+            for x in m.values() {
+                collect_cover_urls(x, out)
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                collect_cover_urls(x, out)
+            }
+        }
+        _ => {}
+    }
+}
+fn prewarm_covers(st: AppState, v: &Value) {
+    let mut urls = vec![];
+    collect_cover_urls(v, &mut urls);
+    if urls.is_empty() {
+        return;
+    }
+    urls.truncate(240);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        futures::stream::iter(urls.into_iter().map(|u| {
+            let st = st.clone();
+            async move {
+                if let Ok(raw) = st.img.fetch_fast(&u, 5).await {
+                    if crate::img::dimensions(&raw.0)
+                        .map(|(sw, _)| sw > 336)
+                        .unwrap_or(false)
+                    {
+                        let key = format!("thumb:320:{u}");
+                        let src = raw.0.clone();
+                        let _ = st
+                            .img
+                            .transform(key, &src, move |b| crate::img::thumb(b, 320))
+                            .await;
+                    }
+                }
+            }
+        }))
+        .buffer_unordered(2)
+        .collect::<Vec<_>>()
+        .await;
+    });
+}
+fn fillcovers(mut v: Value) -> Value {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                let id = s(m.get("id").or(m.get("album_id")));
+                if !id.is_empty() && !truthy(m.get("image").unwrap_or(&Value::Null)) {
+                    m.insert("image".into(), json!(cover_url(&id)));
+                }
+                for x in m.values_mut() {
+                    walk(x)
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    walk(x)
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&mut v);
+    v
+}
+pub async fn api_promote(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    let page = qv(&q, "page", "0");
+    let key = format!("promote:{page}");
+    if !rule_active(&filter_rule(&st.store, &id.user, "jm")) {
+        if let Some(r) = packed_lookup(&key, &h) {
+            return r;
+        }
+    }
+    match jm_data(&st, &id, "/promote", vec![("page".into(), page)], true).await {
+        Ok(v) => {
+            let rule = filter_rule(&st.store, &id.user, "jm");
+            if rule_active(&rule) {
+                Json(mask_legacy_value(fillcovers(v), &rule)).into_response()
+            } else {
+                let out = fillcovers(v);
+                prewarm_covers(st.clone(), &out);
+                packed_raw_json(key, 30, &h, out)
+            }
+        }
+        Err(e) => fail(1002, &e).into_response(),
+    }
+}
+pub async fn api_latest(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    let page = qv(&q, "page", "0");
+    let key = format!("latest:{page}");
+    if let Some(r) = packed_lookup(&key, &h) {
+        return r;
+    }
+    match jm_data(&st, &id, "/latest", vec![("page".into(), page)], true).await {
+        Ok(v) => {
+            let out = fillcovers(v);
+            prewarm_covers(st.clone(), &out);
+            packed_raw_json(key, 15, &h, out)
+        }
+        Err(e) => fail(1002, &e).into_response(),
+    }
+}
+pub async fn v2_caps(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    if src == "bika" {
+        return env(
+            json!({"source":"bika","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":false,"like":true,"comment":true,"comment_like":false,"novel":false,"novel_export":false,"download":true,"checkin":true,"register":true,"daily":true},"logged_in":!s(st.store.doc(&format!("bika/{}.json",crate::state::safe_user(&id.site_user))).get("token")).is_empty(),"public_account":!(std::env::var("BIKA_ACCOUNT").unwrap_or_default().is_empty()||std::env::var("BIKA_PASSWORD").unwrap_or_default().is_empty())}),
+        );
+    }
+    env(
+        json!({"source":"jm","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":true,"like":true,"comment":true,"comment_like":true,"novel":true,"novel_export":true,"download":true,"checkin":true},"logged_in":!cred_user(&st,&id.site_user).is_empty(),"register_url":"https://18comic.ink/signup"}),
+    )
+}
+pub async fn v2_categories(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(reqwest::Method::GET, "/categories", vec![], None, &tok)
+            .await
+        {
+            Ok(d) => return env(d.get("categories").cloned().unwrap_or(json!([]))),
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    match jm_data(&st, &id, "/categories", vec![], true).await {
+        Ok(v) => env(v
+            .get("categories")
+            .cloned()
+            .or(v.get("data").cloned())
+            .unwrap_or(json!([]))),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_search(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    let page = qv(&q, "page", "1");
+    let kw = qv(&q, "q", "");
+    let packed_key = format!("v2search:{kw}:{page}");
+    if src != "bika" && uncached_rule(&st, &id, &src) {
+        if let Some(r) = packed_lookup(&packed_key, &h) {
+            return r;
+        }
+    }
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        let body = json!({"sort":"dd","keyword":kw,"categories":[]});
+        match st
+            .bika
+            .request(
+                reqwest::Method::POST,
+                &format!("/comics/advanced-search?page={page}"),
+                vec![("page".into(), page)],
+                Some(body),
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => {
+                let docs = d
+                    .pointer("/comics/docs")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()))
+                    .into_response();
+            }
+            Err(e) => return fail(1002, &e).into_response(),
+        }
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/search",
+        vec![
+            ("search_query".into(), kw.clone()),
+            ("o".into(), "mr".into()),
+            ("page".into(), page.clone()),
+        ],
+        true,
+    )
+    .await
+    {
+        Ok(v) => {
+            let out = json!(filter_summaries(&st, &id, &src, v2list(&v, true)));
+            prewarm_covers(st.clone(), &out);
+            if uncached_rule(&st, &id, &src) {
+                packed_json(packed_key, 30, &h, out)
+            } else {
+                env(out).into_response()
+            }
+        }
+        Err(e) => fail(1002, &e).into_response(),
+    }
+}
+pub async fn v2_leaderboard(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    let page = qv(&q, "page", "1");
+    let cat = qv(&q, "category", "0");
+    let sort = qv(&q, "sort", "mr");
+    let tag = qv(&q, "tag", "");
+    let packed_key = format!("v2leader:{cat}:{sort}:{tag}:{page}");
+    if src != "bika" && uncached_rule(&st, &id, &src) {
+        if let Some(r) = packed_lookup(&packed_key, &h) {
+            return r;
+        }
+    }
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        let tt = match qv(&q, "period", "H24").as_str() {
+            "D7" | "7d" | "week" => "D7",
+            "D30" | "30d" | "month" => "D30",
+            _ => "H24",
+        };
+        match st
+            .bika
+            .request(
+                reqwest::Method::GET,
+                "/comics/leaderboard",
+                vec![("tt".into(), tt.into()), ("ct".into(), "VC".into())],
+                None,
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => {
+                let docs = d
+                    .get("comics")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()))
+                    .into_response();
+            }
+            Err(e) => return fail(1002, &e).into_response(),
+        }
+    }
+    let (path, qq) = if !tag.is_empty() {
+        (
+            "/search",
+            vec![
+                ("search_query".into(), tag.clone()),
+                (
+                    "o".into(),
+                    if sort.is_empty() {
+                        "tf".into()
+                    } else {
+                        sort.clone()
+                    },
+                ),
+                ("page".into(), page.clone()),
+            ],
+        )
+    } else {
+        (
+            "/categories/filter",
+            vec![
+                ("page".into(), page.clone()),
+                ("o".into(), sort.clone()),
+                ("c".into(), cat.clone()),
+            ],
+        )
+    };
+    match jm_data(&st, &id, path, qq, true).await {
+        Ok(v) => {
+            let out = json!(filter_summaries(&st, &id, &src, v2list(&v, false)));
+            prewarm_covers(st.clone(), &out);
+            if uncached_rule(&st, &id, &src) {
+                packed_json(packed_key, 30, &h, out)
+            } else {
+                env(out).into_response()
+            }
+        }
+        Err(e) => fail(1002, &e).into_response(),
+    }
+}
+pub async fn v2_random(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(reqwest::Method::GET, "/comics/random", vec![], None, &tok)
+            .await
+        {
+            Ok(d) => {
+                let docs = d
+                    .get("comics")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()));
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    use rand::seq::SliceRandom;
+    let sorts = ["mr", "tf", "mv", "mp"];
+    let specs = {
+        let mut rng = rand::rng();
+        (0..5)
+            .map(|_| {
+                use rand::Rng;
+                (
+                    (rng.random_range(1..=50)).to_string(),
+                    sorts[rng.random_range(0..sorts.len())],
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let results = futures::future::join_all(specs.into_iter().map(|(page, sort)| {
+        let st = st.clone();
+        let id = id.clone();
+        async move {
+            jm_data(
+                &st,
+                &id,
+                "/categories/filter",
+                vec![
+                    ("page".into(), page),
+                    ("o".into(), sort.into()),
+                    ("c".into(), "0".into()),
+                ],
+                true,
+            )
+            .await
+            .ok()
+        }
+    }))
+    .await;
+    let mut pool = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for v in results.into_iter().flatten() {
+        for x in v2list(&v, false) {
+            let cid = s(x.get("comic_id"));
+            if !cid.is_empty() && seen.insert(cid) {
+                pool.push(x)
+            }
+        }
+    }
+    let mut rng = rand::rng();
+    pool.shuffle(&mut rng);
+    pool.truncate(10);
+    env(json!(filter_summaries(&st, &id, &src, pool)))
+}
+async fn v2_comic_data(st: &AppState, id: &Identity, src: &str, cid: &str) -> Json<Value> {
+    if src == "bika" {
+        return bika_comic_detail(&st, &id, &cid).await;
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/album",
+        vec![
+            ("comicName".into(), "".into()),
+            ("id".into(), cid.to_string()),
+        ],
+        true,
+    )
+    .await
+    {
+        Ok(v) => {
+            let mut chapters = vec![];
+            for (idx, ep) in arr(v.get("series")).iter().enumerate() {
+                let eid = s(ep.get("id"));
+                if eid.is_empty() {
+                    continue;
+                }
+                let mut title = s(ep.get("name"));
+                if title.is_empty() {
+                    title = format!(
+                        "第 {} 话",
+                        s(ep.get("sort")).parse::<i64>().unwrap_or((idx + 1) as i64)
+                    )
+                }
+                chapters.push(json!({"id":eid,"title":title,"order":idx}))
+            }
+            if chapters.is_empty() {
+                chapters.push(json!({"id":cid,"title":"第 1 话","order":0}))
+            }
+            let author = crate::util::author(v.get("author"));
+            let cover = cover_url(&cid);
+            let fav = st
+                .store
+                .doc("jm_favorites.json")
+                .get(&id.user)
+                .and_then(|x| x.get(&cid))
+                .is_some();
+            {
+                let detail = json!({"source":"jm","comic_id":cid,"title":s(v.get("name")),"author":author,"cover_url":cover,"description":s(v.get("description")),"tags":tags(v.get("tags")),"category":null,"is_favorite":fav,"chapters":chapters,"raw":v});
+                env(mark_detail(&st, &id, &src, detail))
+            }
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_comic(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    if src == "jm" {
+        let cacheable = uncached_rule(&st, &id, &src) && !local_fav(&st, &id.user, &cid);
+        let key = format!("comic:{cid}");
+        if cacheable {
+            if let Some(r) = packed_lookup(&key, &h) {
+                return r;
+            }
+        }
+        let x = v2_comic_data(&st, &id, &src, &cid).await;
+        if cacheable && x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
+            return packed_json(key, 900, &h, x.0.get("data").cloned().unwrap_or(json!({})));
+        }
+        return x.into_response();
+    }
+    v2_comic_data(&st, &id, &src, &cid).await.into_response()
+}
+struct ChapterViewEntry {
+    exp: i64,
+    scramble: String,
+    domain: String,
+}
+static CHAPTER_VIEW: once_cell::sync::Lazy<dashmap::DashMap<String, ChapterViewEntry>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+static CHAPTER_VIEW_FLIGHTS: once_cell::sync::Lazy<dashmap::DashMap<String, ()>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+fn parse_chapter_view(html: &str) -> (String, String) {
+    static RE_SC: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)scramble[_\s-]?id\s*[:=]\s*(\d+)").unwrap()
+    });
+    static RE_DOM1: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)data-original-domain\s*=\s*"([^"]+)""#).unwrap()
+    });
+    static RE_DOM2: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)data_original_domain\s*[:=]\s*"([^"]+)""#).unwrap()
+    });
+    static RE_ORIG: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)data-original\s*=\s*"(https?://[^"]+)""#).unwrap()
+    });
+    let sc = RE_SC
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|x| x.as_str().to_string())
+        .unwrap_or_else(|| "220980".into());
+    let mut dom = RE_DOM1
+        .captures(html)
+        .or_else(|| RE_DOM2.captures(html))
+        .and_then(|c| c.get(1))
+        .map(|x| x.as_str().to_string())
+        .unwrap_or_default();
+    if dom.is_empty() {
+        if let Some(u) = RE_ORIG
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|x| x.as_str().to_string())
+        {
+            if let Ok(u) = url::Url::parse(&u) {
+                dom = u.host_str().unwrap_or("").to_string()
+            }
+        }
+    }
+    (sc, dom)
+}
+fn chapter_view_cached(photo: &str) -> Option<(String, String)> {
+    let x = CHAPTER_VIEW.get(photo)?;
+    if x.exp <= now() {
+        drop(x);
+        CHAPTER_VIEW.remove(photo);
+        return None;
+    }
+    Some((x.scramble.clone(), x.domain.clone()))
+}
+fn chapter_view_prefetch(st: &AppState, user: &str, photo: &str) {
+    if chapter_view_cached(photo).is_some()
+        || CHAPTER_VIEW_FLIGHTS.insert(photo.to_string(), ()).is_some()
+    {
+        return;
+    }
+    let st = st.clone();
+    let user = user.to_string();
+    let photo = photo.to_string();
+    tokio::spawn(async move {
+        let ck = st.store.read_cookies(&user);
+        if let Ok(b) = st.jm.chapter_view_template(&photo, &ck).await {
+            let html = String::from_utf8_lossy(&b);
+            let (sc, dom) = parse_chapter_view(&html);
+            if (!sc.is_empty() && sc != "0") || !dom.is_empty() {
+                if CHAPTER_VIEW.len() > 512 {
+                    CHAPTER_VIEW.clear()
+                }
+                CHAPTER_VIEW.insert(
+                    photo.clone(),
+                    ChapterViewEntry {
+                        exp: now() + 7200,
+                        scramble: sc,
+                        domain: dom,
+                    },
+                );
+            }
+        }
+        CHAPTER_VIEW_FLIGHTS.remove(&photo);
+    });
+}
+fn chapter_names(v: &Value) -> Vec<String> {
+    arr(v.get("images"))
+        .iter()
+        .map(|x| {
+            let z = s(Some(x));
+            if z.starts_with("http") {
+                z.rsplit('/').next().unwrap_or(&z).to_string()
+            } else {
+                z.rsplit('/').next().unwrap_or(&z).to_string()
+            }
+        })
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+async fn v2_chapter_data(st: &AppState, id: &Identity, src: &str, cid: &str) -> Json<Value> {
+    if src == "bika" {
+        return bika_chapter_detail(&st, &id, &cid).await;
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/chapter",
+        vec![
+            ("comicName".into(), "".into()),
+            ("skip".into(), "".into()),
+            ("id".into(), cid.to_string()),
+        ],
+        true,
+    )
+    .await
+    {
+        Ok(v) => {
+            let names = chapter_names(&v);
+            if names.is_empty() {
+                return fail(1002, "本章图片暂时取不到（上游可能临时故障），请稍后重试");
+            }
+            let mut aid = s(v.get("series_id"));
+            if aid.is_empty() || aid == "0" {
+                aid = s(v.get("id"));
+                if aid.is_empty() {
+                    aid = cid.to_string()
+                }
+            }
+            let idx = i(v.get("sort"));
+            let mut sc = s(v.get("scramble_id"));
+            let mut dom = s(v.get("data_original_domain"));
+            if sc.is_empty() || sc == "0" || dom.is_empty() {
+                if let Some((csc, cdom)) = chapter_view_cached(&cid) {
+                    if sc.is_empty() || sc == "0" {
+                        sc = csc
+                    }
+                    if dom.is_empty() {
+                        dom = cdom
+                    }
+                } else {
+                    chapter_view_prefetch(&st, &id.user, &cid)
+                }
+            }
+            if sc.is_empty() || sc == "0" {
+                sc = "220980".into()
+            }
+            let domv = if dom.is_empty() {
+                v.get("data_original_domain")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                json!(dom)
+            };
+            let raw = json!({"photo_id":cid,"album_id":aid,"scramble_id":sc.parse::<i64>().unwrap_or(220980).to_string(),"data_original_domain":domv,"images":names,"title":s(v.get("name")),"index":if idx==2&&s(v.get("series_id"))=="0"{1}else{idx}});
+            let images = names
+                .iter()
+                .map(|n| json!({"name":n,"url":null}))
+                .collect::<Vec<_>>();
+            env(
+                json!({"source":"jm","chapter_id":cid,"title":s(v.get("name")),"images":images,"raw":raw}),
+            )
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+
+pub async fn v2_chapter(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    if src == "jm" {
+        let key = format!("chapter:{cid}");
+        if let Some(r) = packed_lookup(&key, &h) {
+            return r;
+        }
+        let x = v2_chapter_data(&st, &id, &src, &cid).await;
+        if x.0.get("st").and_then(|v| v.as_i64()) == Some(1001)
+            && chapter_view_cached(&cid).is_some()
+        {
+            return packed_json(key, 1800, &h, x.0.get("data").cloned().unwrap_or(json!({})));
+        }
+        return x.into_response();
+    }
+    v2_chapter_data(&st, &id, &src, &cid).await.into_response()
+}
+pub fn bika_img(file_server: &str, pathv: &str, cover: bool) -> String {
+    let mut u = file_server.trim().to_string();
+    let mut p = pathv.trim().to_string();
+    if u.is_empty() || p.is_empty() {
+        return String::new();
+    }
+    if u == "https://storage1.picacomic.com" {
+        u = if cover {
+            "https://img.picacomic.com".into()
+        } else {
+            "https://s3.picacomic.com".into()
+        }
+    } else if u == "https://storage-b.picacomic.com" {
+        u = if cover {
+            "https://img.picacomic.com".into()
+        } else {
+            "https://storage-b.diwodiwo.xyz".into()
+        }
+    }
+    if p.contains("tobeimg/") {
+        p = p.replacen("tobeimg/", "", 1)
+    } else if p.contains("tobs/") {
+        p = format!("static/{}", p.replacen("tobs/", "", 1))
+    } else if !p.contains('/') && !u.contains("static") {
+        p = format!("static/{p}")
+    }
+    format!("{u}/{p}")
+}
+fn bika_sum(x: &Value) -> Option<Value> {
+    let m = x.as_object()?;
+    let id = s(m.get("_id").or(m.get("id")));
+    if id.is_empty() {
+        return None;
+    }
+    let th = m.get("thumb").cloned().unwrap_or(json!({}));
+    let cover = bika_img(&s(th.get("fileServer")), &s(th.get("path")), true);
+    let cats = arr(m.get("categories"))
+        .iter()
+        .map(|x| s(Some(x)))
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>();
+    Some(
+        json!({"source":"bika","comic_id":id,"title":s(m.get("title")),"author":author(m.get("author")),"cover_url":cover,"tags":tags(m.get("tags")),"category":cats.first().cloned(),"views":m.get("totalViews").cloned(),"likes":m.get("likesCount").cloned().or(m.get("totalLikes").cloned()),"raw":x}),
+    )
+}
+static BIKA_PUBLIC_TOKEN: once_cell::sync::Lazy<dashmap::DashMap<String, String>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+async fn bika_token(st: &AppState, id: &Identity) -> String {
+    if !id.site_user.is_empty() {
+        let t = s(st
+            .store
+            .doc(&format!(
+                "bika/{}.json",
+                crate::state::safe_user(&id.site_user)
+            ))
+            .get("token"));
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let email = std::env::var("BIKA_ACCOUNT")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let pw = std::env::var("BIKA_PASSWORD").unwrap_or_default();
+    if email.is_empty() || pw.is_empty() {
+        return String::new();
+    }
+    if let Some(t) = BIKA_PUBLIC_TOKEN.get("token").map(|x| x.clone()) {
+        return t;
+    }
+    if let Ok(t) = st.bika.sign_in(&email, &pw).await {
+        BIKA_PUBLIC_TOKEN.insert("token".into(), t.clone());
+        return t;
+    }
+    String::new()
+}
+async fn bika_comic_detail(st: &AppState, id: &Identity, cid: &str) -> Json<Value> {
+    let tok = bika_token(st, id).await;
+    match st
+        .bika
+        .request(
+            reqwest::Method::GET,
+            &format!("/comics/{cid}"),
+            vec![],
+            None,
+            &tok,
+        )
+        .await
+    {
+        Ok(d) => {
+            let c = d.get("comic").cloned().unwrap_or(d.clone());
+            let epsn = i(c.get("epsCount"));
+            let pages = (epsn / 40 + 1).max(1);
+            let mut eps = vec![];
+            for p in 1..=pages {
+                if let Ok(ed) = st
+                    .bika
+                    .request(
+                        reqwest::Method::GET,
+                        &format!("/comics/{cid}/eps"),
+                        vec![("page".into(), p.to_string())],
+                        None,
+                        &tok,
+                    )
+                    .await
+                {
+                    eps.extend(arr(ed.pointer("/eps/docs")))
+                }
+            }
+            eps.sort_by_key(|x| i(x.get("order")));
+            let chapters=eps.iter().filter_map(|e|{let ord=i(e.get("order"));if ord<=0{None}else{Some(json!({"id":format!("{cid}:{ord}"),"title":s(e.get("title")),"order":ord}))}}).collect::<Vec<_>>();
+            let th = c.get("thumb").cloned().unwrap_or(json!({}));
+            let cover = bika_img(&s(th.get("fileServer")), &s(th.get("path")), true);
+            let cats = arr(c.get("categories"))
+                .iter()
+                .map(|x| s(Some(x)))
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>();
+            env(
+                json!({"source":"bika","comic_id":cid,"title":s(c.get("title")),"author":author(c.get("author")),"cover_url":cover,"description":s(c.get("description")),"tags":tags(c.get("tags")),"category":cats.first().cloned(),"is_favorite":c.get("isFavourite").and_then(|x|x.as_bool()).unwrap_or(false)&&!tok.is_empty(),"chapters":chapters,"raw":c}),
+            )
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+async fn bika_chapter_detail(st: &AppState, id: &Identity, key: &str) -> Json<Value> {
+    let Some((cid, ords)) = key.rsplit_once(':') else {
+        return fail(1002, "无效的章节标识");
+    };
+    let Ok(order) = ords.parse::<i64>() else {
+        return fail(1002, "无效的章节标识");
+    };
+    let tok = bika_token(st, id).await;
+    let mut docs = vec![];
+    let mut title = String::new();
+    for page in 1..=20 {
+        match st
+            .bika
+            .request(
+                reqwest::Method::GET,
+                &format!("/comics/{cid}/order/{order}/pages"),
+                vec![("page".into(), page.to_string())],
+                None,
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => {
+                if title.is_empty() {
+                    title = s(d.pointer("/ep/title"))
+                }
+                docs.extend(arr(d.pointer("/pages/docs")));
+                let total = i(d.pointer("/pages/pages"));
+                if page >= total || total <= 1 {
+                    break;
+                }
+            }
+            Err(e) => {
+                if page == 1 {
+                    return fail(1002, &e);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let images = docs
+        .iter()
+        .map(|x| {
+            let media = x.get("media").cloned().unwrap_or(json!({}));
+            let raw = bika_img(&s(media.get("fileServer")), &s(media.get("path")), false);
+            let mut name = s(media.get("originalName"));
+            if name.is_empty() {
+                name = s(media.get("path")).rsplit('/').next().unwrap_or("").into()
+            }
+            let url = if raw.is_empty() {
+                Value::Null
+            } else {
+                json!(format!(
+                    "/api/image-proxy?url={}",
+                    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>()
+                ))
+            };
+            json!({"name":name,"url":url})
+        })
+        .collect::<Vec<_>>();
+    env(
+        json!({"source":"bika","chapter_id":key,"title":title,"images":images,"raw":{"scramble_id":"0","album_id":cid,"photo_id":order.to_string(),"index":order}}),
+    )
+}
+
+pub async fn fetch_jm_image(st: &AppState, url: &str) -> Result<Arc<(Bytes, String)>, String> {
+    let mut urls = vec![url.to_string()];
+    if let Ok(mut u) = url::Url::parse(url) {
+        if let Some(host) = u.host_str() {
+            if host.starts_with("cdn-msp") {
+                for d in IMAGE_DOMAINS {
+                    if *d != host {
+                        let mut x = u.clone();
+                        if x.set_host(Some(d)).is_ok() {
+                            urls.push(x.to_string())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut last = "image fetch failed".to_string();
+    for u in urls {
+        match st.img.fetch_fast(&u, 3).await {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+pub async fn image_proxy(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let url = qv(&q, "url", "");
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return fail(1002, "invalid url").into_response();
+    }
+    let w = qi(&q, "w", 0).clamp(0, 1600) as u32;
+    let raw = match fetch_jm_image(&st, &url).await {
+        Ok(x) => x,
+        Err(e) => return fail(1002, &e).into_response(),
+    };
+    if w >= 32 {
+        let small_enough = crate::img::dimensions(&raw.0)
+            .map(|(sw, _)| sw <= w + 16)
+            .unwrap_or(false);
+        if !small_enough {
+            let key = format!("thumb:{w}:{url}");
+            let src = raw.0.clone();
+            if let Ok(v) = st
+                .img
+                .transform(key, &src, move |b| crate::img::thumb(b, w))
+                .await
+            {
+                return bytes_resp(v.0.clone(), &v.1, "public, max-age=86400");
+            }
+        }
+    }
+    bytes_resp(raw.0.clone(), &raw.1, "public, max-age=86400")
+}
+pub async fn chapter_image(
+    State(st): State<AppState>,
+    Path((photo, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let mut domains = vec![];
+    let d = qv(&q, "domain", "");
+    if d.starts_with("cdn") {
+        domains.push(d)
+    }
+    for x in IMAGE_DOMAINS {
+        if !domains.iter().any(|y| y == x) {
+            domains.push((*x).to_string())
+        }
+    }
+    let mut last = String::new();
+    let mut raw = None;
+    for d in domains {
+        let url = format!("https://{d}/media/photos/{photo}/{name}");
+        match st.img.fetch_fast(&url, 3).await {
+            Ok(v) => {
+                raw = Some(v);
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    let Some(raw) = raw else {
+        return fail(
+            1002,
+            &if last.is_empty() {
+                String::from("Image not found")
+            } else {
+                last
+            },
+        )
+        .into_response();
+    };
+    let eps = photo.parse::<i64>().unwrap_or(0);
+    let sid = qi(&q, "scramble", 0);
+    let lname = name.to_lowercase();
+    let pic = name.split('.').next().unwrap_or(&name);
+    let num = crate::img::segnum(eps, sid, pic);
+    if sid > 0 && !lname.ends_with(".gif") && num > 1 {
+        let key = format!("dsc:{sid}:{photo}:{name}");
+        let src = raw.0.clone();
+        if let Ok(v) = st
+            .img
+            .transform(key, &src, move |b| {
+                crate::img::descramble(b, num, false, 90)
+            })
+            .await
+        {
+            return bytes_resp(v.0.clone(), &v.1, "public, max-age=31536000");
+        }
+    }
+    bytes_resp(raw.0.clone(), &raw.1, "public, max-age=31536000")
+}
+
+fn aura_doc_mut<'a>(d: &'a mut Value, user: &str) -> &'a mut serde_json::Map<String, Value> {
+    if !d.is_object() {
+        *d = json!({"v":1,"users":{}})
+    }
+    let root = d.as_object_mut().unwrap();
+    if !root.contains_key("users") {
+        root.insert("users".into(), json!({}));
+    }
+    let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+    if !users.contains_key(user) {
+        users.insert(user.into(), json!({"history":{}}));
+    }
+    users.get_mut(user).unwrap().as_object_mut().unwrap()
+}
+fn aura_file(user: &str) -> String {
+    format!("aura/{}.json", crate::state::safe_user(user))
+}
+fn aura_prepare(st: &AppState, user: &str) -> String {
+    let file = aura_file(user);
+    if !st.store.path(&file).exists() {
+        if let Some(v) = st
+            .store
+            .doc("aura_library.json")
+            .pointer(&format!("/users/{user}"))
+            .cloned()
+            .filter(|x| x.is_object())
+        {
+            st.store.update(&file, json!({}), true, |d| *d = v);
+        }
+    }
+    file
+}
+fn aura_user_doc(st: &AppState, user: &str) -> Value {
+    let file = aura_prepare(st, user);
+    st.store.doc(&file)
+}
+pub async fn aura_history_get(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let limit = qi(&q, "limit", 50).clamp(1, 500) as usize;
+    let d = aura_user_doc(&st, &id.site_user);
+    let h = d
+        .get("history")
+        .and_then(|x| x.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut xs = h.into_iter().map(|(aid, r)| (aid, r)).collect::<Vec<_>>();
+    xs.sort_by_key(|(_, r)| -i(r.get("timestamp")));
+    xs.truncate(limit);
+    let out=xs.into_iter().map(|(aid,r)|json!({"album_id":aid,"album_title":s(r.get("album_title")),"photo_id":s(r.get("photo_id")),"title":s(r.get("title")),"page_index":i(r.get("page_index")).max(0),"timestamp":i(r.get("timestamp")),"type":if s(r.get("type")).is_empty(){"comic".into()}else{s(r.get("type"))},"scroll_pct":f(r.get("scroll_pct")).clamp(0.0,1.0),"source":if s(r.get("source")).is_empty(){"jm".into()}else{s(r.get("source"))},"lang":s(r.get("lang"))})).collect::<Vec<_>>();
+    env(json!(out))
+}
+pub async fn aura_history_post(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let aid = s(body.get("album_id"));
+    if aid.is_empty() {
+        return fail(1002, "Missing album_id");
+    }
+    let afile = aura_prepare(&st, &id.site_user);
+    st.store.update(&afile, json!({}), false, |d| {
+        let b = d.as_object_mut().unwrap();
+        if !b.contains_key("history") {
+            b.insert("history".into(), json!({}));
+        }
+        let h = b.get_mut("history").unwrap().as_object_mut().unwrap();
+        let mut rec = h.get(&aid).cloned().unwrap_or(json!({}));
+        let m = rec.as_object_mut().unwrap();
+        for (srckey, dst) in [
+            ("album_title", "album_title"),
+            ("photo_id", "photo_id"),
+            ("title", "title"),
+            ("type", "type"),
+            ("source", "source"),
+            ("lang", "lang"),
+        ] {
+            if let Some(x) = body
+                .get(srckey)
+                .and_then(|x| x.as_str())
+                .filter(|x| !x.trim().is_empty())
+            {
+                m.insert(dst.into(), json!(x.trim()));
+            }
+        }
+        if let Some(x) = body.get("page_index") {
+            m.insert("page_index".into(), json!(i(Some(x)).max(0)));
+        }
+        if let Some(x) = body.get("scroll_pct") {
+            m.insert("scroll_pct".into(), json!(f(Some(x)).clamp(0.0, 1.0)));
+        }
+        let mut ts = i(body.get("timestamp"));
+        if ts <= 0 {
+            ts = now() * 1000
+        }
+        m.insert("timestamp".into(), json!(ts));
+        h.insert(aid.clone(), rec);
+    });
+    env(json!({"status":"success"}))
+}
+pub async fn reader_settings_get(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let v = aura_user_doc(&st, &id.site_user)
+        .get("reader_settings")
+        .cloned()
+        .unwrap_or(Value::Null);
+    env(if v.is_null() { Value::Null } else { v })
+}
+pub async fn reader_settings_put(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let afile = aura_prepare(&st, &id.site_user);
+    st.store.update(&afile, json!({}), false, |d| {
+        let b = d.as_object_mut().unwrap();
+        let old = b.get("reader_settings").cloned().unwrap_or(json!({}));
+        let mut m = old.as_object().cloned().unwrap_or_default();
+        for (k, lo, hi) in [
+            ("width", 20, 100),
+            ("gap", 0, 50),
+            ("initial", 1, 12),
+            ("batch", 1, 6),
+            ("keep_pages", 1, 4),
+        ] {
+            if let Some(x) = body.get(k) {
+                m.insert(k.into(), json!(i(Some(x)).clamp(lo, hi)));
+            }
+        }
+        m.insert("updated_at".into(), json!(now() * 1000));
+        b.insert("reader_settings".into(), Value::Object(m));
+    });
+    let v = aura_user_doc(&st, &id.site_user)
+        .get("reader_settings")
+        .cloned()
+        .unwrap_or(Value::Null);
+    env(v)
+}
+
+fn novel_list_out(v: &Value) -> Vec<Value> {
+    list_content(v).iter().filter_map(novel_summary).collect()
+}
+pub async fn v2_novels(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if src != "jm" {
+        return fail(1002, "Not supported source").into_response();
+    }
+    let page = qv(&q, "page", "1");
+    let order = qv(&q, "o", "mr");
+    let packed_key = format!("novels:{page}:{order}");
+    if let Some(r) = packed_lookup(&packed_key, &h) {
+        return r;
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/novels",
+        vec![("page".into(), page.clone()), ("o".into(), order.clone())],
+        true,
+    )
+    .await
+    {
+        Ok(v) => packed_json(
+            packed_key,
+            30,
+            &h,
+            json!({"list":novel_list_out(&v),"total":i(v.get("total"))}),
+        ),
+        Err(e) => fail(1002, &e).into_response(),
+    }
+}
+pub async fn v2_novel_search(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if src != "jm" {
+        return fail(1002, "Not supported source").into_response();
+    }
+    let kw = qv(&q, "q", "");
+    let page = qv(&q, "page", "1");
+    let order = qv(&q, "o", "mr");
+    let packed_key = format!("novelsearch:{kw}:{page}:{order}");
+    if let Some(r) = packed_lookup(&packed_key, &h) {
+        return r;
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/search_novels",
+        vec![
+            ("search_query".into(), kw.clone()),
+            ("page".into(), page.clone()),
+            ("o".into(), order.clone()),
+        ],
+        true,
+    )
+    .await
+    {
+        Ok(v) => packed_json(
+            packed_key,
+            30,
+            &h,
+            json!({"list":novel_list_out(&v),"total":i(v.get("total")),"redirect_aid":s(v.get("redirect_aid"))}),
+        ),
+        Err(e) => fail(1002, &e).into_response(),
+    }
+}
+pub async fn v2_novel(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, nid)): Path<(String, String)>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    match jm_data(&st, &id, "/novel", vec![("nid".into(), nid.clone())], true).await {
+        Ok(v) => {
+            let mut chapters = vec![];
+            for (idx, ep) in arr(v.get("series")).iter().enumerate() {
+                let cid = s(ep.get("id"));
+                if cid.is_empty() {
+                    continue;
+                }
+                let mut title = s(ep.get("name"));
+                if title.is_empty() {
+                    title = format!("第 {} 章", idx + 1)
+                }
+                chapters.push(json!({"id":cid,"title":title,"order":idx}))
+            }
+            {
+                let detail = json!({"source":"jm","novel_id":nid,"title":s(v.get("name")),"author":author(v.get("author")),"cover_url":novel_cover_url(&nid),"description":s(v.get("description")),"tags":tags(v.get("tags")),"category":null,"is_favorite":v.get("is_favorite").cloned().unwrap_or(Value::Null),"chapters":chapters,"raw":v});
+                env(mark_detail(&st, &id, &src, detail))
+            }
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_novel_chapter(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/novelchapters",
+        vec![
+            ("ncid".into(), cid.clone()),
+            ("lang".into(), qv(&q, "lang", "tw")),
+        ],
+        true,
+    )
+    .await
+    {
+        Ok(v) => env(
+            json!({"source":"jm","chapter_id":if s(v.get("id")).is_empty(){cid}else{s(v.get("id"))},"title":if s(v.get("name")).is_empty(){s(v.get("title"))}else{s(v.get("name"))},"content":s(v.get("content")),"raw":v}),
+        ),
+        Err(e) => fail(1002, &e),
+    }
+}
+
+pub async fn config_post(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Response {
+    if id.site_user.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(errst(1014, "Aura login required")),
+        )
+            .into_response();
+    }
+    let u = s(body.get("username"));
+    let p = s(body.get("password"));
+    if u.is_empty() || p.is_empty() {
+        return fail(1002, "Missing username or password").into_response();
+    }
+    match st.jm.login(&u, &p).await {
+        Ok((raw, ck)) => {
+            st.store.write_cookies(&id.user, &ck);
+            jm_profile_store(&st, &id.user, &raw);
+            let save = body
+                .get("save_password")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+                || body
+                    .get("auto_login")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+            if save {
+                cred_set(&st, &id.site_user, &u, &p)
+            };
+            Json(json!({"status":"success","message":"Login successful and configuration updated","st":1001,"msg":"","raw":raw})).into_response()
+        }
+        Err(_) => (
+            StatusCode::UNAUTHORIZED,
+            Json(errst(
+                1002,
+                "Login failed. Please check your username and password.",
+            )),
+        )
+            .into_response(),
+    }
+}
+pub async fn session_relogin(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Aura login required");
+    }
+    let (mut u, mut p) = (s(body.get("username")), s(body.get("password")));
+    if u.is_empty() || p.is_empty() {
+        let x = cred_get(&st, &id.site_user);
+        if u.is_empty() {
+            u = x.0
+        }
+        if p.is_empty() {
+            p = x.1
+        }
+    }
+    if u.is_empty() || p.is_empty() {
+        return fail(1002, "Missing username or password");
+    }
+    match st.jm.login(&u, &p).await {
+        Ok((raw, ck)) => {
+            st.store.write_cookies(&id.user, &ck);
+            jm_profile_store(&st, &id.user, &raw);
+            env(json!({"status":"success","raw":raw}))
+        }
+        Err(_) => fail(1014, "Relogin failed"),
+    }
+}
+pub async fn v2_auth_login(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let u = s(body.get("username"));
+    let p = s(body.get("password"));
+    if u.is_empty() || p.is_empty() {
+        return fail(1002, "Missing username or password");
+    }
+    if src == "bika" {
+        if id.site_user.is_empty() {
+            return fail(1014, "请先登录站点账号");
+        }
+        match st.bika.sign_in(&u, &p).await {
+            Ok(t) => {
+                st.store.update(
+                    &format!("bika/{}.json", crate::state::safe_user(&id.site_user)),
+                    json!({}),
+                    true,
+                    |d| {
+                        let m = d.as_object_mut().unwrap();
+                        m.insert("token".into(), json!(t));
+                        m.insert("email".into(), json!(u));
+                        m.insert("password_plain".into(), json!(p));
+                    },
+                );
+                return env(json!({"ok":true,"username":u}));
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    match st.jm.login(&u, &p).await {
+        Ok((raw, ck)) => {
+            st.store.write_cookies(&id.user, &ck);
+            jm_profile_store(&st, &id.user, &raw);
+            if !id.site_user.is_empty() {
+                cred_set(&st, &id.site_user, &u, &p)
+            }
+            env(raw)
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_auth_logout(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    if src == "bika" && !id.site_user.is_empty() {
+        st.store.update(
+            &format!("bika/{}.json", crate::state::safe_user(&id.site_user)),
+            json!({}),
+            true,
+            |d| *d = json!({}),
+        );
+    } else {
+        st.store.write_cookies(&id.user, &HashMap::new());
+        if !id.site_user.is_empty() {
+            cred_clear(&st, &id.site_user)
+        }
+    }
+    env(json!({"ok":true}))
+}
+pub async fn v2_profile(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(reqwest::Method::GET, "/users/profile", vec![], None, &tok)
+            .await
+        {
+            Ok(d) => {
+                let u = d.get("user").cloned().unwrap_or(d);
+                return env(
+                    json!({"source":"bika","username":u.get("email").cloned(),"nickname":u.get("name").cloned(),"avatar_url":null,"signature":null,"raw":u}),
+                );
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    let u = cred_user(&st, &id.site_user);
+    let raw = jm_profile_raw(&st, &id.user);
+    let nick = s(raw.get("fname").or(raw.get("username")));
+    env(
+        json!({"source":"jm","username":u,"nickname":if nick.is_empty(){Value::Null}else{json!(nick)},"avatar_url":null,"signature":null,"raw":raw}),
+    )
+}
+pub async fn v2_checkin(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(
+                reqwest::Method::POST,
+                "/users/punch-in",
+                vec![],
+                Some(json!({})),
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => return env(d),
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    let uid = jm_user_id(&st, &id.user);
+    if uid.is_empty() {
+        return fail(1002, "Missing user_id, please login again");
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/daily",
+        vec![("user_id".into(), uid.clone())],
+        false,
+    )
+    .await
+    {
+        Ok(d) => {
+            let daily = find_daily_id(&d);
+            if daily.is_empty() {
+                return fail(1002, "Unable to get daily_id");
+            }
+            match jm_post_data(
+                &st,
+                &id,
+                "/daily_chk",
+                vec![("user_id".into(), uid), ("daily_id".into(), daily)],
+            )
+            .await
+            {
+                Ok(x) => env(x),
+                Err(e) => fail(1002, &e),
+            }
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+
+async fn jm_post_data(
+    st: &AppState,
+    id: &Identity,
+    path: &str,
+    form: Vec<(String, String)>,
+) -> Result<Value, String> {
+    let ck = st.store.read_cookies(&id.user);
+    let b = st.jm.post(path, form, ck).await?;
+    parsev(&b)
+}
+pub async fn v2_favorites(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let page = qv(&q, "page", "1");
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(
+                reqwest::Method::GET,
+                "/users/favourite",
+                vec![("s".into(), "dd".into()), ("page".into(), page)],
+                None,
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => {
+                let docs = d
+                    .pointer("/comics/docs")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                return env(
+                    json!({"items":docs.iter().filter_map(bika_sum).collect::<Vec<_>>(),"folders":[],"pages":d.pointer("/comics/pages").cloned().unwrap_or(json!(1))}),
+                );
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/favorite",
+        vec![
+            ("page".into(), page),
+            ("folder_id".into(), qv(&q, "folder_id", "0")),
+            ("o".into(), "mr".into()),
+        ],
+        false,
+    )
+    .await
+    {
+        Ok(v) => {
+            let items = v2list(&v, false);
+            env(
+                json!({"items":items,"folders":v.get("folders").cloned().unwrap_or(json!([])),"pages":v.get("pages").cloned().unwrap_or(json!(1))}),
+            )
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn legacy_favorites(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    match jm_data(
+        &st,
+        &id,
+        "/favorite",
+        vec![
+            ("page".into(), qv(&q, "page", "1")),
+            ("folder_id".into(), qv(&q, "folder_id", "0")),
+            ("o".into(), "mr".into()),
+        ],
+        false,
+    )
+    .await
+    {
+        Ok(v) => env(v),
+        Err(e) => fail(1002, &e),
+    }
+}
+fn fav_state(raw: &Value, desired: Option<bool>, cur: bool) -> bool {
+    if let Some(x) = raw
+        .get("type")
+        .or(raw.get("action"))
+        .or(raw.get("op"))
+        .and_then(|x| x.as_str())
+    {
+        match x.to_lowercase().as_str() {
+            "add" | "added" | "favorite" | "fav" | "on" | "1" | "true" => return true,
+            "del" | "delete" | "removed" | "remove" | "unfavorite" | "off" | "0" | "false" => {
+                return false
+            }
+            _ => {}
+        }
+    }
+    if let Some(b) = raw.get("is_favorite").and_then(|x| x.as_bool()) {
+        return b;
+    }
+    desired.unwrap_or(!cur)
+}
+fn local_fav(st: &AppState, user: &str, cid: &str) -> bool {
+    st.store
+        .doc("jm_favorites.json")
+        .get(user)
+        .and_then(|x| x.get(cid))
+        .is_some()
+}
+fn set_local_fav(st: &AppState, user: &str, cid: &str, on: bool) {
+    st.store.update("jm_favorites.json", json!({}), false, |d| {
+        let root = d.as_object_mut().unwrap();
+        if !root.contains_key(user) {
+            root.insert(user.into(), json!({}));
+        }
+        let m = root.get_mut(user).unwrap().as_object_mut().unwrap();
+        if on {
+            m.insert(cid.into(), json!({"at":now()}));
+        } else {
+            m.remove(cid);
+        }
+    });
+}
+pub async fn v2_toggle_favorite(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let desired = body.and_then(|x| x.get("desired_state").and_then(|v| v.as_bool()));
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(
+                reqwest::Method::POST,
+                &format!("/comics/{cid}/favourite"),
+                vec![],
+                Some(json!({})),
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => {
+                let stv = d
+                    .get("action")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x == "favourite")
+                    .unwrap_or(desired.unwrap_or(true));
+                return env(json!({"result":d,"is_favorite":stv}));
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    let cur = local_fav(&st, &id.user, &cid);
+    if desired == Some(cur) {
+        return env(json!({"result":{"skipped":true},"is_favorite":cur}));
+    }
+    match jm_post_data(&st, &id, "/favorite", vec![("aid".into(), cid.clone())]).await {
+        Ok(raw) => {
+            let state = fav_state(&raw, desired, cur);
+            set_local_fav(&st, &id.user, &cid, state);
+            env(json!({"result":raw,"is_favorite":state}))
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn legacy_favorite_folder(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut form = vec![("type".into(), s(body.get("type")))];
+    for k in ["folder_id", "folder_name", "aid"] {
+        let v = s(body.get(k));
+        if !v.is_empty() {
+            form.push((k.into(), v))
+        }
+    }
+    match jm_post_data(&st, &id, "/favorite_folder", form).await {
+        Ok(v) => env(v),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_comments(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let page = qv(&q, "page", "1");
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(
+                reqwest::Method::GET,
+                &format!("/comics/{cid}/comments"),
+                vec![("page".into(), page)],
+                None,
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => return env(d),
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/forum",
+        vec![
+            ("mode".into(), "manhua".into()),
+            ("aid".into(), cid),
+            ("page".into(), page),
+        ],
+        false,
+    )
+    .await
+    {
+        Ok(v) => env(sanitize_comments(v)),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_send_comment(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let content = s(body.get("content"));
+    if content.is_empty() {
+        return fail(1002, "Field required");
+    }
+    let reply = s(body.get("reply_to"));
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        let (path, bodyv) = if reply.is_empty() {
+            (
+                format!("/comics/{cid}/comments"),
+                json!({"content":content}),
+            )
+        } else {
+            (format!("/comments/{reply}"), json!({"content":content}))
+        };
+        match st
+            .bika
+            .request(reqwest::Method::POST, &path, vec![], Some(bodyv), &tok)
+            .await
+        {
+            Ok(d) => return env(d),
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    let mut form = vec![("comment".into(), content), ("aid".into(), cid)];
+    if !reply.is_empty() {
+        form.push(("comment_id".into(), reply))
+    }
+    match jm_post_data(&st, &id, "/comment", form).await {
+        Ok(v) => env(sanitize_comments(v)),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_like_comment(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+) -> Json<Value> {
+    if src == "bika" {
+        return fail(1002, "哔咔暂不支持评论点赞");
+    }
+    match jm_post_data(&st, &id, "/comment/like", vec![("cid".into(), cid)]).await {
+        Ok(v) => env(v),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_like_comic(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+) -> Json<Value> {
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(
+                reqwest::Method::POST,
+                &format!("/comics/{cid}/like"),
+                vec![],
+                Some(json!({})),
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => return env(d),
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    fail(1002, "JM comic like not supported in current API")
+}
+
+pub async fn v2_novel_favorites(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/novel_favorites",
+        vec![
+            ("page".into(), qv(&q, "page", "1")),
+            ("folder_id".into(), qv(&q, "folder_id", "")),
+            ("o".into(), qv(&q, "o", "mr")),
+        ],
+        false,
+    )
+    .await
+    {
+        Ok(v) => env(
+            json!({"list":novel_list_out(&v),"total":i(v.get("total")),"pages":v.get("pages").cloned().unwrap_or(json!(1)),"folders":v.get("folders").cloned().unwrap_or(json!([]))}),
+        ),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_novel_like(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, nid)): Path<(String, String)>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    match jm_post_data(&st, &id, "/like", vec![("nid".into(), nid)]).await {
+        Ok(v) => env(v),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_novel_toggle_favorite(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, nid)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    let desired = body.and_then(|x| x.get("desired_state").and_then(|v| v.as_bool()));
+    match jm_post_data(&st, &id, "/novel_favorites", vec![("nid".into(), nid)]).await {
+        Ok(raw) => {
+            let state = fav_state(&raw, desired, false);
+            env(json!({"result":raw,"is_favorite":state}))
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_novel_favorite_folder(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, nid)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    let mut form = vec![("type".into(), s(body.get("type"))), ("nid".into(), nid)];
+    for k in ["folder_id", "folder_name"] {
+        let v = s(body.get(k));
+        if !v.is_empty() {
+            form.push((k.into(), v))
+        }
+    }
+    match jm_post_data(&st, &id, "/novel_favorites_folder", form).await {
+        Ok(v) => env(json!({"result":v})),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_novel_comments(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, nid)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/forum",
+        vec![
+            ("mode".into(), "novel".into()),
+            ("nid".into(), nid),
+            ("page".into(), qv(&q, "page", "1")),
+        ],
+        false,
+    )
+    .await
+    {
+        Ok(v) => env(sanitize_comments(v)),
+        Err(e) => fail(1002, &e),
+    }
+}
+pub async fn v2_novel_send_comment(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, nid)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    let content = s(body.get("content"));
+    if content.is_empty() {
+        return fail(1002, "Field required");
+    }
+    let mut form = vec![("comment".into(), content), ("nid".into(), nid)];
+    let parent = s(body.get("comment_id"));
+    if !parent.is_empty() {
+        form.push(("comment_id".into(), parent))
+    }
+    match jm_post_data(&st, &id, "/comment", form).await {
+        Ok(v) => env(sanitize_comments(v)),
+        Err(e) => fail(1002, &e),
+    }
+}
+
+fn filter_rule(st: &Store, user: &str, src: &str) -> Value {
+    st.doc("filters.json")
+        .pointer(&format!("/users/{user}/{src}"))
+        .cloned()
+        .unwrap_or(json!({"words":[],"presets":{"ntr":false},"auto":[]}))
+}
+pub async fn filter_get(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    env(filter_rule(&st.store, &id.user, &src))
+}
+pub async fn filter_put(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut words = arr(body.get("words"))
+        .iter()
+        .map(|x| s(Some(x)).trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>();
+    words.dedup();
+    words.truncate(500);
+    let presets = body.get("presets").cloned().unwrap_or(json!({"ntr":false}));
+    let auto = arr(filter_rule(&st.store, &id.user, &src).get("auto"));
+    st.store
+        .update("filters.json", json!({"v":1,"users":{}}), false, |d| {
+            let root = d.as_object_mut().unwrap();
+            if !root.contains_key("users") {
+                root.insert("users".into(), json!({}));
+            }
+            let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+            if !users.contains_key(&id.user) {
+                users.insert(id.user.clone(), json!({}));
+            }
+            users
+                .get_mut(&id.user)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(
+                    src.clone(),
+                    json!({"words":words,"presets":presets,"auto":auto}),
+                );
+        });
+    env(filter_rule(&st.store, &id.user, &src))
+}
+pub async fn filter_block(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut cur = filter_rule(&st.store, &id.user, &src);
+    let w = s(body.get("word")).trim().to_string();
+    if !w.is_empty() {
+        let mut words = arr(cur.get("words"))
+            .iter()
+            .map(|x| s(Some(x)))
+            .collect::<Vec<_>>();
+        if !words.iter().any(|x| x.eq_ignore_ascii_case(&w)) {
+            words.push(w.clone())
+        }
+        cur.as_object_mut()
+            .unwrap()
+            .insert("words".into(), json!(words));
+        st.store
+            .update("filters.json", json!({"v":1,"users":{}}), false, |d| {
+                let root = d.as_object_mut().unwrap();
+                if !root.contains_key("users") {
+                    root.insert("users".into(), json!({}));
+                }
+                let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+                if !users.contains_key(&id.user) {
+                    users.insert(id.user.clone(), json!({}));
+                }
+                users
+                    .get_mut(&id.user)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(src.clone(), cur.clone());
+            });
+    }
+    env(json!({"ok":true,"word":w}))
+}
+
+pub async fn dl_create(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let comic = s(body.get("comic_id"));
+    if comic.is_empty() {
+        return fail(1002, "Missing comic_id");
+    }
+    if st.dl.queued_count(&id.site_user) >= 10 {
+        return fail(
+            1006,
+            "排队中的下载任务已达上限（10 个），请等待现有任务完成后再试",
+        );
+    }
+    let mut chapters = arr(body.get("chapters"))
+        .iter()
+        .map(|x| json!({"id":s(x.get("id")),"title":s(x.get("title"))}))
+        .filter(|x| !s(x.get("id")).is_empty())
+        .collect::<Vec<_>>();
+    let mut title = s(body.get("comic_title"));
+    if body
+        .get("include_all")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+        || chapters.is_empty()
+    {
+        if src == "bika" {
+            let detail = bika_comic_detail(&st, &id, &comic).await.0;
+            let d = detail.get("data").cloned().unwrap_or(json!({}));
+            chapters = arr(d.get("chapters"))
+                .iter()
+                .map(|x| json!({"id":s(x.get("id")),"title":s(x.get("title"))}))
+                .collect();
+            if title.is_empty() {
+                title = s(d.get("title"))
+            }
+        } else if let Ok(v) = jm_data(
+            &st,
+            &id,
+            "/album",
+            vec![
+                ("comicName".into(), "".into()),
+                ("id".into(), comic.clone()),
+            ],
+            true,
+        )
+        .await
+        {
+            let series = arr(v.get("series"));
+            if series.is_empty() {
+                chapters = vec![json!({"id":comic,"title":"第 1 话"})]
+            } else {
+                chapters=series.iter().enumerate().map(|(idx,e)|json!({"id":s(e.get("id")),"title":if s(e.get("name")).is_empty(){format!("第 {} 话",idx+1)}else{s(e.get("name"))}})).filter(|x|!s(x.get("id")).is_empty()).collect()
+            }
+            if title.is_empty() {
+                title = s(v.get("name"))
+            }
+        }
+    }
+    if title.is_empty() {
+        title = comic.clone()
+    }
+    if chapters.is_empty() {
+        return fail(1002, "没有可下载章节");
+    }
+    let tid = uuid::Uuid::new_v4().to_string();
+    let identity = if src == "bika" {
+        format!("site:{}", id.site_user)
+    } else {
+        id.user.clone()
+    };
+    let lossless = body
+        .get("lossless")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if lossless && !afdian_bound(&st, &id.site_user) {
+        return fail(
+            1002,
+            "无损下载为爱发电赞助者专享，请在「设置」中绑定赞助订单号",
+        );
+    }
+    let task = json!({"task_id":tid,"album_id":comic,"album_title":title,"status":"queued","stage":"queued","message":"排队中","total_images":0,"downloaded_images":0,"total_zip_files":0,"zipped_files":0,"percent":0,"chapters":chapters,"source":src,"owner":id.site_user,"identity":identity,"lossless":lossless,"created_at":now()});
+    st.dl.insert(tid.clone(), task.clone());
+    st.dl.persist(&st.store);
+    let st2 = st.clone();
+    let tid2 = tid.clone();
+    tokio::spawn(async move { crate::download::run_comic_task(st2, tid2).await });
+    env(crate::download::public(&task, &src))
+}
+pub async fn dl_get(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, tid)): Path<(String, String)>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    match st.dl.snapshot(&tid, &id.site_user) {
+        Some(t) => env(crate::download::public(&t, &src)),
+        None => fail(1002, "Task not found"),
+    }
+}
+pub async fn dl_cancel(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, tid)): Path<(String, String)>,
+) -> Json<Value> {
+    let _ = src;
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    if st.dl.snapshot(&tid, &id.site_user).is_none() {
+        return fail(1002, "Task not found");
+    }
+    if st.dl.cancel(&tid) {
+        st.dl.persist(&st.store);
+        env(json!({"status":"cancelled"}))
+    } else {
+        fail(1002, "Task not found or cannot be cancelled")
+    }
+}
+pub async fn dl_file(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((_src, tid)): Path<(String, String)>,
+) -> Response {
+    if id.site_user.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(errst(1014, "Not authenticated")),
+        )
+            .into_response();
+    }
+    let Some(t) = st.dl.snapshot(&tid, &id.site_user) else {
+        return (StatusCode::NOT_FOUND, "Zip not available").into_response();
+    };
+    if s(t.get("status")) != "completed" {
+        return (StatusCode::NOT_FOUND, "Zip not available").into_response();
+    }
+    let zp = s(t.get("zip_path"));
+    let f = match tokio::fs::File::open(&zp).await {
+        Ok(f) => f,
+        Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+    };
+    let len = f.metadata().await.map(|x| x.len()).unwrap_or(0);
+    let stream = tokio_util::io::ReaderStream::new(f);
+    let mut r = Response::new(Body::from_stream(stream));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    r.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&len.to_string()).unwrap(),
+    );
+    if let Some(name) = std::path::Path::new(&zp)
+        .file_name()
+        .and_then(|x| x.to_str())
+    {
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+            r.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    r
+}
+pub async fn cache_stats(State(st): State<AppState>) -> Json<Value> {
+    env(
+        json!({"upstream_api":st.jm.cache_stats(),"packed_responses":json_resp_cache_stats(),"images":st.img.stats(),"downloads":{"tasks":st.dl.tasks.len()}}),
+    )
+}
+pub async fn cache_cleanup(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let keep = qi(&q, "keep_days", 7).max(0);
+    let cutoff = now() - keep * 86400;
+    let mut removed = 0;
+    if let Ok(rd) = std::fs::read_dir(&*st.dl.dir) {
+        for e in rd.flatten() {
+            if let Ok(md) = e.metadata() {
+                if md
+                    .modified()
+                    .ok()
+                    .and_then(|x| x.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|x| x.as_secs() as i64)
+                    .unwrap_or(0)
+                    < cutoff
+                {
+                    if std::fs::remove_file(e.path()).is_ok() {
+                        removed += 1
+                    }
+                }
+            }
+        }
+    }
+    env(json!({"removed_dirs":0,"removed_work":removed}))
+}
+
+fn rec_doc_posts(d: &Value) -> Vec<Value> {
+    arr(d.get("posts"))
+}
+fn rec_stats(p: &Value, me: &str) -> (i64, i64, bool) {
+    let likes = arr(p.get("likes"));
+    let comments = arr(p.get("comments"));
+    (
+        likes.len() as i64,
+        comments.len() as i64,
+        likes.iter().any(|x| s(Some(x)) == me),
+    )
+}
+fn rec_public(p: &Value, me: &str, admin: bool) -> Value {
+    let (lc, cc, liked) = rec_stats(p, me);
+    let author = s(p.get("author"));
+    let source = if s(p.get("source")) == "bika" {
+        "bika"
+    } else {
+        "jm"
+    };
+    let kind = if s(p.get("kind")) == "novel" {
+        "novel"
+    } else {
+        "comic"
+    };
+    let cid = s(p.get("comic_id"));
+    let mut cover = s(p.get("cover_url"));
+    if cover.is_empty() && !cid.is_empty() {
+        cover = if kind == "novel" {
+            novel_cover_url(&cid)
+        } else {
+            cover_url(&cid)
+        }
+    }
+    json!({"id":s(p.get("id")),"comic_id":cid,"comic_title":s(p.get("comic_title")),"kind":kind,"source":source,"body":s(p.get("body")),"author":author.clone(),"author_name":author.clone(),"created_at":i(p.get("created_at")),"cover_url":cover,"images":p.get("images").cloned().unwrap_or(json!([])),"like_count":lc,"comment_count":cc,"liked_by_me":liked,"can_delete":admin||(!me.is_empty()&&me==author)})
+}
+fn rec_admin(u: &str) -> bool {
+    u.eq_ignore_ascii_case(
+        &std::env::var("JM_AURA_RECOMMEND_ADMIN").unwrap_or_else(|_| "Tom6814".into()),
+    )
+}
+pub async fn recommend_list(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let page = qi(&q, "page", 1).max(1) as usize;
+    let size = (qi(&q, "page_size", 10).clamp(1, 50)) as usize;
+    let me = &id.site_user;
+    let mut posts = rec_doc_posts(&st.store.doc("recommendations.json"));
+    posts.sort_by_key(|x| -i(x.get("created_at")));
+    let total = posts.len();
+    let start = ((page - 1) * size).min(total);
+    let end = (start + size).min(total);
+    let admin = rec_admin(me);
+    let items = posts[start..end]
+        .iter()
+        .map(|p| rec_public(p, me, admin))
+        .collect::<Vec<_>>();
+    env(
+        json!({"items":items,"total":total,"page":page,"page_size":size,"has_more":end<total,"is_moderator":admin}),
+    )
+}
+pub async fn recommend_create(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let source = if s(body.get("source")) == "bika" {
+        "bika"
+    } else {
+        "jm"
+    };
+    let cid = s(body.get("comic_id")).trim().to_string();
+    let kind = if s(body.get("kind")) == "novel" {
+        "novel"
+    } else {
+        "comic"
+    };
+    let mut title = String::new();
+    let mut cover = String::new();
+    if !cid.is_empty() {
+        if source == "bika" {
+            let d = bika_comic_detail(&st, &id, &cid).await.0;
+            let x = d.get("data").cloned().unwrap_or(json!({}));
+            title = s(x.get("title"));
+            cover = s(x.get("cover_url"))
+        } else if kind == "novel" {
+            if let Ok(v) =
+                jm_data(&st, &id, "/novel", vec![("nid".into(), cid.clone())], true).await
+            {
+                title = s(v.get("name"))
+            }
+        } else if let Ok(v) = jm_data(
+            &st,
+            &id,
+            "/album",
+            vec![("comicName".into(), "".into()), ("id".into(), cid.clone())],
+            true,
+        )
+        .await
+        {
+            title = s(v.get("name"))
+        }
+    }
+    let text = s(body.get("body"))
+        .trim()
+        .chars()
+        .take(1000)
+        .collect::<String>();
+    let mut images = arr(body.get("images"))
+        .iter()
+        .map(|x| s(Some(x)))
+        .filter(|x| x.starts_with("http://") || x.starts_with("https://"))
+        .collect::<Vec<_>>();
+    images.dedup();
+    images.truncate(9);
+    if text.is_empty() && images.is_empty() {
+        return fail(1002, "Missing content");
+    }
+    let pid = random_b64(12);
+    let post = json!({"id":pid,"comic_id":cid,"comic_title":title,"kind":kind,"source":source,"body":text,"author":id.site_user,"created_at":now()*1000,"images":images,"cover_url":cover,"likes":[],"comments":[]});
+    st.store.update(
+        "recommendations.json",
+        json!({"v":1,"posts":[]}),
+        false,
+        |d| {
+            let root = d.as_object_mut().unwrap();
+            if !root.contains_key("posts") {
+                root.insert("posts".into(), json!([]));
+            }
+            let a = root.get_mut("posts").unwrap().as_array_mut().unwrap();
+            a.push(post.clone());
+            if a.len() > 5000 {
+                let n = a.len() - 5000;
+                a.drain(0..n);
+            }
+        },
+    );
+    env(json!({"status":"success","post":rec_public(&post,&id.site_user,true)}))
+}
+pub async fn recommend_delete(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(pid): Path<String>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let admin = rec_admin(&id.site_user);
+    let mut result = Err("Post not found");
+    st.store.update(
+        "recommendations.json",
+        json!({"v":1,"posts":[]}),
+        false,
+        |d| {
+            if let Some(a) = d.get_mut("posts").and_then(|x| x.as_array_mut()) {
+                if let Some(pos) = a.iter().position(|x| s(x.get("id")) == pid) {
+                    if admin || s(a[pos].get("author")) == id.site_user {
+                        a.remove(pos);
+                        result = Ok(())
+                    } else {
+                        result = Err("Permission denied")
+                    }
+                }
+            }
+        },
+    );
+    match result {
+        Ok(_) => env(json!({"status":"success"})),
+        Err(e) => fail(1002, e),
+    }
+}
+pub async fn recommend_like(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(pid): Path<String>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let mut out = None;
+    st.store.update(
+        "recommendations.json",
+        json!({"v":1,"posts":[]}),
+        false,
+        |d| {
+            if let Some(p) = d
+                .get_mut("posts")
+                .and_then(|x| x.as_array_mut())
+                .and_then(|a| a.iter_mut().find(|x| s(x.get("id")) == pid))
+            {
+                let m = p.as_object_mut().unwrap();
+                if !m.contains_key("likes") {
+                    m.insert("likes".into(), json!([]));
+                }
+                let likes = m.get_mut("likes").unwrap().as_array_mut().unwrap();
+                let mut liked = false;
+                if let Some(pos) = likes.iter().position(|x| s(Some(x)) == id.site_user) {
+                    likes.remove(pos);
+                } else {
+                    likes.push(json!(id.site_user));
+                    liked = true;
+                }
+                out = Some(json!({"liked":liked,"like_count":likes.len()}))
+            }
+        },
+    );
+    if let Some(x) = out {
+        env(x)
+    } else {
+        fail(1002, "Post not found")
+    }
+}
+pub async fn recommend_comments(
+    State(_st): State<AppState>,
+    Path(pid): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let page = qi(&q, "page", 1).max(1) as usize;
+    let size = qi(&q, "page_size", 20).clamp(1, 100) as usize;
+    let d = _st.store.doc("recommendations.json");
+    let posts_tmp = arr(d.get("posts"));
+    let Some(p) = posts_tmp.iter().find(|x| s(x.get("id")) == pid) else {
+        return fail(1002, "Post not found");
+    };
+    let mut cs = arr(p.get("comments"));
+    cs.sort_by_key(|x| -i(x.get("created_at")));
+    let total = cs.len();
+    let start = ((page - 1) * size).min(total);
+    let end = (start + size).min(total);
+    env(
+        json!({"items":cs[start..end],"total":total,"page":page,"page_size":size,"has_more":end<total}),
+    )
+}
+pub async fn recommend_comment_create(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(pid): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let text = s(body.get("body"))
+        .trim()
+        .chars()
+        .take(500)
+        .collect::<String>();
+    if text.is_empty() {
+        return fail(1002, "Missing content");
+    }
+    let c = json!({"id":random_b64(10),"body":text,"author":id.site_user,"author_name":id.site_user,"created_at":now()*1000,"can_delete":true});
+    let mut ok = false;
+    st.store.update(
+        "recommendations.json",
+        json!({"v":1,"posts":[]}),
+        false,
+        |d| {
+            if let Some(p) = d
+                .get_mut("posts")
+                .and_then(|x| x.as_array_mut())
+                .and_then(|a| a.iter_mut().find(|x| s(x.get("id")) == pid))
+            {
+                let m = p.as_object_mut().unwrap();
+                if !m.contains_key("comments") {
+                    m.insert("comments".into(), json!([]));
+                }
+                let cs = m.get_mut("comments").unwrap().as_array_mut().unwrap();
+                cs.push(c.clone());
+                if cs.len() > 500 {
+                    let n = cs.len() - 500;
+                    cs.drain(0..n);
+                }
+                ok = true
+            }
+        },
+    );
+    if ok {
+        env(c)
+    } else {
+        fail(1002, "Post not found")
+    }
+}
+pub async fn recommend_comment_delete(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(cid): Path<String>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let admin = rec_admin(&id.site_user);
+    let mut ok = false;
+    st.store.update(
+        "recommendations.json",
+        json!({"v":1,"posts":[]}),
+        false,
+        |d| {
+            if let Some(posts) = d.get_mut("posts").and_then(|x| x.as_array_mut()) {
+                for p in posts {
+                    if let Some(cs) = p.get_mut("comments").and_then(|x| x.as_array_mut()) {
+                        if let Some(pos) = cs.iter().position(|x| s(x.get("id")) == cid) {
+                            if admin || s(cs[pos].get("author")) == id.site_user {
+                                cs.remove(pos);
+                                ok = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        },
+    );
+    if ok {
+        env(json!({"status":"success"}))
+    } else {
+        fail(1002, "Permission denied")
+    }
+}
+
+fn novel_public(t: &Value, src: &str) -> Value {
+    let mut x = t.clone();
+    if let Some(m) = x.as_object_mut() {
+        m.remove("owner");
+        m.remove("zip_path");
+        m.remove("identity");
+        if m.get("status").and_then(|v| v.as_str()) == Some("completed") {
+            let id = s(m.get("task_id"));
+            m.insert(
+                "download_url".into(),
+                json!(format!("/api/v2/{src}/novel/export/tasks/{id}/download")),
+            );
+        }
+    }
+    x
+}
+pub async fn novel_export_create(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    if src != "jm" {
+        return fail(1002, "Not supported source");
+    }
+    let nid = s(body.get("novel_id"));
+    if nid.is_empty() {
+        return fail(1002, "Missing novel_id");
+    }
+    if st.dl.queued_count(&id.site_user) >= 10 {
+        return fail(1006, "排队中的导出任务已达上限");
+    }
+    let mut chapters = arr(body.get("chapters"))
+        .iter()
+        .map(|x| json!({"id":s(x.get("id")),"title":s(x.get("title"))}))
+        .filter(|x| !s(x.get("id")).is_empty())
+        .collect::<Vec<_>>();
+    let mut title = s(body.get("novel_title"));
+    let mut author = s(body.get("author"));
+    if body
+        .get("include_all")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+        || chapters.is_empty()
+        || title.is_empty()
+    {
+        if let Ok(v) = jm_data(&st, &id, "/novel", vec![("nid".into(), nid.clone())], true).await {
+            if chapters.is_empty() {
+                chapters=arr(v.get("series")).iter().enumerate().map(|(idx,e)|json!({"id":s(e.get("id")),"title":if s(e.get("name")).is_empty(){format!("第 {} 章",idx+1)}else{s(e.get("name"))}})).filter(|x|!s(x.get("id")).is_empty()).collect()
+            }
+            if title.is_empty() {
+                title = s(v.get("name"))
+            }
+            if author.is_empty() {
+                author = crate::util::author(v.get("author"))
+            }
+        }
+    }
+    if chapters.is_empty() {
+        return fail(1002, "没有可导出章节");
+    }
+    if title.is_empty() {
+        title = nid.clone()
+    }
+    let tid = uuid::Uuid::new_v4().to_string();
+    let lang = if s(body.get("lang")) == "cn" {
+        "cn"
+    } else {
+        "tw"
+    };
+    let format = if s(body.get("format")) == "epub" {
+        "epub"
+    } else {
+        "txt"
+    };
+    let task = json!({"task_id":tid,"novel_id":nid,"novel_title":title,"author":author,"lang":lang,"format":format,"status":"queued","stage":"queued","message":"排队中","total_chapters":chapters.len(),"downloaded_chapters":0,"failed_chapters":0,"percent":0,"chapters":chapters,"source":src,"owner":id.site_user,"identity":id.user,"created_at":now()});
+    st.dl.insert(tid.clone(), task.clone());
+    st.dl.persist(&st.store);
+    let st2 = st.clone();
+    let tid2 = tid.clone();
+    tokio::spawn(async move { crate::download::run_novel_task(st2, tid2).await });
+    env(novel_public(&task, &src))
+}
+pub async fn novel_export_get(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, tid)): Path<(String, String)>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    match st.dl.snapshot(&tid, &id.site_user) {
+        Some(t) => env(novel_public(&t, &src)),
+        None => fail(1002, "Task not found"),
+    }
+}
+pub async fn novel_export_cancel(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((_src, tid)): Path<(String, String)>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    if st.dl.snapshot(&tid, &id.site_user).is_none() {
+        return fail(1002, "Task not found");
+    }
+    if st.dl.cancel(&tid) {
+        st.dl.persist(&st.store);
+        env(json!({"status":"cancelled"}))
+    } else {
+        fail(1002, "Task not found or cannot be cancelled")
+    }
+}
+pub async fn novel_export_file(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((_src, tid)): Path<(String, String)>,
+) -> Response {
+    dl_file(State(st), Extension(id), Path((_src, tid))).await
+}
+
+static DAILY_CACHE: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+pub async fn v2_daily(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+) -> Json<Value> {
+    if src != "bika" {
+        return fail(1002, "该内容源暂不支持每日精选");
+    }
+    let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let key = format!("{src}:{day}");
+    if let Some(v) = DAILY_CACHE.get(&key) {
+        return env(v.clone());
+    }
+    let tok = bika_token(&st, &id).await;
+    let mut pool = vec![];
+    for _ in 0..2 {
+        if let Ok(d) = st
+            .bika
+            .request(reqwest::Method::GET, "/comics/random", vec![], None, &tok)
+            .await
+        {
+            pool.extend(arr(d.get("comics")))
+        }
+    }
+    if pool.is_empty() {
+        if let Ok(d) = st
+            .bika
+            .request(
+                reqwest::Method::GET,
+                "/comics",
+                vec![("page".into(), "1".into()), ("s".into(), "dd".into())],
+                None,
+                &tok,
+            )
+            .await
+        {
+            pool.extend(arr(d.pointer("/comics/docs")))
+        }
+    }
+    let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for x in pool.iter().filter_map(bika_sum) {
+        let id = s(x.get("comic_id"));
+        if seen.insert(id) {
+            out.push(x)
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let v = json!(out);
+    DAILY_CACHE.insert(key, v.clone());
+    env(v)
+}
+pub async fn v2_also_viewed(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+) -> Json<Value> {
+    if src == "bika" {
+        let tok = bika_token(&st, &id).await;
+        match st
+            .bika
+            .request(
+                reqwest::Method::GET,
+                &format!("/comics/{cid}/recommendation"),
+                vec![],
+                None,
+                &tok,
+            )
+            .await
+        {
+            Ok(d) => {
+                let docs = arr(d.get("comics"));
+                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()));
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    match jm_data(
+        &st,
+        &id,
+        "/promote",
+        vec![("page".into(), "0".into())],
+        true,
+    )
+    .await
+    {
+        Ok(v) => {
+            let mut out = vec![];
+            let mut seen = std::collections::HashSet::from([cid]);
+            if let Some(sections) = v.as_array() {
+                for sec in sections {
+                    for x in arr(sec.get("content")) {
+                        if let Some(z) = v2sum(&x, false) {
+                            let id = s(z.get("comic_id"));
+                            if seen.insert(id) {
+                                out.push(z)
+                            }
+                            if out.len() >= 24 {
+                                break;
+                            }
+                        }
+                    }
+                    if out.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+            env(json!(out))
+        }
+        Err(e) => fail(1002, &e),
+    }
+}
+
+pub async fn announcement(State(_): State<AppState>) -> Json<Value> {
+    let txt = std::env::var("JM_AURA_ANNOUNCEMENT")
+        .unwrap_or_default()
+        .replace("\\n", "\n");
+    let hash = blake3::hash(txt.as_bytes()).to_hex().to_string();
+    Json(
+        json!({"st":1001,"msg":"ok","announcement":txt,"hash":hash,"data":{"announcement":txt,"hash":hash}}),
+    )
+}
+fn afdian_bound(st: &AppState, u: &str) -> bool {
+    !u.is_empty()
+        && st
+            .store
+            .doc("afdian.json")
+            .get(u)
+            .and_then(|x| x.get("order_no"))
+            .is_some()
+}
+pub async fn afdian_binding_get(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+) -> Json<Value> {
+    let order = s(st
+        .store
+        .doc("afdian.json")
+        .get(&id.site_user)
+        .and_then(|x| x.get("order_no")));
+    env(json!({"donor":!order.is_empty(),"order_no":order}))
+}
+pub async fn afdian_binding_post(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let order = s(body.get("order_no")).trim().to_string();
+    if order.len() < 6 {
+        return fail(1002, "Invalid order_no");
+    }
+    st.store.update("afdian.json", json!({}), true, |d| {
+        d.as_object_mut().unwrap().insert(
+            id.site_user.clone(),
+            json!({"order_no":order,"created_at":now()}),
+        );
+    });
+    env(json!({"donor":true,"order_no":order}))
+}
+pub async fn afdian_sponsors(State(_): State<AppState>) -> Json<Value> {
+    env(json!({"sponsors":[],"total_count":0}))
+}
+
+fn mask_words(rule: &Value) -> Vec<String> {
+    let mut w = arr(rule.get("words"))
+        .iter()
+        .map(|x| s(Some(x)).to_lowercase())
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>();
+    if rule
+        .pointer("/presets/ntr")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
+        for x in [
+            "ntr",
+            "牛头人",
+            "寝取",
+            "ネトラレ",
+            "netora",
+            "人妻",
+            "出轨",
+            "出軌",
+            "不倫",
+            "浮気",
+            "cuckold",
+            "嫖娼",
+            "援交",
+            "强奸",
+            "強姦",
+            "轮奸",
+            "輪姦",
+            "迷奸",
+            "强制",
+            "レイプ",
+            "blackmail",
+            "哥布林",
+            "ゴブリン",
+            "goblin",
+            "兽人",
+            "獸人",
+            "触手",
+            "异种姦",
+            "異種姦",
+            "凌辱",
+            "陵辱",
+            "肉便器",
+            "催眠",
+            "洗脑",
+            "洗腦",
+            "調教",
+            "调教",
+            "mindbreak",
+        ] {
+            w.push(x.into())
+        }
+    }
+    w.sort();
+    w.dedup();
+    w
+}
+fn hit_mask(rule: &Value, parts: &[String]) -> Option<String> {
+    let id = parts.first().cloned().unwrap_or_default().to_lowercase();
+    if arr(rule.get("auto"))
+        .iter()
+        .any(|x| s(Some(x)).eq_ignore_ascii_case(&id))
+    {
+        return Some("auto".into());
+    }
+    let text = parts.join("\n").to_lowercase();
+    for w in mask_words(rule) {
+        if !w.is_empty() && text.contains(&w) {
+            return Some(w);
+        }
+    }
+    None
+}
+fn rule_active(rule: &Value) -> bool {
+    !arr(rule.get("words")).is_empty()
+        || !arr(rule.get("auto")).is_empty()
+        || rule
+            .pointer("/presets/ntr")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+}
+fn sanitize_comment_text(input: &str) -> String {
+    static BR: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)<br\s*/?>").unwrap());
+    static TAG: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?is)<[^>]*>").unwrap());
+    static GAP: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"\n{3,}").unwrap());
+    let x = BR.replace_all(input, "\n");
+    let x = TAG.replace_all(&x, "");
+    let x = html_escape::decode_html_entities(&x).replace("\r\n", "\n");
+    let x = GAP.replace_all(&x, "\n\n");
+    x.trim().to_string()
+}
+fn decode_comment_base64(input: &str) -> String {
+    static B64: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[A-Za-z0-9+/]+={0,2}$").unwrap());
+    let t = input.trim();
+    if t.len() < 4 || t.len() % 4 != 0 || !B64.is_match(t) {
+        return input.into();
+    }
+    let Ok(raw) = general_purpose::STANDARD.decode(t) else {
+        return input.into();
+    };
+    let Ok(text) = String::from_utf8(raw) else {
+        return input.into();
+    };
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        input.into()
+    } else {
+        text
+    }
+}
+fn sanitize_comment_node(v: &Value, in_reply: bool) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, x) in m {
+                if k == "content" {
+                    if let Some(text) = x.as_str() {
+                        let mut clean = sanitize_comment_text(text);
+                        if in_reply {
+                            clean = decode_comment_base64(&clean)
+                        }
+                        out.insert(k.clone(), json!(clean));
+                        continue;
+                    }
+                }
+                if k == "replys" {
+                    out.insert(k.clone(), sanitize_comment_node(x, true));
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_comment_node(x, in_reply));
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .map(|x| sanitize_comment_node(x, in_reply))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+fn sanitize_comments(v: Value) -> Value {
+    sanitize_comment_node(&v, false)
+}
+fn filter_summaries(st: &AppState, id: &Identity, src: &str, items: Vec<Value>) -> Vec<Value> {
+    let rule = filter_rule(&st.store, &id.user, src);
+    if !rule_active(&rule) {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|x| {
+            hit_mask(
+                &rule,
+                &[
+                    s(x.get("comic_id").or(x.get("novel_id"))),
+                    s(x.get("title")),
+                    s(x.get("author")),
+                    arr(x.get("tags"))
+                        .iter()
+                        .map(|y| s(Some(y)))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    s(x.get("category")),
+                ],
+            )
+            .is_none()
+        })
+        .collect()
+}
+fn mark_detail(st: &AppState, id: &Identity, src: &str, mut detail: Value) -> Value {
+    let rule = filter_rule(&st.store, &id.user, src);
+    if !rule_active(&rule) {
+        return detail;
+    }
+    if let Some(w) = hit_mask(
+        &rule,
+        &[
+            s(detail.get("comic_id").or(detail.get("novel_id"))),
+            s(detail.get("title")),
+            s(detail.get("author")),
+            arr(detail.get("tags"))
+                .iter()
+                .map(|y| s(Some(y)))
+                .collect::<Vec<_>>()
+                .join(" "),
+            s(detail.get("category")),
+        ],
+    ) {
+        if let Some(m) = detail.as_object_mut() {
+            m.insert("masked".into(), json!(true));
+            m.insert("masked_reason".into(), json!(w));
+        }
+    }
+    detail
+}
+fn mask_legacy_value(v: Value, rule: &Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .map(|x| mask_legacy_value(x, rule))
+                .filter(|x| {
+                    if let Some(m) = x.as_object() {
+                        let looks = m.contains_key("name")
+                            && (m.contains_key("id") || m.contains_key("album_id"));
+                        if looks {
+                            hit_mask(
+                                rule,
+                                &[
+                                    s(m.get("id").or(m.get("album_id"))),
+                                    s(m.get("name").or(m.get("title"))),
+                                    author(m.get("author")),
+                                    tags(m.get("tags")).join(" "),
+                                    cat_title(m.get("category")),
+                                ],
+                            )
+                            .is_none()
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                })
+                .collect(),
+        ),
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, x) in m {
+                out.insert(k, mask_legacy_value(x, rule));
+            }
+            Value::Object(out)
+        }
+        x => x,
+    }
+}
+
+fn mcp_write_enabled() -> bool {
+    std::env::var("JM_AURA_MCP_WRITE")
+        .map(|x| matches!(x.as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+}
+fn mcp_tools() -> Value {
+    let all = json!([
+     {"name":"search_comics","label":"搜索漫画","auth_required":false,"write":false},{"name":"get_comic","label":"漫画详情","auth_required":false,"write":false},{"name":"get_chapter_pages","label":"章节页表","auth_required":false,"write":false},{"name":"get_chapter_page_image","label":"取章节图","auth_required":false,"write":false},{"name":"get_comments","label":"评论区","auth_required":false,"write":false},{"name":"get_leaderboard","label":"排行榜","auth_required":false,"write":false},{"name":"get_random","label":"随机漫画","auth_required":false,"write":false},{"name":"get_my_favorites","label":"我的收藏","auth_required":true,"write":false},{"name":"get_my_history","label":"阅读历史","auth_required":true,"write":false},{"name":"search_novels","label":"搜索小说","auth_required":false,"write":false},{"name":"get_novel","label":"小说详情","auth_required":false,"write":false},{"name":"get_novel_chapter","label":"读小说章","auth_required":false,"write":false},{"name":"get_my_novel_favorites","label":"小说收藏","auth_required":true,"write":false},{"name":"get_novel_comments","label":"小说评论","auth_required":false,"write":false},{"name":"get_novel_list","label":"小说列表","auth_required":false,"write":false},{"name":"get_random_novels","label":"随机小说","auth_required":false,"write":false},{"name":"post_novel_comment","label":"发小说评论","auth_required":true,"write":true},{"name":"post_comment","label":"发评论","auth_required":true,"write":true}
+    ]);
+    json!(all
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(
+            |x| !x.get("write").and_then(|v| v.as_bool()).unwrap_or(false) || mcp_write_enabled()
+        )
+        .collect::<Vec<_>>())
+}
+fn mcp_schema(props: Value, required: Vec<&str>) -> Value {
+    json!({"type":"object","properties":props,"required":required})
+}
+fn mcp_list_schema() -> Value {
+    let arr=mcp_tools().as_array().cloned().unwrap_or_default().into_iter().map(|t|{let n=s(t.get("name"));let schema=match n.as_str(){"search_comics"=>mcp_schema(json!({"query":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["query"]),"get_comic"=>mcp_schema(json!({"comic_id":{"type":"string"},"source":{"type":"string"}}),vec!["comic_id"]),"get_chapter_pages"=>mcp_schema(json!({"chapter_id":{"type":"string"},"source":{"type":"string"}}),vec!["chapter_id"]),"get_chapter_page_image"=>mcp_schema(json!({"chapter_id":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["chapter_id","page"]),"get_comments"=>mcp_schema(json!({"comic_id":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["comic_id"]),"get_leaderboard"=>mcp_schema(json!({"category":{"type":"string"},"sort":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec![]),"get_random"=>mcp_schema(json!({"source":{"type":"string"}}),vec![]),"get_my_favorites"=>mcp_schema(json!({"page":{"type":"integer"},"source":{"type":"string"}}),vec![]),"get_my_history"=>mcp_schema(json!({"limit":{"type":"integer"}}),vec![]),"search_novels"=>mcp_schema(json!({"query":{"type":"string"},"page":{"type":"integer"}}),vec!["query"]),"get_novel"=>mcp_schema(json!({"novel_id":{"type":"string"}}),vec!["novel_id"]),"get_novel_chapter"=>mcp_schema(json!({"chapter_id":{"type":"string"},"lang":{"type":"string"}}),vec!["chapter_id"]),"get_my_novel_favorites"=>mcp_schema(json!({"page":{"type":"integer"}}),vec![]),"get_novel_comments"=>mcp_schema(json!({"novel_id":{"type":"string"},"page":{"type":"integer"}}),vec!["novel_id"]),"get_novel_list"=>mcp_schema(json!({"page":{"type":"integer"}}),vec![]),"get_random_novels"=>mcp_schema(json!({}),vec![]),_=>mcp_schema(json!({"content":{"type":"string"},"comic_id":{"type":"string"},"novel_id":{"type":"string"}}),vec!["content"])};json!({"name":n,"description":s(t.get("label")),"inputSchema":schema})}).collect::<Vec<_>>();
+    json!(arr)
+}
+fn mcp_text(v: Value) -> Value {
+    json!({"content":[{"type":"text","text":serde_json::to_string(&v).unwrap_or_else(|_|"{}".into())}]})
+}
+fn mcp_err(msg: &str) -> Value {
+    json!({"isError":true,"content":[{"type":"text","text":msg}]})
+}
+fn rpc_result(id: Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+fn rpc_error(id: Value, code: i64, msg: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
+}
+fn sniff_image(b: &[u8], fallback: &str) -> String {
+    if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg".into()
+    } else if b.starts_with(b"\x89PNG") {
+        "image/png".into()
+    } else if b.starts_with(b"GIF8") {
+        "image/gif".into()
+    } else if b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        "image/webp".into()
+    } else if fallback.is_empty() {
+        "image/jpeg".into()
+    } else {
+        fallback.into()
+    }
+}
+async fn mcp_page_image(
+    st: &AppState,
+    id: &Identity,
+    src: &str,
+    chapter: &str,
+    page: usize,
+    width: u32,
+) -> Result<(Bytes, String), String> {
+    if page == 0 {
+        return Err("page 必须从 1 开始".into());
+    }
+    let x = v2_chapter_data(st, id, src, chapter).await.0;
+    if x.get("st").and_then(|v| v.as_i64()) != Some(1001) {
+        return Err(s(x.get("msg")));
+    }
+    let d = x.get("data").cloned().unwrap_or(json!({}));
+    let (mut data, mut ct) = if src == "bika" {
+        let imgs = arr(d.get("images"));
+        if page > imgs.len() {
+            return Err(format!("页码超出范围：本章共 {} 页", imgs.len()));
+        }
+        let mut target = s(imgs[page - 1].get("url"));
+        if target.is_empty() {
+            return Err("章节缺少图片地址".into());
+        }
+        if target.starts_with("/api/image-proxy") {
+            if let Ok(u) = url::Url::parse(&format!("http://local{target}")) {
+                if let Some((_, raw)) = u.query_pairs().find(|(k, _)| k == "url") {
+                    target = raw.to_string()
+                }
+            }
+        }
+        let raw = fetch_jm_image(st, &target).await?;
+        (raw.0.clone(), raw.1.clone())
+    } else {
+        let rawmeta = d.get("raw").cloned().unwrap_or(json!({}));
+        let names = arr(rawmeta.get("images"))
+            .iter()
+            .map(|x| s(Some(x)))
+            .collect::<Vec<_>>();
+        if page > names.len() {
+            return Err(format!("页码超出范围：本章共 {} 页", names.len()));
+        }
+        let name = names[page - 1].clone();
+        let photo = if s(rawmeta.get("photo_id")).is_empty() {
+            chapter.to_string()
+        } else {
+            s(rawmeta.get("photo_id"))
+        };
+        if name.is_empty() || photo.is_empty() {
+            return Err("章节缺少图片标识".into());
+        }
+        let dom = s(rawmeta.get("data_original_domain"));
+        let host = if dom.starts_with("cdn") {
+            dom.as_str()
+        } else {
+            IMAGE_DOMAINS[0]
+        };
+        let url = format!("https://{host}/media/photos/{photo}/{name}");
+        let raw = fetch_jm_image(st, &url).await?;
+        let eps = photo.parse::<i64>().unwrap_or(0);
+        let sid = s(rawmeta.get("scramble_id"))
+            .parse::<i64>()
+            .unwrap_or(220980);
+        let pic = name.split('.').next().unwrap_or(&name);
+        let num = crate::img::segnum(eps, sid, pic);
+        if sid > 0 && num > 1 && !name.to_lowercase().ends_with(".gif") {
+            let key = format!("dsc:{sid}:{photo}:{name}");
+            let input = raw.0.clone();
+            if let Ok(v) = st
+                .img
+                .transform(key, &input, move |b| {
+                    crate::img::descramble(b, num, false, 90)
+                })
+                .await
+            {
+                (v.0.clone(), v.1.clone())
+            } else {
+                (raw.0.clone(), raw.1.clone())
+            }
+        } else {
+            (raw.0.clone(), raw.1.clone())
+        }
+    };
+    if crate::img::dimensions(&data)
+        .map(|(sw, _)| sw > width + 16)
+        .unwrap_or(false)
+    {
+        let key = format!("mcp:{src}:{chapter}:{page}:{width}");
+        let input = data.clone();
+        if let Ok(v) = st
+            .img
+            .transform(key, &input, move |b| crate::img::thumb(b, width))
+            .await
+        {
+            data = v.0.clone();
+            ct = v.1.clone()
+        }
+    }
+    ct = sniff_image(&data, &ct);
+    Ok((data, ct))
+}
+async fn mcp_exec(st: &AppState, id: &Identity, name: &str, args: &Value) -> Result<Value, String> {
+    let src = s(args.get("source"));
+    let src: String = if src == "bika" {
+        "bika".into()
+    } else {
+        "jm".into()
+    };
+    match name {
+        "search_comics" => {
+            let mut q = vec![
+                ("main_tag".into(), "0".into()),
+                ("search_query".into(), s(args.get("query"))),
+                ("o".into(), "mr".into()),
+            ];
+            if i(args.get("page")) > 1 {
+                q.push(("page".into(), i(args.get("page")).to_string()))
+            };
+            if src == "bika" {
+                let body = json!({"sort":"dd","keyword":s(args.get("query")),"categories":[]});
+                let d = st
+                    .bika
+                    .request(
+                        reqwest::Method::POST,
+                        "/comics/advanced-search",
+                        vec![("page".into(), i(args.get("page")).max(1).to_string())],
+                        Some(body),
+                        &bika_token(st, id).await,
+                    )
+                    .await?;
+                Ok(
+                    json!({"items":arr(d.pointer("/comics/docs")).iter().filter_map(bika_sum).collect::<Vec<_>>()}),
+                )
+            } else {
+                let ck = st.store.read_cookies(&id.user);
+                let b = st.jm.get("/search", q, ck, true).await?;
+                let v = parsev(&b)?;
+                Ok(json!({"items":v2list(&v,true)}))
+            }
+        }
+        "get_comic" => {
+            let x = v2_comic_data(&st, &id, &src, &s(args.get("comic_id")))
+                .await
+                .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_chapter_pages" => {
+            let x = v2_chapter_data(&st, &id, &src, &s(args.get("chapter_id")))
+                .await
+                .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_comments" => {
+            let x = v2_comments(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path((src.clone(), s(args.get("comic_id")))),
+                Query(HashMap::from([(
+                    String::from("page"),
+                    i(args.get("page")).max(1).to_string(),
+                )])),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_leaderboard" => {
+            let cat = s(args.get("category"));
+            let cat = if cat.is_empty() { "0".into() } else { cat };
+            let sort = s(args.get("sort"));
+            let sort = if sort.is_empty() { "mr".into() } else { sort };
+            let page = i(args.get("page")).max(1).to_string();
+            if src == "bika" {
+                let d = st
+                    .bika
+                    .request(
+                        reqwest::Method::GET,
+                        "/comics/leaderboard",
+                        vec![("tt".into(), "H24".into()), ("ct".into(), "VC".into())],
+                        None,
+                        &bika_token(st, id).await,
+                    )
+                    .await?;
+                Ok(arr(d.get("comics"))
+                    .iter()
+                    .filter_map(bika_sum)
+                    .collect::<Vec<_>>()
+                    .into())
+            } else {
+                let v = jm_data(
+                    st,
+                    id,
+                    "/categories/filter",
+                    vec![("page".into(), page), ("o".into(), sort), ("c".into(), cat)],
+                    true,
+                )
+                .await?;
+                Ok(json!(filter_summaries(st, id, &src, v2list(&v, false))))
+            }
+        }
+        "get_random" => {
+            let x = v2_random(State(st.clone()), Extension(id.clone()), Path(src))
+                .await
+                .0;
+            Ok(x.get("data").cloned().unwrap_or(json!([])))
+        }
+        "get_my_favorites" => {
+            if id.site_user.is_empty() {
+                return Err("需要登录".into());
+            }
+            let x = v2_favorites(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path(src),
+                Query(HashMap::from([(
+                    String::from("page"),
+                    i(args.get("page")).max(1).to_string(),
+                )])),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_my_history" => {
+            if id.site_user.is_empty() {
+                return Err("需要登录".into());
+            }
+            let x = aura_history_get(
+                State(st.clone()),
+                Extension(id.clone()),
+                Query(HashMap::from([(
+                    String::from("limit"),
+                    i(args.get("limit")).max(20).to_string(),
+                )])),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!([])))
+        }
+        "search_novels" => {
+            let v = jm_data(
+                st,
+                id,
+                "/search_novels",
+                vec![
+                    ("search_query".into(), s(args.get("query"))),
+                    ("page".into(), i(args.get("page")).max(1).to_string()),
+                    ("o".into(), "mr".into()),
+                ],
+                true,
+            )
+            .await?;
+            Ok(
+                json!({"list":novel_list_out(&v),"total":i(v.get("total")),"redirect_aid":s(v.get("redirect_aid"))}),
+            )
+        }
+        "get_novel" => {
+            let x = v2_novel(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path(("jm".into(), s(args.get("novel_id")))),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_novel_chapter" => {
+            let x = v2_novel_chapter(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path(("jm".into(), s(args.get("chapter_id")))),
+                Query(HashMap::from([(String::from("lang"), s(args.get("lang")))])),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_my_novel_favorites" => {
+            if id.site_user.is_empty() {
+                return Err("需要登录".into());
+            }
+            let x = v2_novel_favorites(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path("jm".into()),
+                Query(HashMap::from([(
+                    String::from("page"),
+                    i(args.get("page")).max(1).to_string(),
+                )])),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_novel_comments" => {
+            let x = v2_novel_comments(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path(("jm".into(), s(args.get("novel_id")))),
+                Query(HashMap::from([(
+                    String::from("page"),
+                    i(args.get("page")).max(1).to_string(),
+                )])),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "get_novel_list" => {
+            let v = jm_data(
+                st,
+                id,
+                "/novels",
+                vec![
+                    ("page".into(), i(args.get("page")).max(1).to_string()),
+                    ("o".into(), "mr".into()),
+                ],
+                true,
+            )
+            .await?;
+            Ok(json!({"list":novel_list_out(&v),"total":i(v.get("total"))}))
+        }
+        "get_random_novels" => {
+            let v = jm_data(
+                st,
+                id,
+                "/novels",
+                vec![
+                    ("page".into(), ((now() % 20) + 1).to_string()),
+                    ("o".into(), "mr".into()),
+                ],
+                true,
+            )
+            .await?;
+            Ok(json!({"list":novel_list_out(&v),"total":i(v.get("total"))}))
+        }
+        "get_chapter_page_image" => {
+            let page = i(args.get("page")).max(0) as usize;
+            let w0 = i(args.get("width"));
+            let width = (if w0 <= 0 { 720 } else { w0 }).clamp(320, 1200) as u32;
+            let (data, mime) =
+                mcp_page_image(st, id, &src, &s(args.get("chapter_id")), page, width).await?;
+            Ok(
+                json!({"_mcp_image":general_purpose::STANDARD.encode(&data),"mime":mime,"meta":{"source":src,"chapter_id":s(args.get("chapter_id")),"page":page,"width":width,"bytes":data.len()}}),
+            )
+        }
+        "post_comment" => {
+            if !mcp_write_enabled() {
+                return Err("写操作未启用".into());
+            }
+            if id.site_user.is_empty() {
+                return Err("需要登录".into());
+            }
+            let x = v2_send_comment(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path((src.clone(), s(args.get("comic_id")))),
+                Json(json!({"content":s(args.get("content")),"reply_to":s(args.get("reply_to"))})),
+            )
+            .await
+            .0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        "post_novel_comment" => {
+            if !mcp_write_enabled() {
+                return Err("写操作未启用".into());
+            }
+            if id.site_user.is_empty() {
+                return Err("需要登录".into());
+            }
+            let x=v2_novel_send_comment(State(st.clone()),Extension(id.clone()),Path(("jm".into(),s(args.get("novel_id")))),Json(json!({"content":s(args.get("content")),"comment_id":s(args.get("comment_id"))}))).await.0;
+            Ok(x.get("data").cloned().unwrap_or(json!({})))
+        }
+        _ => Err(format!("unknown tool: {name}")),
+    }
+}
+pub async fn mcp_rpc(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Json(req): Json<Value>,
+) -> Json<Value> {
+    let rid = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = s(req.get("method"));
+    match method.as_str() {
+        "initialize" => Json(rpc_result(
+            rid,
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"jm-aura","version":"3.0.0"}}),
+        )),
+        "ping" => Json(rpc_result(rid, json!({}))),
+        "tools/list" => Json(rpc_result(rid, json!({"tools":mcp_list_schema()}))),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(json!({}));
+            let name = s(params.get("name"));
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match mcp_exec(&st, &id, &name, &args).await {
+                Ok(v) => {
+                    if let Some(b64) = v.get("_mcp_image").and_then(|x| x.as_str()) {
+                        let text = serde_json::to_string(v.get("meta").unwrap_or(&json!({})))
+                            .unwrap_or_else(|_| "{}".into());
+                        Json(rpc_result(
+                            rid,
+                            json!({"content":[{"type":"image","data":b64,"mimeType":s(v.get("mime"))},{"type":"text","text":text}]}),
+                        ))
+                    } else {
+                        Json(rpc_result(rid, mcp_text(v)))
+                    }
+                }
+                Err(e) => Json(rpc_result(rid, mcp_err(&e))),
+            }
+        }
+        _ => Json(rpc_error(rid, -32601, "method not found")),
+    }
+}
+pub async fn mcp_info(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("localhost:8000");
+    let proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("http");
+    env(
+        json!({"enabled":true,"write_enabled":std::env::var("JM_AURA_MCP_WRITE").map(|x|matches!(x.as_str(),"1"|"true"|"on"|"yes")).unwrap_or(false),"endpoint":format!("{proto}://{host}/api/mcp"),"protocol":"2025-06-18","server":{"name":"jm-aura","version":"3.0.0"},"tools":mcp_tools(),"limits":[{"label":"全部请求","value":"120 次/分钟/IP"},{"label":"取图","value":"30 次/分钟/IP"},{"label":"发评论","value":"3 条/10 分钟/账号"}],"sponsor_only":false,"oauth":{"enabled":true,"require_auth":false,"authorize":format!("{proto}://{host}/api/mcp/oauth/authorize"),"token_endpoint":format!("{proto}://{host}/api/mcp/oauth/token"),"metadata":format!("{proto}://{host}/.well-known/oauth-authorization-server")}}),
+    )
+}
+
+static OAUTH_CODES: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+static OAUTH_TOKENS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+pub async fn oauth_metadata(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("localhost");
+    let proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("http");
+    let base = format!("{proto}://{host}");
+    Json(
+        json!({"issuer":base,"authorization_endpoint":format!("{base}/api/mcp/oauth/authorize"),"token_endpoint":format!("{base}/api/mcp/oauth/token"),"registration_endpoint":format!("{base}/api/mcp/oauth/register"),"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","client_secret_basic"]}),
+    )
+}
+pub async fn oauth_resource(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("localhost");
+    let proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("http");
+    Json(
+        json!({"resource":format!("{proto}://{host}/api/mcp"),"authorization_servers":[format!("{proto}://{host}")],"bearer_methods_supported":["header"]}),
+    )
+}
+pub async fn oauth_register(Json(body): Json<Value>) -> Json<Value> {
+    let cid = random_b64(18);
+    Json(
+        json!({"client_id":cid,"client_name":s(body.get("client_name")),"redirect_uris":body.get("redirect_uris").cloned().unwrap_or(json!([])),"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
+    )
+}
+pub async fn oauth_authorize(
+    Extension(id): Extension<Identity>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let qs = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(q.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .finish();
+    let target = if id.site_user.is_empty() {
+        format!(
+            "/login?next={}",
+            url::form_urlencoded::byte_serialize(
+                format!("/api/mcp/oauth/authorize?{qs}").as_bytes()
+            )
+            .collect::<String>()
+        )
+    } else {
+        format!("/oauth/authorize?{qs}")
+    };
+    let mut r = StatusCode::FOUND.into_response();
+    r.headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_str(&target).unwrap());
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+fn redirect_allowed(u: &str) -> bool {
+    let Ok(x) = url::Url::parse(u) else {
+        return false;
+    };
+    if x.scheme() == "https" {
+        return true;
+    }
+    if x.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        x.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("::1")
+    )
+}
+pub async fn oauth_confirm(
+    Extension(id): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Response {
+    if id.site_user.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"detail":"请先登录站点账号"})),
+        )
+            .into_response();
+    }
+    if s(body.get("response_type")) != "code" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"只支持 response_type=code"})),
+        )
+            .into_response();
+    }
+    let red = s(body.get("redirect_uri"));
+    if !redirect_allowed(&red) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"客户端传来的回调地址不在白名单内，为安全起见本站不会跳转。"})),
+        )
+            .into_response();
+    }
+    let code = random_b64(32);
+    OAUTH_CODES.insert(code.clone(),json!({"user":id.site_user,"challenge":s(body.get("code_challenge")),"method":s(body.get("code_challenge_method")),"redirect":red,"client_id":s(body.get("client_id")),"exp":now()+600}));
+    let sep = if red.contains('?') { "&" } else { "?" };
+    let mut target = format!("{red}{sep}code={code}");
+    let state = s(body.get("state"));
+    if !state.is_empty() {
+        target.push_str("&state=");
+        target.push_str(&url::form_urlencoded::byte_serialize(state.as_bytes()).collect::<String>())
+    }
+    Json(json!({"redirect_uri":target})).into_response()
+}
+pub async fn oauth_token(req: Request<Body>) -> Response {
+    let bytes = axum::body::to_bytes(req.into_body(), 65536)
+        .await
+        .unwrap_or_default();
+    let txt = String::from_utf8_lossy(&bytes);
+    let mut map: HashMap<String, String> = HashMap::new();
+    if txt.trim_start().starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            for (k, x) in obj(&v) {
+                map.insert(k, s(Some(&x)));
+            }
+        }
+    } else {
+        for (k, v) in url::form_urlencoded::parse(txt.as_bytes()) {
+            map.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    if map.get("grant_type").cloned().unwrap_or_default() != "authorization_code" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"unsupported_grant_type"})),
+        )
+            .into_response();
+    }
+    let code = map.get("code").cloned().unwrap_or_default();
+    let Some((_, rec)) = OAUTH_CODES.remove(&code) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_grant"})),
+        )
+            .into_response();
+    };
+    if i(rec.get("exp")) < now() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_grant"})),
+        )
+            .into_response();
+    }
+    let challenge = s(rec.get("challenge"));
+    if !challenge.is_empty() {
+        let verifier = map.get("code_verifier").cloned().unwrap_or_default();
+        let calc = if s(rec.get("method")) == "S256" {
+            use sha2::Digest;
+            general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+        } else {
+            verifier
+        };
+        if calc != challenge {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_grant"})),
+            )
+                .into_response();
+        }
+    }
+    let token = random_b64(32);
+    OAUTH_TOKENS.insert(token.clone(), rec.clone());
+    Json(json!({"access_token":token,"token_type":"Bearer","expires_in":2592000,"scope":"mcp"}))
+        .into_response()
+}
+
+fn jm_profile_store(st: &AppState, identity: &str, raw: &Value) {
+    let mut uid = s(raw.get("uid").or(raw.get("user_id")).or(raw.get("id")));
+    if uid.is_empty() {
+        for k in ["user", "userinfo", "profile", "member"] {
+            if let Some(sub) = raw.get(k) {
+                uid = s(sub.get("uid").or(sub.get("user_id")).or(sub.get("id")));
+                if !uid.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    st.store
+        .update("jm.json", json!({"v":1,"users":{}}), true, |d| {
+            if !d.is_object() {
+                *d = json!({"v":1,"users":{}})
+            }
+            let root = d.as_object_mut().unwrap();
+            if !root.contains_key("users") {
+                root.insert("users".into(), json!({}));
+            }
+            let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+            if !users.contains_key(identity) {
+                users.insert(identity.into(), json!({}));
+            }
+            let b = users.get_mut(identity).unwrap().as_object_mut().unwrap();
+            b.insert("profile".into(), raw.clone());
+            if !uid.is_empty() {
+                b.insert("user_id".into(), json!(uid));
+            }
+        });
+}
+fn jm_user_id(st: &AppState, identity: &str) -> String {
+    s(st.store
+        .doc("jm.json")
+        .pointer(&format!("/users/{}/user_id", identity)))
+}
+fn jm_profile_raw(st: &AppState, identity: &str) -> Value {
+    st.store
+        .doc("jm.json")
+        .pointer(&format!("/users/{}/profile", identity))
+        .cloned()
+        .unwrap_or(json!({}))
+}
+fn find_daily_id(v: &Value) -> String {
+    for k in ["daily_id", "id"] {
+        let x = s(v.get(k));
+        if !x.is_empty() {
+            return x;
+        }
+    }
+    for k in ["list", "daily_list", "data"] {
+        if let Some(first) = arr(v.get(k)).first() {
+            for kk in ["daily_id", "id"] {
+                let x = s(first.get(kk));
+                if !x.is_empty() {
+                    return x;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+static BIKA_REG_TASKS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+fn rand_alnum(n: usize) -> String {
+    const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut b = vec![0u8; n];
+    rand::rng().fill_bytes(&mut b);
+    b.iter()
+        .map(|x| A[(*x as usize) % A.len()] as char)
+        .collect()
+}
+fn bika_reg_fields() -> (String, String, String, Value) {
+    let base = rand_alnum(7);
+    let day = chrono::Utc::now().format("%Y%m%d").to_string();
+    let email = format!("{base}{day}u");
+    let password = format!("{base}{day}p");
+    let name = format!("web{base}{day}");
+    let body = json!({"name":name,"email":email,"password":password,"question1":rand_alnum(6),"answer1":rand_alnum(9),"question2":rand_alnum(6),"answer2":rand_alnum(9),"question3":rand_alnum(7),"answer3":rand_alnum(8),"birthday":"2000-01-01","gender":"bot"});
+    (email, name, password, body)
+}
+fn bika_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    if let Some(mut x) = BIKA_REG_TASKS.get_mut(id) {
+        if let Some(m) = x.as_object_mut() {
+            f(m);
+            m.insert("updated".into(), json!(now()));
+        }
+    }
+}
+async fn bika_register_run(st: AppState, id: String, owner: String) {
+    let mut last = "哔咔注册失败（上游可能限流），请稍后重试".to_string();
+    for attempt in 1..=4 {
+        if attempt > 1 {
+            bika_reg_update(&id, |m| {
+                m.insert("step".into(), json!("上游限流，正在重试…"));
+                m.insert("attempt".into(), json!(attempt));
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(1500 * attempt as u64)).await;
+        }
+        let (email, name, password, body) = bika_reg_fields();
+        bika_reg_update(&id, |m| {
+            m.insert("step".into(), json!("正在创建哔咔账号…"));
+            m.insert("attempt".into(), json!(attempt));
+        });
+        if let Err(e) = st
+            .bika
+            .request(
+                reqwest::Method::POST,
+                "/auth/register",
+                vec![],
+                Some(body),
+                "",
+            )
+            .await
+        {
+            last = e;
+            continue;
+        }
+        bika_reg_update(&id, |m| {
+            m.insert("step".into(), json!("正在登录新账号…"));
+        });
+        let Ok(token) = st.bika.sign_in(&email, &password).await else {
+            continue;
+        };
+        bika_reg_update(&id, |m| {
+            m.insert("step".into(), json!("正在绑定到当前账号…"));
+        });
+        st.store.update(
+            &format!("bika/{}.json", crate::state::safe_user(&owner)),
+            json!({}),
+            true,
+            |d| {
+                let m = d.as_object_mut().unwrap();
+                m.insert("token".into(), json!(token));
+                m.insert("email".into(), json!(email));
+                m.insert("password_plain".into(), json!(password));
+            },
+        );
+        bika_reg_update(&id, |m| {
+            m.insert("state".into(), json!("done"));
+            m.insert("step".into(), json!("已完成绑定"));
+            m.insert("account".into(), json!(email));
+            m.insert("name".into(), json!(name));
+        });
+        return;
+    }
+    bika_reg_update(&id, |m| {
+        m.insert("state".into(), json!("error"));
+        m.insert("step".into(), json!(""));
+        m.insert("error".into(), json!(last));
+    });
+}
+pub async fn v2_register(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path(src): Path<String>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    if src != "bika" {
+        return fail(1002, "JM register not supported in app API");
+    }
+    if id.site_user.is_empty() {
+        return fail(1014, "请先登录站点账号");
+    }
+    for x in BIKA_REG_TASKS.iter() {
+        if s(x.get("owner")) == id.site_user && s(x.get("state")) == "running" {
+            let mut v = x.clone();
+            if let Some(m) = v.as_object_mut() {
+                m.remove("owner");
+                m.remove("updated");
+            }
+            return env(v);
+        }
+    }
+    let file = format!("bika/{}.json", crate::state::safe_user(&id.site_user));
+    let existing = s(st.store.doc(&file).get("email"));
+    if !existing.is_empty() {
+        return env(json!({"state":"done","step":"已完成绑定","account":existing}));
+    }
+    let tid = rand_alnum(16);
+    let task = json!({"task_id":tid,"state":"running","step":"正在创建哔咔账号…","attempt":1,"max_attempts":4,"owner":id.site_user,"updated":now()});
+    BIKA_REG_TASKS.insert(tid.clone(), task.clone());
+    let st2 = st.clone();
+    let owner = id.site_user.clone();
+    tokio::spawn(async move { bika_register_run(st2, tid.clone(), owner).await });
+    let mut v = task;
+    if let Some(m) = v.as_object_mut() {
+        m.remove("owner");
+        m.remove("updated");
+    }
+    env(v)
+}
+pub async fn v2_register_status(
+    State(_): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, tid)): Path<(String, String)>,
+) -> Json<Value> {
+    if src != "bika" {
+        return fail(1002, "Not supported source");
+    }
+    if id.site_user.is_empty() {
+        return fail(1014, "请先登录站点账号");
+    }
+    let Some(x) = BIKA_REG_TASKS.get(&tid) else {
+        return fail(1002, "注册任务不存在或已过期");
+    };
+    if s(x.get("owner")) != id.site_user {
+        return fail(1002, "注册任务不存在或已过期");
+    }
+    let mut v = x.clone();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("owner");
+        m.remove("updated");
+    }
+    env(v)
+}
+pub async fn v2_profile_update(State(_): State<AppState>, Path(_src): Path<String>) -> Json<Value> {
+    fail(1002, "Not supported")
+}
+
+pub async fn v2_password(State(_): State<AppState>, Path(_src): Path<String>) -> Json<Value> {
+    fail(1002, "Not supported")
+}
+pub async fn v2_avatar(State(_): State<AppState>, Path(_src): Path<String>) -> Json<Value> {
+    fail(1002, "Not supported")
+}

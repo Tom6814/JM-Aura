@@ -18,3 +18,7 @@ config
 packaging
 .jmcomic-ref
 Code_Wiki.md
+
+# Rust 构建产物与运行时状态
+server-rs/target
+server-rs/config
