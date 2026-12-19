@@ -1827,7 +1827,7 @@ async fn bika_comic_info_public_cached(
 
 async fn bika_comic_detail(st: &AppState, id: &Identity, cid: &str) -> Json<Value> {
     let tok = bika_token(st, id).await;
-    let user_logged = !bika_cred_login(st, &id.site_user).2.is_empty();
+    let user_logged = !bika_cred_login(st, &id.site_user).0.is_empty();
     let comic_result = if user_logged {
         st.bika
             .request(
@@ -4468,10 +4468,111 @@ pub async fn afdian_sponsors(
     env(payload)
 }
 
+const NTR_BASE_WORDS: &[&str] = &[
+    "ntr",
+    "有牛",
+    "牛头人",
+    "寝取",
+    "寝盗",
+    "ネトラレ",
+    "ネトリ",
+    "netora",
+    "netori",
+    "人妻",
+    "少妇",
+    "未亡人",
+    "娇妻",
+    "老婆",
+    "ntr妻",
+    "寝取妻",
+    "cheating wife",
+    "hitozuma",
+    "出軌",
+    "出轨",
+    "外遇",
+    "不倫",
+    "浮気",
+    "夫目前犯",
+    "cuckold",
+    "横刀夺爱",
+    "略夺爱",
+    "bss",
+    "嫖娼",
+    "嫖客",
+    "娼妓",
+    "妓女",
+    "援交",
+    "卖淫",
+    "賣淫",
+    "卖春",
+    "買春",
+    "买春",
+    "滥交",
+    "荡妇",
+    "gangbang",
+    "gang bang",
+    "promiscuous",
+    "强奸",
+    "強姦",
+    "轮奸",
+    "輪姦",
+    "迷奸",
+    "睡奸",
+    "强制",
+    "强迫",
+    "レイプ",
+    "胁迫",
+    "blackmail",
+    "哥布林",
+    "ゴブリン",
+    "goblin",
+    "オーク",
+    "兽人",
+    "獸人",
+    "触手",
+    "异种姦",
+    "異種姦",
+    "异种奸",
+    "凌辱",
+    "陵辱",
+    "强暴",
+    "強暴",
+    "肉便器",
+    "苗床",
+    "托卵",
+    "种付け",
+    "孕ませ",
+    "催眠",
+    "洗脑",
+    "洗腦",
+    "調教",
+    "调教",
+    "堕落",
+    "恶堕",
+    "快楽堕",
+    "mindbreak",
+    "精神操作",
+];
+fn ntr_expanded_words() -> &'static Vec<String> {
+    static EXPANDED: once_cell::sync::Lazy<Vec<String>> = once_cell::sync::Lazy::new(|| {
+        let mut out = Vec::new();
+        for word in NTR_BASE_WORDS {
+            for variant in crate::s2t::word_variants(word) {
+                let variant = variant.to_lowercase();
+                if !out.contains(&variant) {
+                    out.push(variant);
+                }
+            }
+        }
+        out
+    });
+    &EXPANDED
+}
 fn mask_words(rule: &Value) -> Vec<String> {
     let mut w = arr(rule.get("words"))
         .iter()
-        .map(|x| s(Some(x)).to_lowercase())
+        .flat_map(|x| crate::s2t::word_variants(&s(Some(x))))
+        .map(|x| x.to_lowercase())
         .filter(|x| !x.is_empty())
         .collect::<Vec<_>>();
     if rule
@@ -4479,97 +4580,23 @@ fn mask_words(rule: &Value) -> Vec<String> {
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
     {
-        for x in [
-            "ntr",
-            "有牛",
-            "牛头人",
-            "寝取",
-            "寝盗",
-            "ネトラレ",
-            "ネトリ",
-            "netora",
-            "netori",
-            "人妻",
-            "少妇",
-            "未亡人",
-            "娇妻",
-            "老婆",
-            "ntr妻",
-            "寝取妻",
-            "cheating wife",
-            "hitozuma",
-            "出軌",
-            "出轨",
-            "外遇",
-            "不倫",
-            "浮気",
-            "夫目前犯",
-            "cuckold",
-            "横刀夺爱",
-            "略夺爱",
-            "bss",
-            "嫖娼",
-            "嫖客",
-            "娼妓",
-            "妓女",
-            "援交",
-            "卖淫",
-            "賣淫",
-            "卖春",
-            "買春",
-            "买春",
-            "滥交",
-            "荡妇",
-            "gangbang",
-            "gang bang",
-            "promiscuous",
-            "强奸",
-            "強姦",
-            "轮奸",
-            "輪姦",
-            "迷奸",
-            "睡奸",
-            "强制",
-            "强迫",
-            "レイプ",
-            "胁迫",
-            "blackmail",
-            "哥布林",
-            "ゴブリン",
-            "goblin",
-            "オーク",
-            "兽人",
-            "獸人",
-            "触手",
-            "异种姦",
-            "異種姦",
-            "异种奸",
-            "凌辱",
-            "陵辱",
-            "强暴",
-            "強暴",
-            "肉便器",
-            "苗床",
-            "托卵",
-            "种付け",
-            "孕ませ",
-            "催眠",
-            "洗脑",
-            "洗腦",
-            "調教",
-            "调教",
-            "堕落",
-            "恶堕",
-            "快楽堕",
-            "mindbreak",
-            "精神操作",
-        ] {
-            w.push(x.into())
-        }
+        w.extend(ntr_expanded_words().iter().cloned());
     }
     w.sort();
     w.dedup();
     w
+}
+fn mask_compact(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                ' ' | '\t' | '\n' | '\r' | '\u{3000}' | ',' | '，' | '、' | '·' | '・' | '／' | '/'
+            )
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 fn hit_mask(rule: &Value, parts: &[String]) -> Option<String> {
     let id = parts.first().cloned().unwrap_or_default().to_lowercase();
@@ -4580,9 +4607,19 @@ fn hit_mask(rule: &Value, parts: &[String]) -> Option<String> {
         return Some("auto".into());
     }
     let text = parts.join("\n").to_lowercase();
-    for w in mask_words(rule) {
-        if !w.is_empty() && text.contains(&w) {
-            return Some(w);
+    let words = mask_words(rule);
+    for w in &words {
+        if !w.is_empty() && text.contains(w) {
+            return Some(w.clone());
+        }
+    }
+    let author = mask_compact(parts.get(2).map(String::as_str).unwrap_or(""));
+    if !author.is_empty() {
+        for w in &words {
+            let compact = mask_compact(w);
+            if !compact.is_empty() && author.contains(&compact) {
+                return Some(w.clone());
+            }
         }
     }
     None

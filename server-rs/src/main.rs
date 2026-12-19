@@ -2,6 +2,7 @@ mod bika;
 mod download;
 mod img;
 mod jm;
+mod s2t;
 mod state;
 mod util;
 use mimalloc::MiMalloc;
