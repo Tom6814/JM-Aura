@@ -1113,6 +1113,7 @@ dependencies = [
  "html-escape",
  "image",
  "include_dir",
+ "libc",
  "libmimalloc-sys",
  "md5",
  "mimalloc",

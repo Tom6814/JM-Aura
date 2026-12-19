@@ -115,10 +115,24 @@ impl Store {
             return HashMap::new();
         }
         let p = self.path(&format!("cookies/{}.json", safe_user(user)));
-        fs::read_to_string(p)
-            .ok()
-            .and_then(|x| serde_json::from_str(&x).ok())
-            .unwrap_or_default()
+        if let Ok(x) = fs::read_to_string(&p) {
+            return serde_json::from_str(&x).unwrap_or_default();
+        }
+        if !user.contains("#jm#") {
+            let creds = self.doc("credentials.json");
+            let active = creds
+                .pointer(&format!("/users/{user}/active"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if !active.is_empty() {
+                let legacy = format!("{user}#jm#{active}");
+                let lp = self.path(&format!("cookies/{}.json", safe_user(&legacy)));
+                if let Ok(x) = fs::read_to_string(lp) {
+                    return serde_json::from_str(&x).unwrap_or_default();
+                }
+            }
+        }
+        HashMap::new()
     }
     pub fn write_cookies(&self, user: &str, cookies: &HashMap<String, String>) {
         if user.starts_with("g:") || user == "anon" {
@@ -177,8 +191,14 @@ pub fn hash_pw(pw: &str, salt: &[u8]) -> Vec<u8> {
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(pw.as_bytes(), salt, 200_000, &mut out);
     out.to_vec()
 }
+pub fn site_user<'a>(users: &'a Value, u: &str) -> Option<&'a Value> {
+    users
+        .get("users")
+        .and_then(|x| x.get(u))
+        .or_else(|| users.get(u))
+}
 pub fn verify_pw(users: &Value, u: &str, pw: &str) -> bool {
-    let Some(info) = users.get(u) else {
+    let Some(info) = site_user(users, u) else {
         return false;
     };
     let (Some(s), Some(h)) = (

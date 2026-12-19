@@ -36,6 +36,7 @@ async fn main() {
     };
     st.jm.warmup().await;
     st.dl.restore(&st.store);
+    st.dl.spawn_cleanup();
     let app = Router::new()
         .route("/api/site/login", post(site_login))
         .route("/api/site/me", get(site_me))
@@ -47,7 +48,14 @@ async fn main() {
             "/api/credentials",
             get(credentials_get).delete(credentials_del),
         )
-        .route("/api/mcp", post(mcp_rpc))
+        .route(
+            "/api/mcp",
+            post(mcp_rpc)
+                .get(mcp_method_not_allowed)
+                .delete(mcp_method_not_allowed)
+                .put(mcp_method_not_allowed)
+                .patch(mcp_method_not_allowed),
+        )
         .route("/api/mcp/info", get(mcp_info))
         .route(
             "/.well-known/oauth-authorization-server",
@@ -203,5 +211,10 @@ async fn main() {
     let addr = format!("0.0.0.0:{port}");
     tracing::info!(%addr,"jmaura-rs listening");
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }

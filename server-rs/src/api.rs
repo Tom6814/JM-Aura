@@ -2,7 +2,9 @@ use crate::{
     bika::Bika,
     img::Img,
     jm::{Jm, IMAGE_DOMAINS},
-    state::{create_session, hash_pw, norm_user, random_b64, session_user, verify_pw, Store},
+    state::{
+        create_session, hash_pw, norm_user, random_b64, session_user, site_user, verify_pw, Store,
+    },
     util::*,
 };
 use axum::{
@@ -80,8 +82,7 @@ fn packed_lookup(key: &str, h: &HeaderMap) -> Option<Response> {
         .and_then(|x| x.to_str().ok())
         .map(|x| x.split(',').any(|v| v.trim().starts_with("gzip")))
         .unwrap_or(false);
-    let cache_key = format!("{key}|gz:{accepts_gzip}");
-    let p = JSON_RESP_CACHE.get(&cache_key)?;
+    let p = JSON_RESP_CACHE.get(key)?;
     if p.exp <= now() {
         return None;
     }
@@ -116,30 +117,6 @@ fn packed_value(key: String, ttl: u64, h: &HeaderMap, data: Value, wrap: bool) -
         .and_then(|x| x.to_str().ok())
         .map(|x| x.split(',').any(|v| v.trim().starts_with("gzip")))
         .unwrap_or(false);
-    let cache_key = format!("{key}|gz:{accepts_gzip}");
-    if let Some(p) = JSON_RESP_CACHE.get(&cache_key) {
-        if p.exp > now() {
-            PACKED_HIT.fetch_add(1, Ordering::Relaxed);
-            let body = if accepts_gzip {
-                p.gzip.clone()
-            } else {
-                p.plain.clone()
-            };
-            let mut r = Response::new(Body::from(body));
-            let hs = r.headers_mut();
-            hs.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            hs.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-            hs.insert("x-response-cache", HeaderValue::from_static("hit"));
-            if accepts_gzip {
-                hs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            }
-            return r;
-        }
-    }
-
     PACKED_MISS.fetch_add(1, Ordering::Relaxed);
     let body_value = if wrap { ok(data) } else { data };
     let plain = Bytes::from(serde_json::to_vec(&body_value).unwrap_or_else(|_| b"null".to_vec()));
@@ -157,7 +134,7 @@ fn packed_value(key: String, ttl: u64, h: &HeaderMap, data: Value, wrap: bool) -
         gzip: gzip.clone(),
         exp: now() + ttl as i64,
     });
-    JSON_RESP_CACHE.insert(cache_key, p.clone());
+    JSON_RESP_CACHE.insert(key.to_string(), p.clone());
     let body = if accepts_gzip { gzip } else { plain };
     let mut r = Response::new(Body::from(body));
     let hs = r.headers_mut();
@@ -210,6 +187,9 @@ pub async fn identity_mw(
             if let Some(tok) = auth.strip_prefix("Bearer ") {
                 if let Some(rec) = OAUTH_TOKENS.get(tok) {
                     site = s(rec.get("user"));
+                }
+                if site.is_empty() {
+                    site = session_user(&st.store, tok);
                 }
             }
             if site.is_empty() {
@@ -377,7 +357,59 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
     r
 }
 
-pub async fn site_login(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+fn site_users_map_mut(d: &mut Value) -> &mut serde_json::Map<String, Value> {
+    let compatible = d.get("users").and_then(|x| x.as_object()).is_some();
+    if !compatible {
+        let old = std::mem::replace(d, Value::Null);
+        let mut users = serde_json::Map::new();
+        if let Some(obj) = old.as_object() {
+            if let Some(existing) = obj.get("users").and_then(|x| x.as_object()) {
+                users = existing.clone();
+            } else {
+                for (k, v) in obj {
+                    if v.get("salt_b64").is_some() && v.get("hash_b64").is_some() {
+                        users.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        *d = json!({"v":1,"users":users});
+    }
+    d.get_mut("users").and_then(|x| x.as_object_mut()).unwrap()
+}
+
+pub async fn site_login(
+    State(st): State<AppState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|x| x.to_str().ok())
+        .and_then(|x| x.split(',').next())
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| addr.ip().to_string());
+    static LOGIN_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+        once_cell::sync::Lazy::new(dashmap::DashMap::new);
+    if LOGIN_RATE.len() >= 4096 {
+        LOGIN_RATE.clear();
+    }
+    let cutoff = now() - 60;
+    let mut hits = LOGIN_RATE.entry(format!("login:{ip}")).or_default();
+    hits.retain(|x| *x > cutoff);
+    if hits.len() >= 10 {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(errst(1006, "Rate limit exceeded")),
+        )
+            .into_response();
+    }
+    hits.push(now());
+    drop(hits);
+
     let u = norm_user(body.get("username").and_then(|x| x.as_str()).unwrap_or(""));
     let pw = body.get("password").and_then(|x| x.as_str()).unwrap_or("");
     if u.is_empty() || pw.is_empty() {
@@ -401,12 +433,27 @@ pub async fn site_login(State(st): State<AppState>, Json(body): Json<Value>) -> 
                 .decode(&salt)
                 .unwrap_or_else(|_| salt.as_bytes().to_vec());
             let h = hash_pw(pw, &sb);
-            st.store.update("site_users.json",json!({}),true,|d|{let old_admin=d.get(&u).and_then(|x|x.get("is_admin")).and_then(|x|x.as_bool()).unwrap_or(false);d.as_object_mut().unwrap().insert(u.clone(),json!({"salt_b64":general_purpose::STANDARD.encode(&sb),"hash_b64":general_purpose::STANDARD.encode(h),"is_admin":old_admin,"created_at":now()}));});
+            st.store.update("site_users.json", json!({"v":1,"users":{}}), true, |d| {
+                let users = site_users_map_mut(d);
+                let old_admin = users
+                    .get(&u)
+                    .and_then(|x| x.get("is_admin"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                users.insert(
+                    u.clone(),
+                    json!({"salt_b64":general_purpose::STANDARD.encode(&sb),"hash_b64":general_purpose::STANDARD.encode(h),"is_admin":old_admin,"created_at":now()}),
+                );
+            });
             cred_set(&st, &u, &u, pw);
             st.store.write_cookies(&u, &captured);
             jm_profile_store(&st, &u, &_raw);
             let sid = create_session(&st.store, &u);
-            let mut resp=Json(ok(json!({"username":u,"is_admin":st.store.doc("site_users.json").get(&u).and_then(|x|x.get("is_admin")).and_then(|x|x.as_bool()).unwrap_or(false)}))).into_response();
+            let is_admin = site_user(&st.store.doc("site_users.json"), &u)
+                .and_then(|x| x.get("is_admin"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let mut resp = Json(ok(json!({"username":u,"is_admin":is_admin}))).into_response();
             if let Ok(v) = HeaderValue::from_str(&format!(
                 "jm_aura_sid={sid}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax"
             )) {
@@ -421,10 +468,8 @@ pub async fn site_me(State(st): State<AppState>, id: Extension<Identity>) -> Jso
     if id.site_user.is_empty() {
         return fail(1014, "未登录");
     }
-    let admin = st
-        .store
-        .doc("site_users.json")
-        .get(&id.site_user)
+    let users = st.store.doc("site_users.json");
+    let admin = site_user(&users, &id.site_user)
         .and_then(|x| x.get("is_admin"))
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
@@ -463,8 +508,15 @@ pub async fn config_get(State(st): State<AppState>, id: Extension<Identity>) -> 
     } else {
         crate::api::cred_user(&st, &id.site_user)
     };
+    let logged = !u.is_empty() && !st.store.read_cookies(&id.user).is_empty();
+    let txt = std::env::var("JM_AURA_ANNOUNCEMENT")
+        .unwrap_or_default()
+        .replace(
+            "\n", "
+",
+        );
     Json(
-        json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":!u.is_empty(),"data":{"username":u,"is_logged_in":!id.user.is_empty()}}),
+        json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":logged,"announcement":txt.clone(),"data":{"username":u,"is_logged_in":logged,"announcement":txt}}),
     )
 }
 pub fn cred_active(st: &AppState, site: &str) -> String {
@@ -493,6 +545,7 @@ pub fn cred_set(st: &AppState, site: &str, user: &str, pass: &str) {
                 *d = json!({"v":2,"users":{}})
             }
             let root = d.as_object_mut().unwrap();
+            root.insert("v".into(), json!(2));
             if !root.contains_key("users") {
                 root.insert("users".into(), json!({}));
             }
@@ -572,6 +625,24 @@ fn v2list(data: &Value, withcat: bool) -> Vec<Value> {
         .unwrap_or(&empty);
     a.iter().filter_map(|x| v2sum(x, withcat)).collect()
 }
+async fn jm_relogin_saved(st: &AppState, id: &Identity) -> bool {
+    if id.site_user.is_empty() {
+        return false;
+    }
+    let (u, p) = cred_get(st, &id.site_user);
+    if u.is_empty() || p.is_empty() {
+        return false;
+    }
+    match st.jm.login(&u, &p).await {
+        Ok((raw, ck)) => {
+            st.store.write_cookies(&id.user, &ck);
+            jm_profile_store(st, &id.user, &raw);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 async fn jm_data(
     st: &AppState,
     id: &Identity,
@@ -580,7 +651,17 @@ async fn jm_data(
     shared: bool,
 ) -> Result<Value, String> {
     let ck = st.store.read_cookies(&id.user);
-    let b = st.jm.get(path, q, ck, shared).await?;
+    let b = match st.jm.get(path, q.clone(), ck, shared).await {
+        Ok(x) => x,
+        Err(e) => {
+            if e.contains("HTTP 401") && jm_relogin_saved(st, id).await {
+                let ck = st.store.read_cookies(&id.user);
+                st.jm.get(path, q, ck, shared).await?
+            } else {
+                return Err(e);
+            }
+        }
+    };
     parsev(&b)
 }
 fn collect_cover_urls(v: &Value, out: &mut Vec<String>) {
@@ -713,8 +794,10 @@ pub async fn v2_caps(
     Path(src): Path<String>,
 ) -> Json<Value> {
     if src == "bika" {
+        bika_migrate_legacy(&st, &id.site_user);
+        let (_, _, user_tok) = bika_cred_login(&st, &id.site_user);
         return env(
-            json!({"source":"bika","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":false,"like":true,"comment":true,"comment_like":false,"novel":false,"novel_export":false,"download":true,"checkin":true,"register":true,"daily":true},"logged_in":!s(st.store.doc(&format!("bika/{}.json",crate::state::safe_user(&id.site_user))).get("token")).is_empty(),"public_account":!(std::env::var("BIKA_ACCOUNT").unwrap_or_default().is_empty()||std::env::var("BIKA_PASSWORD").unwrap_or_default().is_empty())}),
+            json!({"source":"bika","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":false,"like":true,"comment":true,"comment_like":false,"novel":false,"novel_export":false,"download":true,"checkin":true,"register":true,"daily":true},"logged_in":!user_tok.is_empty(),"public_account":!(std::env::var("BIKA_ACCOUNT").unwrap_or_default().is_empty()||std::env::var("BIKA_PASSWORD").unwrap_or_default().is_empty())}),
         );
     }
     env(
@@ -733,7 +816,33 @@ pub async fn v2_categories(
             .request(reqwest::Method::GET, "/categories", vec![], None, &tok)
             .await
         {
-            Ok(d) => return env(d.get("categories").cloned().unwrap_or(json!([]))),
+            Ok(d) => {
+                let out = arr(d.get("categories"))
+                    .iter()
+                    .filter_map(|c| {
+                        if c.get("isWeb").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            return None;
+                        }
+                        let title = s(c.get("title"));
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let th = c.get("thumb").cloned().unwrap_or(json!({}));
+                        let raw = bika_img(&s(th.get("fileServer")), &s(th.get("path")), true);
+                        let cover = if raw.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "/api/image-proxy?url={}",
+                                url::form_urlencoded::byte_serialize(raw.as_bytes())
+                                    .collect::<String>()
+                            )
+                        };
+                        Some(json!({"id":title,"title":title,"name":title,"cover":cover}))
+                    })
+                    .collect::<Vec<_>>();
+                return env(json!(out));
+            }
             Err(e) => return fail(1002, &e),
         }
     }
@@ -755,8 +864,8 @@ pub async fn v2_search(
 ) -> Response {
     let page = qv(&q, "page", "1");
     let kw = qv(&q, "q", "");
-    let packed_key = format!("v2search:{kw}:{page}");
-    if src != "bika" && uncached_rule(&st, &id, &src) {
+    let packed_key = format!("v2search:{src}:{kw}:{page}");
+    if uncached_rule(&st, &id, &src) {
         if let Some(r) = packed_lookup(&packed_key, &h) {
             return r;
         }
@@ -768,7 +877,7 @@ pub async fn v2_search(
             .bika
             .request(
                 reqwest::Method::POST,
-                &format!("/comics/advanced-search?page={page}"),
+                "/comics/advanced-search",
                 vec![("page".into(), page)],
                 Some(body),
                 &tok,
@@ -781,8 +890,17 @@ pub async fn v2_search(
                     .and_then(|x| x.as_array())
                     .cloned()
                     .unwrap_or_default();
-                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()))
-                    .into_response();
+                let items = filter_summaries(
+                    &st,
+                    &id,
+                    &src,
+                    docs.iter().filter_map(bika_sum).collect::<Vec<_>>(),
+                );
+                let out = json!(items);
+                if uncached_rule(&st, &id, &src) {
+                    return packed_json(packed_key, 30, &h, out);
+                }
+                return env(out).into_response();
             }
             Err(e) => return fail(1002, &e).into_response(),
         }
@@ -823,14 +941,49 @@ pub async fn v2_leaderboard(
     let cat = qv(&q, "category", "0");
     let sort = qv(&q, "sort", "mr");
     let tag = qv(&q, "tag", "");
-    let packed_key = format!("v2leader:{cat}:{sort}:{tag}:{page}");
-    if src != "bika" && uncached_rule(&st, &id, &src) {
+    let period_key = qv(&q, "period", "H24");
+    let packed_key = format!("v2leader:{src}:{cat}:{sort}:{tag}:{page}:{period_key}");
+    if uncached_rule(&st, &id, &src) {
         if let Some(r) = packed_lookup(&packed_key, &h) {
             return r;
         }
     }
     if src == "bika" {
         let tok = bika_token(&st, &id).await;
+        if !tag.is_empty() {
+            let body = json!({"sort":"dd","keyword":tag,"categories":[]});
+            return match st
+                .bika
+                .request(
+                    reqwest::Method::POST,
+                    "/comics/advanced-search",
+                    vec![("page".into(), page)],
+                    Some(body),
+                    &tok,
+                )
+                .await
+            {
+                Ok(d) => {
+                    let docs = d
+                        .pointer("/comics/docs")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let out = json!(filter_summaries(
+                        &st,
+                        &id,
+                        &src,
+                        docs.iter().filter_map(bika_sum).collect::<Vec<_>>(),
+                    ));
+                    if uncached_rule(&st, &id, &src) {
+                        packed_json(packed_key.clone(), 30, &h, out)
+                    } else {
+                        env(out).into_response()
+                    }
+                }
+                Err(e) => fail(1002, &e).into_response(),
+            };
+        }
         let tt = match qv(&q, "period", "H24").as_str() {
             "D7" | "7d" | "week" => "D7",
             "D30" | "30d" | "month" => "D30",
@@ -853,8 +1006,16 @@ pub async fn v2_leaderboard(
                     .and_then(|x| x.as_array())
                     .cloned()
                     .unwrap_or_default();
-                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()))
-                    .into_response();
+                let out = json!(filter_summaries(
+                    &st,
+                    &id,
+                    &src,
+                    docs.iter().filter_map(bika_sum).collect::<Vec<_>>(),
+                ));
+                if uncached_rule(&st, &id, &src) {
+                    return packed_json(packed_key, 30, &h, out);
+                }
+                return env(out).into_response();
             }
             Err(e) => return fail(1002, &e).into_response(),
         }
@@ -905,21 +1066,89 @@ pub async fn v2_random(
 ) -> Json<Value> {
     if src == "bika" {
         let tok = bika_token(&st, &id).await;
-        match st
+        if tok.is_empty() {
+            return fail(1002, "登录已过期");
+        }
+        let mut cats = vec![];
+        if let Ok(d) = st
             .bika
-            .request(reqwest::Method::GET, "/comics/random", vec![], None, &tok)
+            .request(reqwest::Method::GET, "/categories", vec![], None, &tok)
             .await
         {
-            Ok(d) => {
-                let docs = d
-                    .get("comics")
-                    .and_then(|x| x.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()));
-            }
-            Err(e) => return fail(1002, &e),
+            cats = arr(d.get("categories"))
+                .iter()
+                .filter(|x| !x.get("isWeb").and_then(|v| v.as_bool()).unwrap_or(false))
+                .map(|x| s(x.get("title")))
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>();
         }
+        let bsorts = ["dd", "da", "ld", "vd"];
+        let mut specs = (0..4)
+            .map(|_| (true, String::new(), "dd".to_string(), 1usize))
+            .collect::<Vec<_>>();
+        {
+            use rand::Rng;
+            let mut rng = rand::rng();
+            for _ in 0..3 {
+                let cat = if cats.is_empty() {
+                    String::new()
+                } else {
+                    cats[rng.random_range(0..cats.len())].clone()
+                };
+                specs.push((
+                    false,
+                    cat,
+                    bsorts[rng.random_range(0..bsorts.len())].to_string(),
+                    rng.random_range(1..=6usize),
+                ));
+            }
+        }
+        let results = futures::future::join_all(specs.into_iter().map(|(rnd, cat, sort, page)| {
+            let st = st.clone();
+            let tok = tok.clone();
+            async move {
+                if rnd {
+                    st.bika
+                        .request(reqwest::Method::GET, "/comics/random", vec![], None, &tok)
+                        .await
+                        .ok()
+                        .map(|d| arr(d.get("comics")))
+                        .unwrap_or_default()
+                } else {
+                    let mut q = vec![
+                        ("page".to_string(), page.to_string()),
+                        ("s".to_string(), sort),
+                    ];
+                    if !cat.is_empty() {
+                        q.push(("c".to_string(), cat));
+                    }
+                    st.bika
+                        .request(reqwest::Method::GET, "/comics", q, None, &tok)
+                        .await
+                        .ok()
+                        .map(|d| arr(d.pointer("/comics/docs")))
+                        .unwrap_or_default()
+                }
+            }
+        }))
+        .await;
+        let mut out = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for docs in results {
+            for x in docs.iter().filter_map(bika_sum) {
+                let cid = s(x.get("comic_id"));
+                if seen.insert(cid) {
+                    out.push(x)
+                }
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+            if out.len() >= 10 {
+                break;
+            }
+        }
+        return env(json!(filter_summaries(&st, &id, &src, out)));
     }
     use rand::seq::SliceRandom;
     let sorts = ["mr", "tf", "mv", "mp"];
@@ -1015,7 +1244,7 @@ async fn v2_comic_data(st: &AppState, id: &Identity, src: &str, cid: &str) -> Js
                 .is_some();
             {
                 let detail = json!({"source":"jm","comic_id":cid,"title":s(v.get("name")),"author":author,"cover_url":cover,"description":s(v.get("description")),"tags":tags(v.get("tags")),"category":null,"is_favorite":fav,"chapters":chapters,"raw":v});
-                env(mark_detail(&st, &id, &src, detail))
+                env(mark_detail(&st, &id, &src, detail).await)
             }
         }
         Err(e) => fail(1002, &e),
@@ -1229,28 +1458,43 @@ pub async fn v2_chapter(
         }
         return x.into_response();
     }
+    if src == "bika" {
+        let key = format!("bika:chapter:{cid}");
+        if let Some(r) = packed_lookup(&key, &h) {
+            return r;
+        }
+        let x = v2_chapter_data(&st, &id, &src, &cid).await;
+        if x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
+            return packed_json(key, 1800, &h, x.0.get("data").cloned().unwrap_or(json!({})));
+        }
+        return x.into_response();
+    }
     v2_chapter_data(&st, &id, &src, &cid).await.into_response()
 }
-pub fn bika_img(file_server: &str, pathv: &str, cover: bool) -> String {
+pub fn bika_img_kind(file_server: &str, pathv: &str, kind: &str) -> String {
     let mut u = file_server.trim().to_string();
     let mut p = pathv.trim().to_string();
     if u.is_empty() || p.is_empty() {
         return String::new();
     }
     if u == "https://storage1.picacomic.com" {
-        u = if cover {
+        u = if kind == "cover" {
             "https://img.picacomic.com".into()
         } else {
             "https://s3.picacomic.com".into()
         }
     } else if u == "https://storage-b.picacomic.com" {
-        u = if cover {
+        u = if kind == "creator" {
+            "https://storage-b.picacomic.com".into()
+        } else if kind == "cover" {
             "https://img.picacomic.com".into()
         } else {
             "https://storage-b.diwodiwo.xyz".into()
         }
     }
-    if p.contains("tobeimg/") {
+    if p.contains("picacomic-paint.jpg") || p.contains("picacomic-gift.jpg") {
+        u = "https://s3.picacomic.com/static".into()
+    } else if p.contains("tobeimg/") {
         p = p.replacen("tobeimg/", "", 1)
     } else if p.contains("tobs/") {
         p = format!("static/{}", p.replacen("tobs/", "", 1))
@@ -1259,14 +1503,21 @@ pub fn bika_img(file_server: &str, pathv: &str, cover: bool) -> String {
     }
     format!("{u}/{p}")
 }
-fn bika_sum(x: &Value) -> Option<Value> {
+pub fn bika_img(file_server: &str, pathv: &str, cover: bool) -> String {
+    bika_img_kind(file_server, pathv, if cover { "cover" } else { "else" })
+}
+fn bika_sum_mode(x: &Value, favorite: bool) -> Option<Value> {
     let m = x.as_object()?;
     let id = s(m.get("_id").or(m.get("id")));
     if id.is_empty() {
         return None;
     }
     let th = m.get("thumb").cloned().unwrap_or(json!({}));
-    let cover = bika_img(&s(th.get("fileServer")), &s(th.get("path")), true);
+    let cover = bika_img_kind(
+        &s(th.get("fileServer")),
+        &s(th.get("path")),
+        if favorite { "favourite" } else { "cover" },
+    );
     let cats = arr(m.get("categories"))
         .iter()
         .map(|x| s(Some(x)))
@@ -1276,20 +1527,138 @@ fn bika_sum(x: &Value) -> Option<Value> {
         json!({"source":"bika","comic_id":id,"title":s(m.get("title")),"author":author(m.get("author")),"cover_url":cover,"tags":tags(m.get("tags")),"category":cats.first().cloned(),"views":m.get("totalViews").cloned(),"likes":m.get("likesCount").cloned().or(m.get("totalLikes").cloned()),"raw":x}),
     )
 }
+fn bika_sum(x: &Value) -> Option<Value> {
+    bika_sum_mode(x, false)
+}
+fn bika_sum_fav(x: &Value) -> Option<Value> {
+    bika_sum_mode(x, true)
+}
+
 static BIKA_PUBLIC_TOKEN: once_cell::sync::Lazy<dashmap::DashMap<String, String>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
-async fn bika_token(st: &AppState, id: &Identity) -> String {
-    if !id.site_user.is_empty() {
-        let t = s(st
-            .store
-            .doc(&format!(
-                "bika/{}.json",
-                crate::state::safe_user(&id.site_user)
-            ))
-            .get("token"));
-        if !t.is_empty() {
-            return t;
+pub(crate) fn bika_cred_login(st: &AppState, site: &str) -> (String, String, String) {
+    let doc = st.store.doc("bika_credentials.json");
+    let base = format!("/users/{site}");
+    let mut email = s(doc.pointer(&format!("{base}/active")));
+    if email.is_empty() {
+        let mut keys: Vec<String> = doc
+            .pointer(&format!("{base}/accounts"))
+            .and_then(|x| x.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        email = keys.first().cloned().unwrap_or_default();
+    }
+    if email.is_empty() {
+        return (String::new(), String::new(), String::new());
+    }
+    let rec = doc.pointer(&format!("{base}/accounts/{email}"));
+    (
+        email,
+        s(rec.and_then(|x| x.get("password_plain"))),
+        s(rec.and_then(|x| x.get("token"))),
+    )
+}
+fn bika_cred_set(st: &AppState, site: &str, email: &str, password: &str, token: &str) {
+    st.store.update(
+        "bika_credentials.json",
+        json!({"v":1,"users":{}}),
+        true,
+        |d| {
+            if !d.is_object() {
+                *d = json!({"v":1,"users":{}});
+            }
+            let root = d.as_object_mut().unwrap();
+            root.insert("v".into(), json!(1));
+            if !root.contains_key("users") {
+                root.insert("users".into(), json!({}));
+            }
+            let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+            if !users.contains_key(site) {
+                users.insert(site.into(), json!({"accounts":{}}));
+            }
+            let b = users.get_mut(site).unwrap().as_object_mut().unwrap();
+            if !b.contains_key("accounts") {
+                b.insert("accounts".into(), json!({}));
+            }
+            let acc = b.get_mut("accounts").unwrap().as_object_mut().unwrap();
+            acc.insert(
+                email.into(),
+                json!({"password_plain":password,"password_keyring":false,"token":token,"token_at":now()}),
+            );
+            b.insert("active".into(), json!(email));
+        },
+    );
+}
+fn bika_cred_set_token(st: &AppState, site: &str, email: &str, token: &str) {
+    let (_, pw, _) = bika_cred_login(st, site);
+    bika_cred_set(st, site, email, &pw, token);
+}
+fn bika_cred_clear(st: &AppState, site: &str) {
+    st.store.update(
+        "bika_credentials.json",
+        json!({"v":1,"users":{}}),
+        true,
+        |d| {
+            if let Some(users) = d.get_mut("users").and_then(|x| x.as_object_mut()) {
+                users.remove(site);
+            }
+        },
+    );
+}
+pub(crate) fn bika_migrate_legacy(st: &AppState, site: &str) {
+    let (email, _, _) = bika_cred_login(st, site);
+    if !email.is_empty() || site.is_empty() {
+        return;
+    }
+    let old = st
+        .store
+        .doc(&format!("bika/{}.json", crate::state::safe_user(site)));
+    let email = s(old.get("email"));
+    let pw = s(old.get("password_plain"));
+    let token = s(old.get("token"));
+    if !email.is_empty() && (!token.is_empty() || !pw.is_empty()) {
+        bika_cred_set(st, site, &email, &pw, &token);
+    }
+}
+
+fn bika_token_expiring(token: &str) -> bool {
+    let Some(payload) = token.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(raw) = general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        return false;
+    };
+    v.get("exp")
+        .and_then(|x| x.as_i64())
+        .map(|exp| exp <= now() + 300)
+        .unwrap_or(false)
+}
+
+async fn bika_user_token(st: &AppState, id: &Identity) -> String {
+    if id.site_user.is_empty() {
+        return String::new();
+    }
+    bika_migrate_legacy(st, &id.site_user);
+    let (email, pw, token) = bika_cred_login(st, &id.site_user);
+    if !token.is_empty() && !bika_token_expiring(&token) {
+        return crate::bika::pack_token(&token, &email, &pw);
+    }
+    if !email.is_empty() && !pw.is_empty() {
+        if let Ok(t) = st.bika.sign_in(&email, &pw).await {
+            bika_cred_set_token(st, &id.site_user, &email, &t);
+            return crate::bika::pack_token(&t, &email, &pw);
         }
+    }
+    String::new()
+}
+pub(crate) async fn bika_token(st: &AppState, id: &Identity) -> String {
+    let user_token = bika_user_token(st, id).await;
+    if !user_token.is_empty() {
+        return user_token;
     }
     let email = std::env::var("BIKA_ACCOUNT")
         .unwrap_or_default()
@@ -1300,44 +1669,188 @@ async fn bika_token(st: &AppState, id: &Identity) -> String {
         return String::new();
     }
     if let Some(t) = BIKA_PUBLIC_TOKEN.get("token").map(|x| x.clone()) {
-        return t;
+        if !bika_token_expiring(&t) {
+            return crate::bika::pack_token(&t, &email, &pw);
+        }
     }
     if let Ok(t) = st.bika.sign_in(&email, &pw).await {
         BIKA_PUBLIC_TOKEN.insert("token".into(), t.clone());
-        return t;
+        return crate::bika::pack_token(&t, &email, &pw);
     }
     String::new()
 }
-async fn bika_comic_detail(st: &AppState, id: &Identity, cid: &str) -> Json<Value> {
-    let tok = bika_token(st, id).await;
-    match st
+
+pub(crate) async fn bika_eps_page_cached(
+    st: &AppState,
+    tok: &str,
+    cid: &str,
+    page: i64,
+) -> Result<Arc<Value>, String> {
+    static EPS_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Arc<Value>>> =
+        once_cell::sync::Lazy::new(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(2000)
+                .time_to_live(std::time::Duration::from_secs(21600))
+                .build()
+        });
+    let key = format!("eps:{cid}:{page}");
+    if let Some(v) = EPS_CACHE.get(&key) {
+        return Ok(v);
+    }
+    static EPS_FLIGHTS: once_cell::sync::Lazy<
+        dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+    let flight = EPS_FLIGHTS
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = flight.lock().await;
+    if let Some(v) = EPS_CACHE.get(&key) {
+        EPS_FLIGHTS.remove(&key);
+        return Ok(v);
+    }
+    let v = st
+        .bika
+        .request(
+            reqwest::Method::GET,
+            &format!("/comics/{cid}/eps"),
+            vec![("page".into(), page.to_string())],
+            None,
+            tok,
+        )
+        .await;
+    EPS_FLIGHTS.remove(&key);
+    let v = Arc::new(v?);
+    EPS_CACHE.insert(key.clone(), v.clone());
+    EPS_FLIGHTS.remove(&key);
+    Ok(v)
+}
+pub(crate) async fn bika_pages_cached(
+    st: &AppState,
+    tok: &str,
+    cid: &str,
+    order: i64,
+    page: i64,
+) -> Result<Arc<Value>, String> {
+    static PAGES_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Arc<Value>>> =
+        once_cell::sync::Lazy::new(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(1200)
+                .time_to_live(std::time::Duration::from_secs(21600))
+                .build()
+        });
+    let key = format!("pages:{cid}:{order}:{page}");
+    if let Some(v) = PAGES_CACHE.get(&key) {
+        return Ok(v);
+    }
+    static PAGE_FLIGHTS: once_cell::sync::Lazy<
+        dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+    let flight = PAGE_FLIGHTS
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = flight.lock().await;
+    if let Some(v) = PAGES_CACHE.get(&key) {
+        PAGE_FLIGHTS.remove(&key);
+        return Ok(v);
+    }
+    let v = st
+        .bika
+        .request(
+            reqwest::Method::GET,
+            &format!("/comics/{cid}/order/{order}/pages"),
+            vec![("page".into(), page.to_string())],
+            None,
+            tok,
+        )
+        .await;
+    PAGE_FLIGHTS.remove(&key);
+    let v = Arc::new(v?);
+    PAGES_CACHE.insert(key.clone(), v.clone());
+    PAGE_FLIGHTS.remove(&key);
+    Ok(v)
+}
+
+fn bika_strip_favorite(v: &mut Value) {
+    if let Some(c) = v.get_mut("comic").and_then(|x| x.as_object_mut()) {
+        c.insert("isFavourite".into(), json!(false));
+    } else if let Some(c) = v.as_object_mut() {
+        c.insert("isFavourite".into(), json!(false));
+    }
+}
+async fn bika_comic_info_public_cached(
+    st: &AppState,
+    tok: &str,
+    cid: &str,
+) -> Result<Arc<Value>, String> {
+    static COMIC_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Arc<Value>>> =
+        once_cell::sync::Lazy::new(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(5000)
+                .time_to_live(std::time::Duration::from_secs(600))
+                .build()
+        });
+    let key = format!("comic:{cid}");
+    if let Some(v) = COMIC_CACHE.get(&key) {
+        return Ok(v);
+    }
+    static COMIC_FLIGHTS: once_cell::sync::Lazy<
+        dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+    let flight = COMIC_FLIGHTS
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = flight.lock().await;
+    if let Some(v) = COMIC_CACHE.get(&key) {
+        COMIC_FLIGHTS.remove(&key);
+        return Ok(v);
+    }
+    let res = st
         .bika
         .request(
             reqwest::Method::GET,
             &format!("/comics/{cid}"),
             vec![],
             None,
-            &tok,
+            tok,
         )
-        .await
-    {
+        .await;
+    COMIC_FLIGHTS.remove(&key);
+    let mut v = res?;
+    bika_strip_favorite(&mut v);
+    let v = Arc::new(v);
+    COMIC_CACHE.insert(key, v.clone());
+    Ok(v)
+}
+
+async fn bika_comic_detail(st: &AppState, id: &Identity, cid: &str) -> Json<Value> {
+    let tok = bika_token(st, id).await;
+    let user_logged = !bika_cred_login(st, &id.site_user).2.is_empty();
+    let comic_result = if user_logged {
+        st.bika
+            .request(
+                reqwest::Method::GET,
+                &format!("/comics/{cid}"),
+                vec![],
+                None,
+                &tok,
+            )
+            .await
+    } else {
+        bika_comic_info_public_cached(st, &tok, cid)
+            .await
+            .map(|x| (*x).clone())
+    };
+    match comic_result {
         Ok(d) => {
             let c = d.get("comic").cloned().unwrap_or(d.clone());
             let epsn = i(c.get("epsCount"));
             let pages = (epsn / 40 + 1).max(1);
             let mut eps = vec![];
             for p in 1..=pages {
-                if let Ok(ed) = st
-                    .bika
-                    .request(
-                        reqwest::Method::GET,
-                        &format!("/comics/{cid}/eps"),
-                        vec![("page".into(), p.to_string())],
-                        None,
-                        &tok,
-                    )
-                    .await
-                {
+                if let Ok(ed) = bika_eps_page_cached(st, &tok, cid, p).await {
                     eps.extend(arr(ed.pointer("/eps/docs")))
                 }
             }
@@ -1350,9 +1863,12 @@ async fn bika_comic_detail(st: &AppState, id: &Identity, cid: &str) -> Json<Valu
                 .map(|x| s(Some(x)))
                 .filter(|x| !x.is_empty())
                 .collect::<Vec<_>>();
-            env(
-                json!({"source":"bika","comic_id":cid,"title":s(c.get("title")),"author":author(c.get("author")),"cover_url":cover,"description":s(c.get("description")),"tags":tags(c.get("tags")),"category":cats.first().cloned(),"is_favorite":c.get("isFavourite").and_then(|x|x.as_bool()).unwrap_or(false)&&!tok.is_empty(),"chapters":chapters,"raw":c}),
-            )
+            let desc = sanitize_comment_text(&s(c.get("description")))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let detail = json!({"source":"bika","comic_id":cid,"title":s(c.get("title")),"author":author(c.get("author")),"cover_url":cover,"description":desc,"tags":tags(c.get("tags")),"category":cats.first().cloned(),"is_favorite":user_logged&&c.get("isFavourite").and_then(|x|x.as_bool()).unwrap_or(false),"chapters":chapters,"raw":c});
+            env(mark_detail(st, id, "bika", detail).await)
         }
         Err(e) => fail(1002, &e),
     }
@@ -1367,18 +1883,8 @@ async fn bika_chapter_detail(st: &AppState, id: &Identity, key: &str) -> Json<Va
     let tok = bika_token(st, id).await;
     let mut docs = vec![];
     let mut title = String::new();
-    for page in 1..=20 {
-        match st
-            .bika
-            .request(
-                reqwest::Method::GET,
-                &format!("/comics/{cid}/order/{order}/pages"),
-                vec![("page".into(), page.to_string())],
-                None,
-                &tok,
-            )
-            .await
-        {
+    for page in 1..=50 {
+        match bika_pages_cached(st, &tok, cid, order, page).await {
             Ok(d) => {
                 if title.is_empty() {
                     title = s(d.pointer("/ep/title"))
@@ -1473,11 +1979,11 @@ pub async fn image_proxy(
                 .transform(key, &src, move |b| crate::img::thumb(b, w))
                 .await
             {
-                return bytes_resp(v.0.clone(), &v.1, "public, max-age=86400");
+                return bytes_resp(v.0.clone(), &v.1, "public, max-age=604800");
             }
         }
     }
-    bytes_resp(raw.0.clone(), &raw.1, "public, max-age=86400")
+    bytes_resp(raw.0.clone(), &raw.1, "public, max-age=604800")
 }
 pub async fn chapter_image(
     State(st): State<AppState>,
@@ -1794,7 +2300,7 @@ pub async fn v2_novel(
             }
             {
                 let detail = json!({"source":"jm","novel_id":nid,"title":s(v.get("name")),"author":author(v.get("author")),"cover_url":novel_cover_url(&nid),"description":s(v.get("description")),"tags":tags(v.get("tags")),"category":null,"is_favorite":v.get("is_favorite").cloned().unwrap_or(Value::Null),"chapters":chapters,"raw":v});
-                env(mark_detail(&st, &id, &src, detail))
+                env(mark_detail(&st, &id, &src, detail).await)
             }
         }
         Err(e) => fail(1002, &e),
@@ -1919,17 +2425,7 @@ pub async fn v2_auth_login(
         }
         match st.bika.sign_in(&u, &p).await {
             Ok(t) => {
-                st.store.update(
-                    &format!("bika/{}.json", crate::state::safe_user(&id.site_user)),
-                    json!({}),
-                    true,
-                    |d| {
-                        let m = d.as_object_mut().unwrap();
-                        m.insert("token".into(), json!(t));
-                        m.insert("email".into(), json!(u));
-                        m.insert("password_plain".into(), json!(p));
-                    },
-                );
+                bika_cred_set(&st, &id.site_user, &u, &p, &t);
                 return env(json!({"ok":true,"username":u}));
             }
             Err(e) => return fail(1002, &e),
@@ -1953,12 +2449,7 @@ pub async fn v2_auth_logout(
     Path(src): Path<String>,
 ) -> Json<Value> {
     if src == "bika" && !id.site_user.is_empty() {
-        st.store.update(
-            &format!("bika/{}.json", crate::state::safe_user(&id.site_user)),
-            json!({}),
-            true,
-            |d| *d = json!({}),
-        );
+        bika_cred_clear(&st, &id.site_user);
     } else {
         st.store.write_cookies(&id.user, &HashMap::new());
         if !id.site_user.is_empty() {
@@ -1973,7 +2464,10 @@ pub async fn v2_profile(
     Path(src): Path<String>,
 ) -> Json<Value> {
     if src == "bika" {
-        let tok = bika_token(&st, &id).await;
+        let tok = bika_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录哔咔账号");
+        }
         match st
             .bika
             .request(reqwest::Method::GET, "/users/profile", vec![], None, &tok)
@@ -1981,8 +2475,18 @@ pub async fn v2_profile(
         {
             Ok(d) => {
                 let u = d.get("user").cloned().unwrap_or(d);
+                let av = u.get("avatar").cloned().unwrap_or(json!({}));
+                let rawav = bika_img_kind(&s(av.get("fileServer")), &s(av.get("path")), "creator");
+                let avatar_url = if rawav.is_empty() {
+                    Value::Null
+                } else {
+                    json!(format!(
+                        "/api/image-proxy?url={}",
+                        url::form_urlencoded::byte_serialize(rawav.as_bytes()).collect::<String>()
+                    ))
+                };
                 return env(
-                    json!({"source":"bika","username":u.get("email").cloned(),"nickname":u.get("name").cloned(),"avatar_url":null,"signature":null,"raw":u}),
+                    json!({"source":"bika","username":u.get("email").cloned(),"nickname":u.get("name").cloned(),"avatar_url":avatar_url,"signature":u.get("slogan").cloned(),"raw":u}),
                 );
             }
             Err(e) => return fail(1002, &e),
@@ -2001,7 +2505,10 @@ pub async fn v2_checkin(
     Path(src): Path<String>,
 ) -> Json<Value> {
     if src == "bika" {
-        let tok = bika_token(&st, &id).await;
+        let tok = bika_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录哔咔账号");
+        }
         match st
             .bika
             .request(
@@ -2013,7 +2520,7 @@ pub async fn v2_checkin(
             )
             .await
         {
-            Ok(d) => return env(d),
+            Ok(d) => return env(json!({"result":d})),
             Err(e) => return fail(1002, &e),
         }
     }
@@ -2058,7 +2565,17 @@ async fn jm_post_data(
     form: Vec<(String, String)>,
 ) -> Result<Value, String> {
     let ck = st.store.read_cookies(&id.user);
-    let b = st.jm.post(path, form, ck).await?;
+    let b = match st.jm.post(path, form.clone(), ck).await {
+        Ok(x) => x,
+        Err(e) => {
+            if e.contains("HTTP 401") && jm_relogin_saved(st, id).await {
+                let ck = st.store.read_cookies(&id.user);
+                st.jm.post(path, form, ck).await?
+            } else {
+                return Err(e);
+            }
+        }
+    };
     parsev(&b)
 }
 pub async fn v2_favorites(
@@ -2069,7 +2586,10 @@ pub async fn v2_favorites(
 ) -> Json<Value> {
     let page = qv(&q, "page", "1");
     if src == "bika" {
-        let tok = bika_token(&st, &id).await;
+        let tok = bika_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录哔咔账号");
+        }
         match st
             .bika
             .request(
@@ -2088,7 +2608,7 @@ pub async fn v2_favorites(
                     .cloned()
                     .unwrap_or_default();
                 return env(
-                    json!({"items":docs.iter().filter_map(bika_sum).collect::<Vec<_>>(),"folders":[],"pages":d.pointer("/comics/pages").cloned().unwrap_or(json!(1))}),
+                    json!({"items":docs.iter().filter_map(bika_sum_fav).collect::<Vec<_>>(),"folders":[],"pages":d.pointer("/comics/pages").cloned().unwrap_or(json!(1))}),
                 );
             }
             Err(e) => return fail(1002, &e),
@@ -2187,7 +2707,10 @@ pub async fn v2_toggle_favorite(
 ) -> Json<Value> {
     let desired = body.and_then(|x| x.get("desired_state").and_then(|v| v.as_bool()));
     if src == "bika" {
-        let tok = bika_token(&st, &id).await;
+        let tok = bika_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录哔咔账号");
+        }
         match st
             .bika
             .request(
@@ -2200,12 +2723,31 @@ pub async fn v2_toggle_favorite(
             .await
         {
             Ok(d) => {
-                let stv = d
+                let inferred = d
                     .get("action")
                     .and_then(|x| x.as_str())
                     .map(|x| x == "favourite")
                     .unwrap_or(desired.unwrap_or(true));
-                return env(json!({"result":d,"is_favorite":stv}));
+                let actual = st
+                    .bika
+                    .request(
+                        reqwest::Method::GET,
+                        &format!("/comics/{cid}"),
+                        vec![],
+                        None,
+                        &tok,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|x| {
+                        x.get("comic")
+                            .cloned()
+                            .unwrap_or(x)
+                            .get("isFavourite")
+                            .and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(inferred);
+                return env(json!({"result":d,"is_favorite":actual}));
             }
             Err(e) => return fail(1002, &e),
         }
@@ -2240,6 +2782,33 @@ pub async fn legacy_favorite_folder(
         Err(e) => fail(1002, &e),
     }
 }
+fn bika_comment_node(item: &Value) -> Value {
+    let user = item.get("_user").cloned().unwrap_or(json!({}));
+    let avatar = user.get("avatar").cloned().unwrap_or(json!({}));
+    let rawav = bika_img_kind(
+        &s(avatar.get("fileServer")),
+        &s(avatar.get("path")),
+        "creator",
+    );
+    let avatar_url = if rawav.is_empty() {
+        Value::Null
+    } else {
+        json!(format!(
+            "/api/image-proxy?url={}",
+            url::form_urlencoded::byte_serialize(rawav.as_bytes()).collect::<String>()
+        ))
+    };
+    let mut reply_count = i(item.get("commentsCount"));
+    if reply_count == 0 {
+        reply_count = i(item.get("totalComments"));
+    }
+    let content = sanitize_comment_text(&s(item.get("content")))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    json!({"CID":s(item.get("_id").or(item.get("id"))),"nickname":s(user.get("name")),"username":s(user.get("name")),"avatar":avatar_url,"content":content,"created_at":s(item.get("created_at")),"likes":i(item.get("likesCount")),"reply_count":reply_count,"replys":[]})
+}
+
 pub async fn v2_comments(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
@@ -2260,7 +2829,76 @@ pub async fn v2_comments(
             )
             .await
         {
-            Ok(d) => return env(d),
+            Ok(d) => {
+                let docs = d
+                    .pointer("/comments/docs")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut list = docs.iter().map(bika_comment_node).collect::<Vec<_>>();
+                let total = {
+                    let t = i(d.pointer("/comments/total"));
+                    if t == 0 {
+                        list.len() as i64
+                    } else {
+                        t
+                    }
+                };
+                let jobs = list
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, x)| {
+                        if i(x.get("reply_count")) > 0 {
+                            let cid = s(x.get("CID"));
+                            if !cid.is_empty() {
+                                Some((idx, cid))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if !jobs.is_empty() {
+                    let children: Vec<_> =
+                        futures::stream::iter(jobs.into_iter().take(20).map(|(idx, cid)| {
+                            let st = st.clone();
+                            let tok = tok.clone();
+
+                            async move {
+                                let kids = st
+                                    .bika
+                                    .request(
+                                        reqwest::Method::GET,
+                                        &format!("/comments/{cid}/childrens"),
+                                        vec![("page".into(), "1".into())],
+                                        None,
+                                        &tok,
+                                    )
+                                    .await
+                                    .ok()
+                                    .map(|d| {
+                                        arr(d.pointer("/comments/docs"))
+                                            .iter()
+                                            .map(bika_comment_node)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                (idx, kids)
+                            }
+                        }))
+                        .buffered(6)
+                        .collect()
+                        .await;
+                    for (idx, kids) in children {
+                        if let Some(node) = list.get_mut(idx).and_then(|x| x.as_object_mut()) {
+                            node.insert("replys".into(), json!(kids));
+                        }
+                    }
+                }
+                return env(json!({"list":list,"total":total}));
+            }
             Err(e) => return fail(1002, &e),
         }
     }
@@ -2293,7 +2931,10 @@ pub async fn v2_send_comment(
     }
     let reply = s(body.get("reply_to"));
     if src == "bika" {
-        let tok = bika_token(&st, &id).await;
+        let tok = bika_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录哔咔账号");
+        }
         let (path, bodyv) = if reply.is_empty() {
             (
                 format!("/comics/{cid}/comments"),
@@ -2307,7 +2948,7 @@ pub async fn v2_send_comment(
             .request(reqwest::Method::POST, &path, vec![], Some(bodyv), &tok)
             .await
         {
-            Ok(d) => return env(d),
+            Ok(d) => return env(json!({"result":d})),
             Err(e) => return fail(1002, &e),
         }
     }
@@ -2339,7 +2980,10 @@ pub async fn v2_like_comic(
     Path((src, cid)): Path<(String, String)>,
 ) -> Json<Value> {
     if src == "bika" {
-        let tok = bika_token(&st, &id).await;
+        let tok = bika_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录哔咔账号");
+        }
         match st
             .bika
             .request(
@@ -2351,7 +2995,7 @@ pub async fn v2_like_comic(
             )
             .await
         {
-            Ok(d) => return env(d),
+            Ok(d) => return env(json!({"result":d})),
             Err(e) => return fail(1002, &e),
         }
     }
@@ -2489,17 +3133,35 @@ pub async fn v2_novel_send_comment(
 }
 
 fn filter_rule(st: &Store, user: &str, src: &str) -> Value {
-    st.doc("filters.json")
-        .pointer(&format!("/users/{user}/{src}"))
-        .cloned()
-        .unwrap_or(json!({"words":[],"presets":{"ntr":false},"auto":[]}))
+    let doc = st.doc("filters.json");
+    let v = doc.pointer(&format!("/users/{user}/{src}")).cloned();
+    if v.is_some() {
+        return v.unwrap();
+    }
+    if user.starts_with("g:") || user == "anon" {
+        if let Some(v) = doc.pointer(&format!("/users/anon/{src}")) {
+            return v.clone();
+        }
+    }
+    json!({"words":[],"presets":{"ntr":false},"auto":[]})
 }
+fn filter_view(rule: Value) -> Value {
+    let mut out = rule;
+    if let Some(m) = out.as_object_mut() {
+        m.insert(
+            "presets_meta".into(),
+            json!([{"key":"ntr","label":"屏蔽 NTR（牛头人）","hint":"牛头人 / 人妻 / 出轨 / 嫖娼 / 强制 / 哥布林 等同类（中·日·英）","count":83}]),
+        );
+    }
+    out
+}
+
 pub async fn filter_get(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
     Path(src): Path<String>,
 ) -> Json<Value> {
-    env(filter_rule(&st.store, &id.user, &src))
+    env(filter_view(filter_rule(&st.store, &id.user, &src)))
 }
 pub async fn filter_put(
     State(st): State<AppState>,
@@ -2536,7 +3198,7 @@ pub async fn filter_put(
                     json!({"words":words,"presets":presets,"auto":auto}),
                 );
         });
-    env(filter_rule(&st.store, &id.user, &src))
+    env(filter_view(filter_rule(&st.store, &id.user, &src)))
 }
 pub async fn filter_block(
     State(st): State<AppState>,
@@ -2575,7 +3237,7 @@ pub async fn filter_block(
                     .insert(src.clone(), cur.clone());
             });
     }
-    env(json!({"ok":true,"word":w}))
+    env(filter_view(filter_rule(&st.store, &id.user, &src)))
 }
 
 pub async fn dl_create(
@@ -2793,7 +3455,41 @@ fn rec_stats(p: &Value, me: &str) -> (i64, i64, bool) {
         likes.iter().any(|x| s(Some(x)) == me),
     )
 }
-fn rec_public(p: &Value, me: &str, admin: bool) -> Value {
+fn jm_display_name(st: &AppState, author: &str) -> String {
+    let users = st.store.doc("jm.json");
+    let Some(map) = users.get("users").and_then(|x| x.as_object()) else {
+        return author.to_string();
+    };
+    let mut profile = map.get(author).and_then(|x| x.get("profile"));
+    if profile.is_none() {
+        let prefix = format!("{author}#jm#");
+        profile = map
+            .iter()
+            .find(|(k, _)| k.starts_with(&prefix))
+            .and_then(|(_, v)| v.get("profile"));
+    }
+    let name = profile
+        .map(|p| {
+            let a = s(p.get("fname"));
+            if a.is_empty() {
+                s(p.get("username"))
+            } else {
+                a
+            }
+        })
+        .unwrap_or_default();
+    if name.is_empty() {
+        author.to_string()
+    } else {
+        name
+    }
+}
+fn rec_comment_public(st: &AppState, c: &Value, me: &str, admin: bool) -> Value {
+    let author = s(c.get("author"));
+    json!({"id":s(c.get("id")),"body":s(c.get("body")),"author":author,"author_name":jm_display_name(st,&author),"created_at":i(c.get("created_at")),"can_delete":admin||(!me.is_empty()&&me==author)})
+}
+
+fn rec_public(st: &AppState, p: &Value, me: &str, admin: bool) -> Value {
     let (lc, cc, liked) = rec_stats(p, me);
     let author = s(p.get("author"));
     let source = if s(p.get("source")) == "bika" {
@@ -2815,8 +3511,21 @@ fn rec_public(p: &Value, me: &str, admin: bool) -> Value {
             cover_url(&cid)
         }
     }
-    json!({"id":s(p.get("id")),"comic_id":cid,"comic_title":s(p.get("comic_title")),"kind":kind,"source":source,"body":s(p.get("body")),"author":author.clone(),"author_name":author.clone(),"created_at":i(p.get("created_at")),"cover_url":cover,"images":p.get("images").cloned().unwrap_or(json!([])),"like_count":lc,"comment_count":cc,"liked_by_me":liked,"can_delete":admin||(!me.is_empty()&&me==author)})
+    json!({"id":s(p.get("id")),"comic_id":cid,"comic_title":s(p.get("comic_title")),"kind":kind,"source":source,"body":s(p.get("body")),"author":author.clone(),"author_name":jm_display_name(st,&author),"created_at":i(p.get("created_at")),"cover_url":cover,"images":p.get("images").cloned().unwrap_or(json!([])),"like_count":lc,"comment_count":cc,"liked_by_me":liked,"can_delete":admin||(!me.is_empty()&&me==author)})
 }
+static COMMUNITY_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+fn community_rate_allow(key: &str, limit: usize) -> bool {
+    let cutoff = now() - 60;
+    let mut e = COMMUNITY_RATE.entry(key.into()).or_default();
+    e.retain(|x| *x > cutoff);
+    if e.len() >= limit {
+        return false;
+    }
+    e.push(now());
+    true
+}
+
 fn rec_admin(u: &str) -> bool {
     u.eq_ignore_ascii_case(
         &std::env::var("JM_AURA_RECOMMEND_ADMIN").unwrap_or_else(|_| "Tom6814".into()),
@@ -2838,7 +3547,7 @@ pub async fn recommend_list(
     let admin = rec_admin(me);
     let items = posts[start..end]
         .iter()
-        .map(|p| rec_public(p, me, admin))
+        .map(|p| rec_public(&st, p, me, admin))
         .collect::<Vec<_>>();
     env(
         json!({"items":items,"total":total,"page":page,"page_size":size,"has_more":end<total,"is_moderator":admin}),
@@ -2851,6 +3560,9 @@ pub async fn recommend_create(
 ) -> Json<Value> {
     if id.site_user.is_empty() {
         return fail(1014, "Not authenticated");
+    }
+    if !community_rate_allow(&format!("post:{}", id.site_user), 5) {
+        return fail(1006, "Rate limit exceeded");
     }
     let source = if s(body.get("source")) == "bika" {
         "bika"
@@ -2923,7 +3635,7 @@ pub async fn recommend_create(
             }
         },
     );
-    env(json!({"status":"success","post":rec_public(&post,&id.site_user,true)}))
+    env(json!({"status":"success","post":rec_public(&st,&post,&id.site_user,true)}))
 }
 pub async fn recommend_delete(
     State(st): State<AppState>,
@@ -2965,6 +3677,9 @@ pub async fn recommend_like(
     if id.site_user.is_empty() {
         return fail(1014, "Not authenticated");
     }
+    if !community_rate_allow(&format!("like:{}", id.site_user), 40) {
+        return fail(1006, "Too many requests");
+    }
     let mut out = None;
     st.store.update(
         "recommendations.json",
@@ -3000,6 +3715,7 @@ pub async fn recommend_like(
 }
 pub async fn recommend_comments(
     State(_st): State<AppState>,
+    Extension(id): Extension<Identity>,
     Path(pid): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
@@ -3015,9 +3731,13 @@ pub async fn recommend_comments(
     let total = cs.len();
     let start = ((page - 1) * size).min(total);
     let end = (start + size).min(total);
-    env(
-        json!({"items":cs[start..end],"total":total,"page":page,"page_size":size,"has_more":end<total}),
-    )
+    let me = &id.site_user;
+    let admin = rec_admin(me);
+    let items = cs[start..end]
+        .iter()
+        .map(|c| rec_comment_public(&_st, c, me, admin))
+        .collect::<Vec<_>>();
+    env(json!({"items":items,"total":total,"page":page,"page_size":size,"has_more":end<total}))
 }
 pub async fn recommend_comment_create(
     State(st): State<AppState>,
@@ -3033,10 +3753,13 @@ pub async fn recommend_comment_create(
         .chars()
         .take(500)
         .collect::<String>();
+    if !community_rate_allow(&format!("comment:{}", id.site_user), 20) {
+        return fail(1006, "Too many requests");
+    }
     if text.is_empty() {
         return fail(1002, "Missing content");
     }
-    let c = json!({"id":random_b64(10),"body":text,"author":id.site_user,"author_name":id.site_user,"created_at":now()*1000,"can_delete":true});
+    let c = json!({"id":random_b64(10),"body":text,"author":id.site_user,"author_name":jm_display_name(&st,&id.site_user),"created_at":now()*1000,"can_delete":true});
     let mut ok = false;
     st.store.update(
         "recommendations.json",
@@ -3243,33 +3966,86 @@ pub async fn v2_daily(
     let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let key = format!("{src}:{day}");
     if let Some(v) = DAILY_CACHE.get(&key) {
-        return env(v.clone());
+        return env(json!(filter_summaries(&st, &id, &src, arr(Some(&*v)))));
+    }
+    let disk = st.store.doc("bika_daily.json");
+    if s(disk.get("date")) == day {
+        let items = arr(disk.get("items"));
+        if !items.is_empty() {
+            let v = json!(items);
+            DAILY_CACHE.insert(key.clone(), v.clone());
+            return env(json!(filter_summaries(&st, &id, &src, arr(Some(&v)))));
+        }
     }
     let tok = bika_token(&st, &id).await;
-    let mut pool = vec![];
-    for _ in 0..2 {
-        if let Ok(d) = st
-            .bika
-            .request(reqwest::Method::GET, "/comics/random", vec![], None, &tok)
-            .await
-        {
-            pool.extend(arr(d.get("comics")))
-        }
+    if tok.is_empty() {
+        return fail(1002, "登录已过期");
     }
-    if pool.is_empty() {
-        if let Ok(d) = st
-            .bika
-            .request(
-                reqwest::Method::GET,
-                "/comics",
-                vec![("page".into(), "1".into()), ("s".into(), "dd".into())],
-                None,
-                &tok,
-            )
-            .await
-        {
-            pool.extend(arr(d.pointer("/comics/docs")))
+    let mut cats = vec![];
+    if let Ok(d) = st
+        .bika
+        .request(reqwest::Method::GET, "/categories", vec![], None, &tok)
+        .await
+    {
+        cats = arr(d.get("categories"))
+            .iter()
+            .filter(|x| !x.get("isWeb").and_then(|v| v.as_bool()).unwrap_or(false))
+            .map(|x| s(x.get("title")))
+            .filter(|x| !x.is_empty())
+            .collect::<Vec<_>>();
+    }
+    let seed = day
+        .bytes()
+        .fold(0u64, |a, x| a.wrapping_mul(131) + x as u64);
+    let sorts = ["dd", "da", "ld", "vd"];
+    let mut specs = (0..4)
+        .map(|_| (true, String::new(), "dd".to_string(), 1u64))
+        .collect::<Vec<_>>();
+    for n in 0..2u64 {
+        let cat = if cats.is_empty() {
+            String::new()
+        } else {
+            cats[((seed + n * 17) as usize) % cats.len()].clone()
+        };
+        specs.push((
+            false,
+            cat,
+            sorts[((seed + n * 31) as usize) % sorts.len()].to_string(),
+            1 + ((seed + n * 13) % 6),
+        ));
+    }
+    let results = futures::future::join_all(specs.into_iter().map(|(rnd, cat, sort, page)| {
+        let st = st.clone();
+        let tok = tok.clone();
+        async move {
+            if rnd {
+                st.bika
+                    .request(reqwest::Method::GET, "/comics/random", vec![], None, &tok)
+                    .await
+                    .ok()
+                    .map(|d| arr(d.get("comics")))
+                    .unwrap_or_default()
+            } else {
+                let mut q = vec![
+                    ("page".to_string(), page.to_string()),
+                    ("s".to_string(), sort),
+                ];
+                if !cat.is_empty() {
+                    q.push(("c".to_string(), cat));
+                }
+                st.bika
+                    .request(reqwest::Method::GET, "/comics", q, None, &tok)
+                    .await
+                    .ok()
+                    .map(|d| arr(d.pointer("/comics/docs")))
+                    .unwrap_or_default()
+            }
         }
+    }))
+    .await;
+    let mut pool = vec![];
+    for xs in results {
+        pool.extend(xs)
     }
     let mut out = vec![];
     let mut seen = std::collections::HashSet::new();
@@ -3284,7 +4060,10 @@ pub async fn v2_daily(
     }
     let v = json!(out);
     DAILY_CACHE.insert(key, v.clone());
-    env(v)
+    st.store.update("bika_daily.json", json!({}), false, |d| {
+        *d = json!({"date":day,"items":v})
+    });
+    env(json!(filter_summaries(&st, &id, &src, arr(Some(&v)))))
 }
 pub async fn v2_also_viewed(
     State(st): State<AppState>,
@@ -3306,7 +4085,12 @@ pub async fn v2_also_viewed(
         {
             Ok(d) => {
                 let docs = arr(d.get("comics"));
-                return env(json!(docs.iter().filter_map(bika_sum).collect::<Vec<_>>()));
+                return env(json!(filter_summaries(
+                    &st,
+                    &id,
+                    &src,
+                    docs.iter().filter_map(bika_sum).collect::<Vec<_>>(),
+                )));
             }
             Err(e) => return fail(1002, &e),
         }
@@ -3356,26 +4140,234 @@ pub async fn announcement(State(_): State<AppState>) -> Json<Value> {
         json!({"st":1001,"msg":"ok","announcement":txt,"hash":hash,"data":{"announcement":txt,"hash":hash}}),
     )
 }
+fn afdian_credentials() -> (String, String) {
+    (
+        std::env::var("JM_AURA_AFDIAN_USER_ID")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        std::env::var("JM_AURA_AFDIAN_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    )
+}
+fn afdian_sign(token: &str, params: &str, ts: i64, user_id: &str) -> String {
+    hex::encode(md5::compute(format!("{token}params{params}ts{ts}user_id{user_id}")).0)
+}
+static AFDIAN_HTTP: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .unwrap()
+});
+async fn afdian_query(
+    api: &str,
+    user_id: &str,
+    token: &str,
+    params: String,
+) -> Result<Value, String> {
+    let ts = now();
+    let sign = afdian_sign(token, &params, ts, user_id);
+    let body = json!({"user_id":user_id,"params":params,"ts":ts,"sign":sign});
+    let resp = AFDIAN_HTTP
+        .post(api)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+        )
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("afdian HTTP {}", resp.status()));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if i(v.get("ec")) != 200 {
+        return Err(format!(
+            "afdian ec={} em={}",
+            i(v.get("ec")),
+            s(v.get("em"))
+        ));
+    }
+    Ok(v.get("data").cloned().unwrap_or(json!({})))
+}
+fn afdian_order_matches(data: &Value, order: &str) -> Option<Value> {
+    arr(data.get("list"))
+        .into_iter()
+        .find(|x| s(x.get("out_trade_no")) == order)
+}
+async fn afdian_fetch_order(
+    user_id: &str,
+    token: &str,
+    order: &str,
+) -> Result<Option<Value>, String> {
+    let api = "https://afdian.com/api/open/query-order";
+    let mut first_page = None;
+    if let Ok(page) = afdian_query(
+        api,
+        user_id,
+        token,
+        format!(r#"{{"out_trade_no":"{order}"}}"#),
+    )
+    .await
+    {
+        if let Some(x) = afdian_order_matches(&page, order) {
+            return Ok(Some(x));
+        }
+        if !arr(page.get("list")).is_empty() {
+            first_page = Some(page);
+        }
+    }
+    for page_no in 1..=20 {
+        let page = if page_no == 1 && first_page.is_some() {
+            first_page.clone().unwrap()
+        } else {
+            afdian_query(api, user_id, token, format!(r#"{{"page":{page_no}}}"#)).await?
+        };
+        if let Some(x) = afdian_order_matches(&page, order) {
+            return Ok(Some(x));
+        }
+        let total_page = i(page.get("total_page"));
+        if arr(page.get("list")).is_empty() || (total_page > 0 && page_no >= total_page) {
+            break;
+        }
+    }
+    Ok(None)
+}
+fn afdian_migrate_legacy(st: &AppState) {
+    let legacy = st.store.doc("afdian.json");
+    if !legacy.is_object() {
+        return;
+    }
+    let mut moves = vec![];
+    for (user, rec) in obj(&legacy) {
+        let order = s(rec.get("order_no"));
+        if !user.is_empty() && !order.is_empty() {
+            moves.push((user, order, s(rec.get("amount")), i(rec.get("created_at"))));
+        }
+    }
+    if moves.is_empty() {
+        return;
+    }
+    st.store.update(
+        "afdian_bindings.json",
+        json!({"v":1,"orders":{}}),
+        true,
+        |d| {
+            if !d.is_object() {
+                *d = json!({"v":1,"orders":{}});
+            }
+            let root = d.as_object_mut().unwrap();
+            root.insert("v".into(), json!(1));
+            if !root.contains_key("orders") {
+                root.insert("orders".into(), json!({}));
+            }
+            let orders = root.get_mut("orders").unwrap().as_object_mut().unwrap();
+            for (user, order, amount, at) in moves {
+                if orders.contains_key(&order) {
+                    continue;
+                }
+                let mut rec = json!({"u":user,"at":at.max(1)});
+                if !amount.is_empty() {
+                    rec.as_object_mut()
+                        .unwrap()
+                        .insert("amt".into(), json!(amount));
+                }
+                orders.insert(order, rec);
+            }
+        },
+    );
+}
+fn afdian_binding_of(st: &AppState, user: &str) -> Option<(String, i64, String)> {
+    afdian_migrate_legacy(st);
+    let doc = st.store.doc("afdian_bindings.json");
+    let orders_doc = doc.get("orders").cloned().unwrap_or(json!({}));
+    for (order, rec) in obj(&orders_doc) {
+        if s(rec.get("u")) == user {
+            return Some((order, i(rec.get("at")), s(rec.get("amt"))));
+        }
+    }
+    None
+}
+fn afdian_order_owner(st: &AppState, order: &str) -> String {
+    afdian_migrate_legacy(st);
+    s(st.store
+        .doc("afdian_bindings.json")
+        .pointer(&format!("/orders/{order}/u")))
+}
+fn afdian_bind(st: &AppState, user: &str, order: &str, amount: &str) {
+    st.store.update(
+        "afdian_bindings.json",
+        json!({"v":1,"orders":{}}),
+        true,
+        |d| {
+            if !d.is_object() {
+                *d = json!({"v":1,"orders":{}});
+            }
+            let root = d.as_object_mut().unwrap();
+            root.insert("v".into(), json!(1));
+            if !root.contains_key("orders") {
+                root.insert("orders".into(), json!({}));
+            }
+            let orders = root.get_mut("orders").unwrap().as_object_mut().unwrap();
+            let old = orders
+                .iter()
+                .filter_map(|(k, v)| {
+                    if s(v.get("u")) == user {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            for k in old {
+                orders.remove(&k);
+            }
+            let mut rec = json!({"u":user,"at":now()});
+            if !amount.is_empty() {
+                rec.as_object_mut()
+                    .unwrap()
+                    .insert("amt".into(), json!(amount));
+            }
+            orders.insert(order.into(), rec);
+        },
+    );
+}
 fn afdian_bound(st: &AppState, u: &str) -> bool {
-    !u.is_empty()
-        && st
-            .store
-            .doc("afdian.json")
-            .get(u)
-            .and_then(|x| x.get("order_no"))
-            .is_some()
+    !u.is_empty() && afdian_binding_of(st, u).is_some()
 }
 pub async fn afdian_binding_get(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
 ) -> Json<Value> {
-    let order = s(st
-        .store
-        .doc("afdian.json")
-        .get(&id.site_user)
-        .and_then(|x| x.get("order_no")));
-    env(json!({"donor":!order.is_empty(),"order_no":order}))
+    if id.site_user.is_empty() {
+        return fail(1014, "Not authenticated");
+    }
+    let (user_id, token) = afdian_credentials();
+    let configured = !user_id.is_empty() && !token.is_empty();
+    let mut out = json!({"configured":configured,"donor":false});
+    if let Some((order, at, amount)) = afdian_binding_of(&st, &id.site_user) {
+        out.as_object_mut()
+            .unwrap()
+            .insert("donor".into(), json!(true));
+        out.as_object_mut()
+            .unwrap()
+            .insert("order_no".into(), json!(order));
+        out.as_object_mut()
+            .unwrap()
+            .insert("bound_at".into(), json!(at));
+        if !amount.is_empty() {
+            out.as_object_mut()
+                .unwrap()
+                .insert("amount".into(), json!(amount));
+        }
+    }
+    env(out)
 }
+static AFDIAN_BIND_ATTEMPTS: once_cell::sync::Lazy<dashmap::DashMap<String, i64>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
 pub async fn afdian_binding_post(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
@@ -3385,19 +4377,95 @@ pub async fn afdian_binding_post(
         return fail(1014, "Not authenticated");
     }
     let order = s(body.get("order_no")).trim().to_string();
-    if order.len() < 6 {
-        return fail(1002, "Invalid order_no");
+    if order.len() < 8 || order.len() > 64 || !order.bytes().all(|x| x.is_ascii_digit()) {
+        return fail(1002, "订单号格式不正确，请填写纯数字的订单号");
     }
-    st.store.update("afdian.json", json!({}), true, |d| {
-        d.as_object_mut().unwrap().insert(
-            id.site_user.clone(),
-            json!({"order_no":order,"created_at":now()}),
+    let owner = afdian_order_owner(&st, &order);
+    if !owner.is_empty() && owner != id.site_user {
+        return fail(1002, "该订单号已被其他账号绑定");
+    }
+    let (user_id, token) = afdian_credentials();
+    if user_id.is_empty() || token.is_empty() {
+        return fail(1002, "本站尚未配置爱发电校验凭证，请联系管理员");
+    }
+    let t = now();
+    if let Some(last) = AFDIAN_BIND_ATTEMPTS.get(&id.site_user).map(|x| *x) {
+        let left = last + 20 - t;
+        if left > 0 {
+            return fail(1002, &format!("操作过于频繁，请 {left} 秒后再试"));
+        }
+    }
+    AFDIAN_BIND_ATTEMPTS.insert(id.site_user.clone(), t);
+    let found = match afdian_fetch_order(&user_id, &token, &order).await {
+        Ok(x) => x,
+        Err(_) => return fail(1002, "爱发电校验失败，请稍后重试"),
+    };
+    let Some(rec) = found else {
+        return fail(
+            1002,
+            "未查询到该订单，请核对订单号（爱发电「我的」→「订单」）",
         );
-    });
-    env(json!({"donor":true,"order_no":order}))
+    };
+    if i(rec.get("status")) != 2 {
+        return fail(1002, "该订单尚未支付成功，暂不能用于绑定");
+    }
+    let amount = s(rec.get("total_amount"));
+    afdian_bind(&st, &id.site_user, &order, &amount);
+    env(json!({"donor":true,"order_no":order,"bound_at":now(),"amount":amount}))
 }
-pub async fn afdian_sponsors(State(_): State<AppState>) -> Json<Value> {
-    env(json!({"sponsors":[],"total_count":0}))
+static AFDIAN_SPONSOR_CACHE: once_cell::sync::Lazy<dashmap::DashMap<i64, (i64, Value)>> =
+    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+pub async fn afdian_sponsors(
+    State(_): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let page = qv(&q, "page", "1").parse::<i64>().unwrap_or(1).max(1);
+    let (user_id, token) = afdian_credentials();
+    let configured = !user_id.is_empty() && !token.is_empty();
+    let mut payload = json!({"configured":configured,"sponsors":[],"total_count":0,"page":page});
+    if !configured {
+        return env(payload);
+    }
+    if let Some((exp, cached)) = AFDIAN_SPONSOR_CACHE.get(&page).map(|x| x.clone()) {
+        if exp > now() {
+            return Json(ok(cached));
+        }
+    }
+    let data = match afdian_query(
+        "https://afdian.com/api/open/query-sponsor",
+        &user_id,
+        &token,
+        format!(r#"{{"page":{page}}}"#),
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(_) => {
+            payload
+                .as_object_mut()
+                .unwrap()
+                .insert("configured".into(), json!(false));
+            return env(payload);
+        }
+    };
+    let mut sponsors = arr(data.get("list"))
+        .iter()
+        .map(|x| {
+            let name0 = s(x.pointer("/user/name"));
+            json!({"name":if name0.is_empty(){"匿名赞助者".into()}else{name0},"avatar":s(x.pointer("/user/avatar")),"all_sum_amount":s(x.get("all_sum_amount")),"last_pay_time":i(x.get("last_pay_time")),"plan_name":s(x.pointer("/current_plan/name"))})
+        })
+        .collect::<Vec<_>>();
+    sponsors.sort_by_key(|x| -i(x.get("last_pay_time")));
+    payload
+        .as_object_mut()
+        .unwrap()
+        .insert("sponsors".into(), json!(sponsors));
+    payload
+        .as_object_mut()
+        .unwrap()
+        .insert("total_count".into(), json!(i(data.get("total_count"))));
+    AFDIAN_SPONSOR_CACHE.insert(page, (now() + 600, payload.clone()));
+    env(payload)
 }
 
 fn mask_words(rule: &Value) -> Vec<String> {
@@ -3413,43 +4481,88 @@ fn mask_words(rule: &Value) -> Vec<String> {
     {
         for x in [
             "ntr",
+            "有牛",
             "牛头人",
             "寝取",
+            "寝盗",
             "ネトラレ",
+            "ネトリ",
             "netora",
+            "netori",
             "人妻",
-            "出轨",
+            "少妇",
+            "未亡人",
+            "娇妻",
+            "老婆",
+            "ntr妻",
+            "寝取妻",
+            "cheating wife",
+            "hitozuma",
             "出軌",
+            "出轨",
+            "外遇",
             "不倫",
             "浮気",
+            "夫目前犯",
             "cuckold",
+            "横刀夺爱",
+            "略夺爱",
+            "bss",
             "嫖娼",
+            "嫖客",
+            "娼妓",
+            "妓女",
             "援交",
+            "卖淫",
+            "賣淫",
+            "卖春",
+            "買春",
+            "买春",
+            "滥交",
+            "荡妇",
+            "gangbang",
+            "gang bang",
+            "promiscuous",
             "强奸",
             "強姦",
             "轮奸",
             "輪姦",
             "迷奸",
+            "睡奸",
             "强制",
+            "强迫",
             "レイプ",
+            "胁迫",
             "blackmail",
             "哥布林",
             "ゴブリン",
             "goblin",
+            "オーク",
             "兽人",
             "獸人",
             "触手",
             "异种姦",
             "異種姦",
+            "异种奸",
             "凌辱",
             "陵辱",
+            "强暴",
+            "強暴",
             "肉便器",
+            "苗床",
+            "托卵",
+            "种付け",
+            "孕ませ",
             "催眠",
             "洗脑",
             "洗腦",
             "調教",
             "调教",
+            "堕落",
+            "恶堕",
+            "快楽堕",
             "mindbreak",
+            "精神操作",
         ] {
             w.push(x.into())
         }
@@ -3578,7 +4691,126 @@ fn filter_summaries(st: &AppState, id: &Identity, src: &str, items: Vec<Value>) 
         })
         .collect()
 }
-fn mark_detail(st: &AppState, id: &Identity, src: &str, mut detail: Value) -> Value {
+fn collect_comment_texts(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(x) = m.get("content").and_then(|x| x.as_str()) {
+                let x = x.trim();
+                if !x.is_empty() {
+                    out.push(x.to_string());
+                }
+            }
+            for x in m.values() {
+                collect_comment_texts(x, out);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                collect_comment_texts(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+fn hit_mask_text(rule: &Value, text: &str) -> Option<String> {
+    let text = text.to_lowercase();
+    for w in mask_words(rule) {
+        if !w.is_empty() && text.contains(&w) {
+            return Some(w);
+        }
+    }
+    None
+}
+async fn comment_texts_for_comic(
+    st: &AppState,
+    id: &Identity,
+    src: &str,
+    cid: &str,
+) -> Vec<String> {
+    static COMMENT_TEXT_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Arc<Vec<String>>>> =
+        once_cell::sync::Lazy::new(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(2000)
+                .time_to_live(std::time::Duration::from_secs(300))
+                .build()
+        });
+    let cache_key = format!("{src}:{cid}");
+    if let Some(v) = COMMENT_TEXT_CACHE.get(&cache_key) {
+        return (*v).clone();
+    }
+    let v = if src == "bika" {
+        let tok = bika_token(st, id).await;
+        st.bika
+            .request(
+                reqwest::Method::GET,
+                &format!("/comics/{cid}/comments"),
+                vec![("page".into(), "1".into())],
+                None,
+                &tok,
+            )
+            .await
+            .ok()
+    } else {
+        jm_data(
+            st,
+            id,
+            "/forum",
+            vec![
+                ("mode".into(), "manhua".into()),
+                ("aid".into(), cid.into()),
+                ("page".into(), "1".into()),
+            ],
+            false,
+        )
+        .await
+        .ok()
+        .map(sanitize_comments)
+    };
+    let mut out = vec![];
+    if let Some(v) = v {
+        collect_comment_texts(&v, &mut out);
+    }
+    let out = out
+        .into_iter()
+        .map(|x| sanitize_comment_text(&x))
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>();
+    COMMENT_TEXT_CACHE.insert(cache_key, Arc::new(out.clone()));
+    out
+}
+fn filter_add_auto(st: &Store, user: &str, src: &str, comic_id: &str) {
+    if comic_id.trim().is_empty() {
+        return;
+    }
+    st.update("filters.json", json!({"v":1,"users":{}}), false, |d| {
+        let root = d.as_object_mut().unwrap();
+        if !root.contains_key("users") {
+            root.insert("users".into(), json!({}));
+        }
+        let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+        if !users.contains_key(user) {
+            users.insert(user.into(), json!({}));
+        }
+        let bucket = users.get_mut(user).unwrap().as_object_mut().unwrap();
+        let mut rule = bucket
+            .get(src)
+            .cloned()
+            .unwrap_or(json!({"words":[],"presets":{"ntr":false},"auto":[]}));
+        let mut auto = arr(rule.get("auto"))
+            .iter()
+            .map(|x| s(Some(x)))
+            .collect::<Vec<_>>();
+        if !auto.iter().any(|x| x.eq_ignore_ascii_case(comic_id)) {
+            auto.push(comic_id.to_string());
+            auto.truncate(2000);
+            rule.as_object_mut()
+                .unwrap()
+                .insert("auto".into(), json!(auto));
+            bucket.insert(src.into(), rule);
+        }
+    });
+}
+async fn mark_detail(st: &AppState, id: &Identity, src: &str, mut detail: Value) -> Value {
     let rule = filter_rule(&st.store, &id.user, src);
     if !rule_active(&rule) {
         return detail;
@@ -3600,6 +4832,33 @@ fn mark_detail(st: &AppState, id: &Identity, src: &str, mut detail: Value) -> Va
         if let Some(m) = detail.as_object_mut() {
             m.insert("masked".into(), json!(true));
             m.insert("masked_reason".into(), json!(w));
+        }
+        return detail;
+    }
+    let cid = s(detail.get("comic_id"));
+    if cid.is_empty() {
+        return detail;
+    }
+    let texts = comment_texts_for_comic(st, id, src, &cid).await;
+    let mut hits = 0usize;
+    let mut first = String::new();
+    for text in texts {
+        if let Some(w) = hit_mask_text(&rule, &text) {
+            hits += 1;
+            if first.is_empty() {
+                first = w;
+            }
+        }
+    }
+    if hits > 0 {
+        let mut reason = format!("评论命中 {hits} 条：{first}");
+        if hits >= 3 {
+            reason.push_str("（已加入黑名单）");
+            filter_add_auto(&st.store, &id.user, src, &cid);
+        }
+        if let Some(m) = detail.as_object_mut() {
+            m.insert("masked".into(), json!(true));
+            m.insert("masked_reason".into(), json!(reason));
         }
     }
     detail
@@ -3800,7 +5059,28 @@ async fn mcp_page_image(
     ct = sniff_image(&data, &ct);
     Ok((data, ct))
 }
-async fn mcp_exec(st: &AppState, id: &Identity, name: &str, args: &Value) -> Result<Value, String> {
+fn mcp_comment_rate_allow(user: &str) -> bool {
+    static MCP_COMMENT_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+        once_cell::sync::Lazy::new(dashmap::DashMap::new);
+    if MCP_COMMENT_RATE.len() >= 4096 {
+        MCP_COMMENT_RATE.clear();
+    }
+    let cutoff = now() - 600;
+    let mut hits = MCP_COMMENT_RATE.entry(format!("user:{user}")).or_default();
+    hits.retain(|x| *x > cutoff);
+    if hits.len() >= 3 {
+        return false;
+    }
+    hits.push(now());
+    true
+}
+async fn mcp_exec(
+    st: &AppState,
+    id: &Identity,
+    name: &str,
+    args: &Value,
+    ip: &str,
+) -> Result<Value, String> {
     let src = s(args.get("source"));
     let src: String = if src == "bika" {
         "bika".into()
@@ -4036,6 +5316,19 @@ async fn mcp_exec(st: &AppState, id: &Identity, name: &str, args: &Value) -> Res
             Ok(json!({"list":novel_list_out(&v),"total":i(v.get("total"))}))
         }
         "get_chapter_page_image" => {
+            static MCP_IMAGE_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+                once_cell::sync::Lazy::new(dashmap::DashMap::new);
+            if MCP_IMAGE_RATE.len() >= 4096 {
+                MCP_IMAGE_RATE.clear();
+            }
+            let cutoff = now() - 60;
+            let mut hits = MCP_IMAGE_RATE.entry(format!("img:{ip}")).or_default();
+            hits.retain(|x| *x > cutoff);
+            if hits.len() >= 30 {
+                return Err("Rate limit exceeded".into());
+            }
+            hits.push(now());
+            drop(hits);
             let page = i(args.get("page")).max(0) as usize;
             let w0 = i(args.get("width"));
             let width = (if w0 <= 0 { 720 } else { w0 }).clamp(320, 1200) as u32;
@@ -4051,6 +5344,9 @@ async fn mcp_exec(st: &AppState, id: &Identity, name: &str, args: &Value) -> Res
             }
             if id.site_user.is_empty() {
                 return Err("需要登录".into());
+            }
+            if !mcp_comment_rate_allow(&id.site_user) {
+                return Err("Rate limit exceeded".into());
             }
             let x = v2_send_comment(
                 State(st.clone()),
@@ -4069,6 +5365,9 @@ async fn mcp_exec(st: &AppState, id: &Identity, name: &str, args: &Value) -> Res
             if id.site_user.is_empty() {
                 return Err("需要登录".into());
             }
+            if !mcp_comment_rate_allow(&id.site_user) {
+                return Err("Rate limit exceeded".into());
+            }
             let x=v2_novel_send_comment(State(st.clone()),Extension(id.clone()),Path(("jm".into(),s(args.get("novel_id")))),Json(json!({"content":s(args.get("content")),"comment_id":s(args.get("comment_id"))}))).await.0;
             Ok(x.get("data").cloned().unwrap_or(json!({})))
         }
@@ -4078,22 +5377,60 @@ async fn mcp_exec(st: &AppState, id: &Identity, name: &str, args: &Value) -> Res
 pub async fn mcp_rpc(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<Value>,
-) -> Json<Value> {
+) -> Response {
+    if matches!(
+        std::env::var("JM_AURA_MCP_ENABLE")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    ) {
+        return (StatusCode::NOT_FOUND, Json(errst(1002, "MCP disabled"))).into_response();
+    }
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|x| x.to_str().ok())
+        .and_then(|x| x.split(',').next())
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| addr.ip().to_string());
+    static MCP_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+        once_cell::sync::Lazy::new(dashmap::DashMap::new);
+    if MCP_RATE.len() >= 4096 {
+        MCP_RATE.clear();
+    }
+    let cutoff = now() - 60;
+    let mut hits = MCP_RATE.entry(ip.clone()).or_default();
+    hits.retain(|x| *x > cutoff);
+    if hits.len() >= 120 {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            Json(errst(1006, "Rate limit exceeded")),
+        )
+            .into_response();
+    }
+    hits.push(now());
+    drop(hits);
     let rid = req.get("id").cloned().unwrap_or(Value::Null);
     let method = s(req.get("method"));
     match method.as_str() {
         "initialize" => Json(rpc_result(
             rid,
             json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"jm-aura","version":"3.0.0"}}),
-        )),
-        "ping" => Json(rpc_result(rid, json!({}))),
-        "tools/list" => Json(rpc_result(rid, json!({"tools":mcp_list_schema()}))),
+        ))
+        .into_response(),
+        "ping" => Json(rpc_result(rid, json!({}))).into_response(),
+        "tools/list" => Json(rpc_result(rid, json!({"tools":mcp_list_schema()}))).into_response(),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let name = s(params.get("name"));
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match mcp_exec(&st, &id, &name, &args).await {
+            match mcp_exec(&st, &id, &name, &args, &ip).await {
                 Ok(v) => {
                     if let Some(b64) = v.get("_mcp_image").and_then(|x| x.as_str()) {
                         let text = serde_json::to_string(v.get("meta").unwrap_or(&json!({})))
@@ -4102,16 +5439,24 @@ pub async fn mcp_rpc(
                             rid,
                             json!({"content":[{"type":"image","data":b64,"mimeType":s(v.get("mime"))},{"type":"text","text":text}]}),
                         ))
+                        .into_response()
                     } else {
-                        Json(rpc_result(rid, mcp_text(v)))
+                        Json(rpc_result(rid, mcp_text(v))).into_response()
                     }
                 }
-                Err(e) => Json(rpc_result(rid, mcp_err(&e))),
+                Err(e) => Json(rpc_result(rid, mcp_err(&e))).into_response(),
             }
         }
-        _ => Json(rpc_error(rid, -32601, "method not found")),
+        _ => Json(rpc_error(rid, -32601, "method not found")).into_response(),
     }
 }
+pub async fn mcp_method_not_allowed() -> Response {
+    let mut r = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    r.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("POST"));
+    r
+}
+
 pub async fn mcp_info(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
     let host = req
         .headers()
@@ -4194,23 +5539,55 @@ pub async fn oauth_authorize(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
-fn redirect_allowed(u: &str) -> bool {
+fn redirect_allowed(u: &str, same_host: &str) -> bool {
     let Ok(x) = url::Url::parse(u) else {
         return false;
     };
-    if x.scheme() == "https" {
-        return true;
-    }
-    if x.scheme() != "http" {
+    let host = x
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_lowercase();
+    if host.is_empty() {
         return false;
     }
-    matches!(
-        x.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("::1")
-    )
+    let loopback = host == "localhost" || host == "::1" || host.starts_with("127.");
+    if x.scheme() != "https" && !(x.scheme() == "http" && loopback) {
+        return false;
+    }
+    if !same_host.is_empty() && host == same_host.trim_end_matches('.').to_lowercase() {
+        return true;
+    }
+    let mut allowed = vec![
+        "oauth-redirect.googleusercontent.com",
+        "claude.ai",
+        "claude.com",
+        "anthropic.com",
+        "chatgpt.com",
+        "chat.openai.com",
+        "openai.com",
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    if let Ok(extra) = std::env::var("JM_AURA_MCP_OAUTH_REDIRECT_HOSTS") {
+        allowed.extend(
+            extra
+                .split(',')
+                .map(|x| x.trim().to_lowercase())
+                .filter(|x| !x.is_empty()),
+        );
+    }
+    allowed
+        .iter()
+        .any(|suf| host == *suf || host.ends_with(&format!(".{suf}")))
 }
 pub async fn oauth_confirm(
     Extension(id): Extension<Identity>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     if id.site_user.is_empty() {
@@ -4228,7 +5605,14 @@ pub async fn oauth_confirm(
             .into_response();
     }
     let red = s(body.get("redirect_uri"));
-    if !redirect_allowed(&red) {
+    let same_host = headers
+        .get(header::HOST)
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if !redirect_allowed(&red, same_host) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"detail":"客户端传来的回调地址不在白名单内，为安全起见本站不会跳转。"})),
@@ -4246,7 +5630,7 @@ pub async fn oauth_confirm(
     }
     Json(json!({"redirect_uri":target})).into_response()
 }
-pub async fn oauth_token(req: Request<Body>) -> Response {
+pub async fn oauth_token(State(st): State<AppState>, req: Request<Body>) -> Response {
     let bytes = axum::body::to_bytes(req.into_body(), 65536)
         .await
         .unwrap_or_default();
@@ -4302,9 +5686,9 @@ pub async fn oauth_token(req: Request<Body>) -> Response {
                 .into_response();
         }
     }
-    let token = random_b64(32);
-    OAUTH_TOKENS.insert(token.clone(), rec.clone());
-    Json(json!({"access_token":token,"token_type":"Bearer","expires_in":2592000,"scope":"mcp"}))
+    let user = s(rec.get("user"));
+    let token = create_session(&st.store, &user);
+    Json(json!({"access_token":token,"token_type":"Bearer","expires_in":604800,"scope":"mcp"}))
         .into_response()
 }
 
@@ -4340,17 +5724,41 @@ fn jm_profile_store(st: &AppState, identity: &str, raw: &Value) {
             }
         });
 }
+fn jm_legacy_identity(st: &AppState, identity: &str) -> String {
+    if identity.contains("#jm#") || identity.starts_with("g:") {
+        return String::new();
+    }
+    let active = cred_active(st, identity);
+    if active.is_empty() {
+        String::new()
+    } else {
+        format!("{identity}#jm#{active}")
+    }
+}
+fn jm_store_field(st: &AppState, identity: &str, field: &str) -> Value {
+    let doc = st.store.doc("jm.json");
+    if let Some(v) = doc.pointer(&format!("/users/{identity}/{field}")) {
+        return v.clone();
+    }
+    let legacy = jm_legacy_identity(st, identity);
+    if !legacy.is_empty() {
+        if let Some(v) = doc.pointer(&format!("/users/{legacy}/{field}")) {
+            return v.clone();
+        }
+    }
+    Value::Null
+}
+
 fn jm_user_id(st: &AppState, identity: &str) -> String {
-    s(st.store
-        .doc("jm.json")
-        .pointer(&format!("/users/{}/user_id", identity)))
+    s(Some(&jm_store_field(st, identity, "user_id")))
 }
 fn jm_profile_raw(st: &AppState, identity: &str) -> Value {
-    st.store
-        .doc("jm.json")
-        .pointer(&format!("/users/{}/profile", identity))
-        .cloned()
-        .unwrap_or(json!({}))
+    let v = jm_store_field(st, identity, "profile");
+    if v.is_object() {
+        v
+    } else {
+        json!({})
+    }
 }
 fn find_daily_id(v: &Value) -> String {
     for k in ["daily_id", "id"] {
@@ -4437,17 +5845,7 @@ async fn bika_register_run(st: AppState, id: String, owner: String) {
         bika_reg_update(&id, |m| {
             m.insert("step".into(), json!("正在绑定到当前账号…"));
         });
-        st.store.update(
-            &format!("bika/{}.json", crate::state::safe_user(&owner)),
-            json!({}),
-            true,
-            |d| {
-                let m = d.as_object_mut().unwrap();
-                m.insert("token".into(), json!(token));
-                m.insert("email".into(), json!(email));
-                m.insert("password_plain".into(), json!(password));
-            },
-        );
+        bika_cred_set(&st, &owner, &email, &password, &token);
         bika_reg_update(&id, |m| {
             m.insert("state".into(), json!("done"));
             m.insert("step".into(), json!("已完成绑定"));
@@ -4484,8 +5882,8 @@ pub async fn v2_register(
             return env(v);
         }
     }
-    let file = format!("bika/{}.json", crate::state::safe_user(&id.site_user));
-    let existing = s(st.store.doc(&file).get("email"));
+    bika_migrate_legacy(&st, &id.site_user);
+    let (existing, _, _) = bika_cred_login(&st, &id.site_user);
     if !existing.is_empty() {
         return env(json!({"state":"done","step":"已完成绑定","account":existing}));
     }

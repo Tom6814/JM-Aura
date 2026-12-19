@@ -5,6 +5,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    ffi::CString,
     fs,
     io::Write,
     path::PathBuf,
@@ -23,15 +24,106 @@ pub struct Dl {
     pub sem: Arc<Semaphore>,
     pub dir: Arc<PathBuf>,
 }
+fn collect_files(dir: &PathBuf, out: &mut Vec<(PathBuf, u64, u64)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_files(&p, out);
+        } else if let Ok(meta) = e.metadata() {
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|x| x.elapsed().ok())
+                .map(|x| x.as_secs())
+                .unwrap_or(0);
+            out.push((p, meta.len(), age));
+        }
+    }
+}
+#[cfg(unix)]
+fn fs_total_bytes(dir: &PathBuf) -> Option<u128> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+        Some(st.f_blocks as u128 * st.f_frsize as u128)
+    } else {
+        None
+    }
+}
+#[cfg(not(unix))]
+fn fs_total_bytes(_: &PathBuf) -> Option<u128> {
+    None
+}
+fn dl_size_limit(dir: &PathBuf) -> u64 {
+    if let Some(x) = std::env::var("JM_AURA_DL_MAX_BYTES")
+        .ok()
+        .and_then(|x| x.parse::<u64>().ok())
+    {
+        return x;
+    }
+    let pct = std::env::var("JM_AURA_DL_MAX_PERCENT")
+        .ok()
+        .and_then(|x| x.parse::<u64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 90) as u128;
+    fs_total_bytes(dir)
+        .map(|x| (x * pct / 100).min(u64::MAX as u128) as u64)
+        .unwrap_or(9 * 1024 * 1024 * 1024)
+}
+pub fn cleanup_download_dir(dir: &PathBuf) -> (usize, u64) {
+    let mut files = vec![];
+    collect_files(dir, &mut files);
+    let limit = dl_size_limit(dir);
+    let mut total = files.iter().map(|x| x.1).sum::<u64>();
+    if total <= limit {
+        return (0, 0);
+    }
+    files.sort_by_key(|x| x.2);
+    files.reverse(); // oldest first: larger age first
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for (p, size, age) in files {
+        if total <= limit {
+            break;
+        }
+        if age < 180 {
+            continue;
+        }
+        if fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(size);
+            freed += size;
+            removed += 1;
+        }
+    }
+    (removed, freed)
+}
+
 impl Dl {
     pub fn new() -> Self {
-        let dir = PathBuf::from(
-            std::env::var("JM_AURA_DL_DIR").unwrap_or_else(|_| "config/downloads".into()),
-        );
+        let dir = std::env::var("JM_AURA_DL_DIR")
+            .ok()
+            .filter(|x| !x.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let data = std::env::var("JM_AURA_DATA_DIR")
+                    .ok()
+                    .filter(|x| !x.trim().is_empty())
+                    .unwrap_or_else(|| "config".into());
+                PathBuf::from(data).join("downloads").join("tasks")
+            });
         let _ = fs::create_dir_all(&dir);
+        let conc = std::env::var("JM_AURA_DL_CONCURRENCY")
+            .ok()
+            .and_then(|x| x.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 4);
         Dl {
             tasks: Arc::new(DashMap::new()),
-            sem: Arc::new(Semaphore::new(1)),
+            sem: Arc::new(Semaphore::new(conc)),
             dir: Arc::new(dir),
         }
     }
@@ -53,6 +145,17 @@ impl Dl {
             }
             self.tasks.insert(k, x);
         }
+    }
+    pub fn spawn_cleanup(&self) {
+        let dir = (*self.dir).clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(480));
+            loop {
+                tick.tick().await;
+                let d = dir.clone();
+                let _ = tokio::task::spawn_blocking(move || cleanup_download_dir(&d)).await;
+            }
+        });
     }
     pub fn queued_count(&self, owner: &str) -> usize {
         self.tasks
@@ -203,25 +306,19 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
                 continue;
             };
             let tok = if let Some(u) = identity.strip_prefix("site:") {
-                s(st.store
-                    .doc(&format!("bika/{}.json", crate::state::safe_user(u)))
-                    .get("token"))
+                crate::api::bika_migrate_legacy(&st, u);
+                let bid = crate::api::Identity {
+                    user: u.to_string(),
+                    site_user: u.to_string(),
+                    guest: false,
+                };
+                crate::api::bika_token(&st, &bid).await
             } else {
                 String::new()
             };
             let mut names = vec![];
-            for page in 1..=10 {
-                if let Ok(d) = st
-                    .bika
-                    .request(
-                        reqwest::Method::GET,
-                        &format!("/comics/{comic}/order/{order}/pages"),
-                        vec![("page".into(), page.to_string())],
-                        None,
-                        &tok,
-                    )
-                    .await
-                {
+            for page in 1..=50 {
+                if let Ok(d) = crate::api::bika_pages_cached(&st, &tok, comic, order, page).await {
                     for x in arr(d.pointer("/pages/docs")) {
                         let media = x.get("media").cloned().unwrap_or(json!({}));
                         let raw = crate::api::bika_img(
@@ -311,6 +408,9 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
                             let mut found = None;
                             for host in IMAGE_DOMAINS.iter().skip(1) {
                                 let alt = url.replacen(IMAGE_DOMAINS[0], host, 1);
+                                if alt == url {
+                                    break;
+                                }
                                 match st.img.fetch_fast(&alt, 3).await {
                                     Ok(x) => {
                                         found = Some(x);
@@ -366,6 +466,8 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
                     .map(|x| x.to_string())
             }) == Some("cancelled".into())
             {
+                drop(zip);
+                let _ = fs::remove_file(&zpath);
                 st.dl.persist(&st.store);
                 return;
             }

@@ -38,6 +38,7 @@ smallvec = "1"
 blake3 = "1"
 include_dir = "0.7"
 mimalloc = "0.1"
+libc = "0.2"
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 flate2 = "1"
 regex = "1"
