@@ -37,6 +37,7 @@ import LoginIcon from '@mui/icons-material/Login'
 import MenuBookIcon from '@mui/icons-material/MenuBook'
 import MenuIcon from '@mui/icons-material/Menu'
 import MoreHorizIcon from '@mui/icons-material/MoreHoriz'
+import NewReleasesIcon from '@mui/icons-material/NewReleases'
 import SearchIcon from '@mui/icons-material/Search'
 import SettingsIcon from '@mui/icons-material/Settings'
 import ShuffleIcon from '@mui/icons-material/Shuffle'
@@ -84,6 +85,7 @@ const NovelList = lazy(() => import('./pages/NovelList'))
 const NovelDetail = lazy(() => import('./pages/NovelDetail'))
 const NovelReader = lazy(() => import('./pages/NovelReader'))
 const About = lazy(() => import('./pages/About'))
+const Updates = lazy(() => import('./pages/Updates'))
 // 运营后台仍然走主站同一套 MUI/主题/导航，但独立懒加载；普通用户不会下载这块代码。
 const Sliverwhale = lazy(() => import('./pages/Sliverwhale'))
 
@@ -110,6 +112,7 @@ const JM_PAGES: Array<[string, ReactNode]> = [
   ['mcp', <McpPage />],
   // OAuth 授权页：由 /api/mcp/oauth/authorize 重定向进来，不是导航入口
   ['oauth/authorize', <OAuthAuthorize />],
+  ['updates', <Updates />],
   ['about', <About />],
   ['login', <Login />],
 ]
@@ -126,6 +129,7 @@ const BIKA_PAGES: Array<[string, ReactNode]> = [
   ['downloads', <Downloads />],
   ['settings', <Settings />],
   ['mcp', <McpPage />],
+  ['updates', <Updates />],
   ['about', <About />],
   ['login', <Login />],
 ]
@@ -169,6 +173,7 @@ const NAV_MINE: NavItem[] = [
   { to: '/downloads', label: '下载管理', icon: <DownloadIcon /> },
   { to: '/settings', label: '设置', icon: <SettingsIcon /> },
   { to: '/mcp', label: 'MCP 接口', icon: <SmartToyIcon /> },
+  { to: '/updates', label: '更新日志', icon: <NewReleasesIcon /> },
   { to: '/about', label: '关于', icon: <InfoOutlinedIcon /> },
 ]
 

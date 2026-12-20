@@ -78,7 +78,7 @@ static JSON_RESP_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Arc<Pack
             })
             .build()
     });
-fn packed_lookup(key: &str, h: &HeaderMap) -> Option<Response> {
+pub(crate) fn packed_lookup(key: &str, h: &HeaderMap) -> Option<Response> {
     let accepts_gzip = h
         .get(header::ACCEPT_ENCODING)
         .and_then(|x| x.to_str().ok())
@@ -107,7 +107,10 @@ fn packed_lookup(key: &str, h: &HeaderMap) -> Option<Response> {
     }
     Some(r)
 }
-fn packed_json(key: String, ttl: u64, h: &HeaderMap, data: Value) -> Response {
+pub(crate) fn packed_invalidate(key: &str) {
+    JSON_RESP_CACHE.invalidate(key);
+}
+pub(crate) fn packed_json(key: String, ttl: u64, h: &HeaderMap, data: Value) -> Response {
     packed_value(key, ttl, h, data, true)
 }
 fn packed_raw_json(key: String, ttl: u64, h: &HeaderMap, data: Value) -> Response {
@@ -736,10 +739,9 @@ pub async fn config_get(State(st): State<AppState>, id: Extension<Identity>) -> 
     };
     let logged = !u.is_empty() && !st.store.read_cookies(&id.user).is_empty();
     let txt = announcement_text(&st);
-    let official_copy = crate::admin::content_text(&st.store, "official_copy");
     let about = crate::admin::content_text(&st.store, "about");
     Json(
-        json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":logged,"announcement":txt.clone(),"official_copy":official_copy.clone(),"about":about.clone(),"data":{"username":u,"is_logged_in":logged,"announcement":txt,"official_copy":official_copy,"about":about}}),
+        json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":logged,"announcement":txt.clone(),"about":about.clone(),"data":{"username":u,"is_logged_in":logged,"announcement":txt,"about":about}}),
     )
 }
 pub fn cred_active(st: &AppState, site: &str) -> String {
@@ -1489,7 +1491,7 @@ pub async fn v2_comic(
     h: HeaderMap,
 ) -> Response {
     st.stats
-        .record_work(&src, &cid, crate::stats::WorkEvent::Detail, "");
+        .record_work(&src, "comic", &cid, crate::stats::WorkEvent::Detail, "");
     if src == "jm" {
         let cacheable = uncached_rule(&st, &id, &src) && !local_fav(&st, &id.user, &cid);
         let key = format!("comic:{cid}");
@@ -1499,14 +1501,16 @@ pub async fn v2_comic(
             }
         }
         let x = v2_comic_data(&st, &id, &src, &cid).await;
-        st.stats.title_work(&src, &cid, &envelope_title(&x));
+        st.stats
+            .title_work(&src, "comic", &cid, &envelope_title(&x));
         if cacheable && x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
             return packed_json(key, 900, &h, x.0.get("data").cloned().unwrap_or(json!({})));
         }
         return x.into_response();
     }
     let x = v2_comic_data(&st, &id, &src, &cid).await;
-    st.stats.title_work(&src, &cid, &envelope_title(&x));
+    st.stats
+        .title_work(&src, "comic", &cid, &envelope_title(&x));
     x.into_response()
 }
 struct ChapterViewEntry {
@@ -1692,14 +1696,15 @@ pub async fn v2_chapter(
 ) -> Response {
     let work_id = chapter_work_id(&src, &cid);
     st.stats
-        .record_work(&src, &work_id, crate::stats::WorkEvent::Read, "");
+        .record_work(&src, "comic", &work_id, crate::stats::WorkEvent::Read, "");
     if src == "jm" {
         let key = format!("chapter:{cid}");
         if let Some(r) = packed_lookup(&key, &h) {
             return r;
         }
         let x = v2_chapter_data(&st, &id, &src, &cid).await;
-        st.stats.title_work(&src, &work_id, &envelope_title(&x));
+        st.stats
+            .title_work(&src, "comic", &work_id, &envelope_title(&x));
         if x.0.get("st").and_then(|v| v.as_i64()) == Some(1001)
             && chapter_view_cached(&cid).is_some()
         {
@@ -1713,14 +1718,16 @@ pub async fn v2_chapter(
             return r;
         }
         let x = v2_chapter_data(&st, &id, &src, &cid).await;
-        st.stats.title_work(&src, &work_id, &envelope_title(&x));
+        st.stats
+            .title_work(&src, "comic", &work_id, &envelope_title(&x));
         if x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
             return packed_json(key, 1800, &h, x.0.get("data").cloned().unwrap_or(json!({})));
         }
         return x.into_response();
     }
     let x = v2_chapter_data(&st, &id, &src, &cid).await;
-    st.stats.title_work(&src, &work_id, &envelope_title(&x));
+    st.stats
+        .title_work(&src, "comic", &work_id, &envelope_title(&x));
     x.into_response()
 }
 pub fn bika_img_kind(file_server: &str, pathv: &str, kind: &str) -> String {
@@ -2550,6 +2557,7 @@ pub async fn v2_novel_search(
     }
     let kw = qv(&q, "q", "");
     let page = qv(&q, "page", "1");
+    st.stats.record_search("jm:novel", &kw);
     let order = qv(&q, "o", "mr");
     let packed_key = format!("novelsearch:{kw}:{page}:{order}");
     if let Some(r) = packed_lookup(&packed_key, &h) {
@@ -2585,6 +2593,8 @@ pub async fn v2_novel(
     if src != "jm" {
         return fail(1002, "Not supported source");
     }
+    st.stats
+        .record_work(&src, "novel", &nid, crate::stats::WorkEvent::Detail, "");
     match jm_data(&st, &id, "/novel", vec![("nid".into(), nid.clone())], true).await {
         Ok(v) => {
             let mut chapters = vec![];
@@ -2600,6 +2610,7 @@ pub async fn v2_novel(
                 chapters.push(json!({"id":cid,"title":title,"order":idx}))
             }
             {
+                st.stats.title_work(&src, "novel", &nid, &s(v.get("name")));
                 let detail = json!({"source":"jm","novel_id":nid,"title":s(v.get("name")),"author":author(v.get("author")),"cover_url":novel_cover_url(&nid),"description":s(v.get("description")),"tags":tags(v.get("tags")),"category":null,"is_favorite":v.get("is_favorite").cloned().unwrap_or(Value::Null),"chapters":chapters,"raw":v});
                 env(mark_detail(&st, &id, &src, detail).await)
             }
@@ -2628,9 +2639,16 @@ pub async fn v2_novel_chapter(
     )
     .await
     {
-        Ok(v) => env(
-            json!({"source":"jm","chapter_id":if s(v.get("id")).is_empty(){cid}else{s(v.get("id"))},"title":if s(v.get("name")).is_empty(){s(v.get("title"))}else{s(v.get("name"))},"content":s(v.get("content")),"raw":v}),
-        ),
+        Ok(v) => {
+            let nid = s(v.get("nid"));
+            if !nid.is_empty() {
+                st.stats
+                    .record_work(&src, "novel", &nid, crate::stats::WorkEvent::Read, "");
+            }
+            env(
+                json!({"source":"jm","chapter_id":if s(v.get("id")).is_empty(){cid}else{s(v.get("id"))},"title":if s(v.get("name")).is_empty(){s(v.get("title"))}else{s(v.get("name"))},"content":s(v.get("content")),"raw":v}),
+            )
+        }
         Err(e) => fail(1002, &e),
     }
 }
@@ -3852,8 +3870,13 @@ pub async fn dl_create(
             "无损下载为爱发电赞助者专享，请在「设置」中绑定赞助订单号",
         );
     }
-    st.stats
-        .record_work(&src, &comic, crate::stats::WorkEvent::Download, &title);
+    st.stats.record_work(
+        &src,
+        "comic",
+        &comic,
+        crate::stats::WorkEvent::Download,
+        &title,
+    );
     let task = json!({"task_id":tid,"album_id":comic,"album_title":title,"status":"queued","stage":"queued","message":"排队中","total_images":0,"downloaded_images":0,"total_zip_files":0,"zipped_files":0,"percent":0,"chapters":chapters,"source":src,"owner":id.site_user,"identity":identity,"lossless":lossless,"created_at":now()});
     st.dl.insert(tid.clone(), task.clone());
     st.dl.persist(&st.store);
@@ -4461,6 +4484,13 @@ pub async fn novel_export_create(
     } else {
         "txt"
     };
+    st.stats.record_work(
+        &src,
+        "novel",
+        &nid,
+        crate::stats::WorkEvent::Download,
+        &title,
+    );
     let task = json!({"task_id":tid,"novel_id":nid,"novel_title":title,"author":author,"lang":lang,"format":format,"status":"queued","stage":"queued","message":"排队中","total_chapters":chapters.len(),"downloaded_chapters":0,"failed_chapters":0,"percent":0,"chapters":chapters,"source":src,"owner":id.site_user,"identity":id.user,"created_at":now()});
     st.dl.insert(tid.clone(), task.clone());
     st.dl.persist(&st.store);
@@ -4794,7 +4824,7 @@ async fn afdian_fetch_order(
     }
     Ok(None)
 }
-fn afdian_migrate_legacy(st: &AppState) {
+pub(crate) fn afdian_migrate_legacy(st: &AppState) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| afdian_migrate_legacy_inner(st));
 }
@@ -6124,6 +6154,7 @@ pub async fn mcp_rpc(
     let rid = req.get("id").cloned().unwrap_or(Value::Null);
     let method = s(req.get("method"));
     if mcp_require_auth() && id.site_user.is_empty() {
+        st.stats.record_mcp(&method, "", &id.site_user, false);
         let host = headers
             .get(header::HOST)
             .and_then(|x| x.to_str().ok())
@@ -6147,6 +6178,7 @@ pub async fn mcp_rpc(
         return resp;
     }
     if mcp_sponsor_only() && !afdian_bound(&st, &id.site_user) {
+        st.stats.record_mcp(&method, "", &id.site_user, false);
         let msg =
             "MCP 是爱发电赞助者专享：请先用本站账号登录，再到「设置」里绑定爱发电赞助订单号。";
         let mut resp = (
@@ -6165,19 +6197,29 @@ pub async fn mcp_rpc(
         return resp;
     }
     match method.as_str() {
-        "initialize" => Json(rpc_result(
+        "initialize" => {
+            st.stats.record_mcp(&method, "", &id.site_user, true);
+            Json(rpc_result(
             rid,
             json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"jm-aura","version":"3.0.0"}}),
-        ))
-        .into_response(),
-        "ping" => Json(rpc_result(rid, json!({}))).into_response(),
-        "tools/list" => Json(rpc_result(rid, json!({"tools":mcp_list_schema()}))).into_response(),
+            ))
+            .into_response()
+        }
+        "ping" => {
+            st.stats.record_mcp(&method, "", &id.site_user, true);
+            Json(rpc_result(rid, json!({}))).into_response()
+        }
+        "tools/list" => {
+            st.stats.record_mcp(&method, "", &id.site_user, true);
+            Json(rpc_result(rid, json!({"tools":mcp_list_schema()}))).into_response()
+        }
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let name = s(params.get("name"));
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match mcp_exec(&st, &id, &name, &args, &ip).await {
                 Ok(v) => {
+                    st.stats.record_mcp(&method, &name, &id.site_user, true);
                     if let Some(b64) = v.get("_mcp_image").and_then(|x| x.as_str()) {
                         let text = serde_json::to_string(v.get("meta").unwrap_or(&json!({})))
                             .unwrap_or_else(|_| "{}".into());
@@ -6190,10 +6232,16 @@ pub async fn mcp_rpc(
                         Json(rpc_result(rid, mcp_text(v))).into_response()
                     }
                 }
-                Err(e) => Json(rpc_result(rid, mcp_err(&e))).into_response(),
+                Err(e) => {
+                    st.stats.record_mcp(&method, &name, &id.site_user, false);
+                    Json(rpc_result(rid, mcp_err(&e))).into_response()
+                }
             }
         }
-        _ => Json(rpc_error(rid, -32601, "method not found")).into_response(),
+        _ => {
+            st.stats.record_mcp(&method, "", &id.site_user, false);
+            Json(rpc_error(rid, -32601, "method not found")).into_response()
+        }
     }
 }
 pub async fn mcp_method_not_allowed() -> Response {

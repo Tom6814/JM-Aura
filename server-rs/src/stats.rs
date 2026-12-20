@@ -13,6 +13,7 @@ const STATS_FILE: &str = "stats_counters.json";
 const LAT_BUCKETS: [u64; 12] = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
 const MAX_WORK_KEYS: usize = 5_000;
 const MAX_SEARCH_KEYS: usize = 1_000;
+const MAX_MCP_KEYS: usize = 2_048;
 
 #[derive(Clone, Copy)]
 pub enum WorkEvent {
@@ -85,6 +86,12 @@ pub struct Stats {
     groups: DashMap<&'static str, GroupStat>,
     works: DashMap<String, WorkStat>,
     searches: DashMap<String, AtomicU64>,
+    mcp_total: AtomicU64,
+    mcp_errors: AtomicU64,
+    mcp_methods: DashMap<String, AtomicU64>,
+    mcp_tools: DashMap<String, AtomicU64>,
+    mcp_authenticated: AtomicU64,
+    mcp_guest: AtomicU64,
     cpu: Mutex<CpuSample>,
 }
 
@@ -103,6 +110,66 @@ fn au(v: u64) -> AtomicU64 {
     AtomicU64::new(v)
 }
 
+fn normalized_source(source: &str) -> &str {
+    if source == "bika" {
+        "bika"
+    } else {
+        "jm"
+    }
+}
+
+fn normalized_kind(kind: &str) -> &str {
+    if kind == "novel" {
+        "novel"
+    } else {
+        "comic"
+    }
+}
+
+fn work_key(source: &str, kind: &str, id: &str) -> String {
+    format!(
+        "{}:{}:{}",
+        normalized_source(source),
+        normalized_kind(kind),
+        id
+    )
+}
+
+fn split_work_key(key: &str) -> (String, String, String) {
+    let parts = key.splitn(3, ':').collect::<Vec<_>>();
+    if parts.len() == 3 {
+        (
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2].to_string(),
+        )
+    } else if parts.len() == 2 {
+        (parts[0].to_string(), "comic".into(), parts[1].to_string())
+    } else {
+        (String::new(), "comic".into(), key.to_string())
+    }
+}
+
+fn migrate_work_key(key: &str) -> String {
+    let (source, kind, id) = split_work_key(key);
+    if source.is_empty() || id.is_empty() {
+        key.to_string()
+    } else {
+        work_key(&source, &kind, &id)
+    }
+}
+
+fn count_map_insert(map: &DashMap<String, AtomicU64>, key: String) {
+    if let Some(x) = map.get(&key) {
+        x.value().fetch_add(1, Ordering::Relaxed);
+    } else {
+        if map.len() >= MAX_MCP_KEYS {
+            map.clear();
+        }
+        map.insert(key, au(1));
+    }
+}
+
 impl Stats {
     pub fn new(store: &Store) -> Arc<Self> {
         let st = Arc::new(Self {
@@ -116,6 +183,12 @@ impl Stats {
             groups: DashMap::new(),
             works: DashMap::new(),
             searches: DashMap::new(),
+            mcp_total: AtomicU64::new(0),
+            mcp_errors: AtomicU64::new(0),
+            mcp_methods: DashMap::new(),
+            mcp_tools: DashMap::new(),
+            mcp_authenticated: AtomicU64::new(0),
+            mcp_guest: AtomicU64::new(0),
             cpu: Mutex::new(CpuSample::default()),
         });
         st.load(store);
@@ -184,12 +257,39 @@ impl Stats {
                         }
                     }
                 }
-                self.works.insert(key.clone(), ws);
+                self.works.insert(migrate_work_key(key), ws);
             }
         }
         if let Some(m) = v.get("searches").and_then(|x| x.as_object()) {
             for (q, n) in m.iter().take(MAX_SEARCH_KEYS) {
                 self.searches.insert(q.clone(), au(n.as_u64().unwrap_or(0)));
+            }
+        }
+        if let Some(mcp) = v.get("mcp") {
+            self.mcp_total.store(
+                mcp.get("total").and_then(|x| x.as_u64()).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            self.mcp_errors.store(
+                mcp.get("errors").and_then(|x| x.as_u64()).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            self.mcp_authenticated.store(
+                mcp.get("authenticated")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            self.mcp_guest.store(
+                mcp.get("guest").and_then(|x| x.as_u64()).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            for (field, map) in [("methods", &self.mcp_methods), ("tools", &self.mcp_tools)] {
+                if let Some(m) = mcp.get(field).and_then(|x| x.as_object()) {
+                    for (k, n) in m.iter().take(MAX_MCP_KEYS) {
+                        map.insert(k.clone(), au(n.as_u64().unwrap_or(0)));
+                    }
+                }
             }
         }
     }
@@ -236,6 +336,14 @@ impl Stats {
         for e in self.searches.iter() {
             searches.insert(e.key().clone(), json!(e.value().load(Ordering::Relaxed)));
         }
+        let mut mcp_methods = serde_json::Map::new();
+        for e in self.mcp_methods.iter() {
+            mcp_methods.insert(e.key().clone(), json!(e.value().load(Ordering::Relaxed)));
+        }
+        let mut mcp_tools = serde_json::Map::new();
+        for e in self.mcp_tools.iter() {
+            mcp_tools.insert(e.key().clone(), json!(e.value().load(Ordering::Relaxed)));
+        }
         json!({
             "v": 1,
             "saved_at": now(),
@@ -245,6 +353,14 @@ impl Stats {
             "latency_buckets": self.latency_buckets.iter().map(|x| x.load(Ordering::Relaxed)).collect::<Vec<_>>(),
             "works": works,
             "searches": searches,
+            "mcp": {
+                "total": self.mcp_total.load(Ordering::Relaxed),
+                "errors": self.mcp_errors.load(Ordering::Relaxed),
+                "methods": mcp_methods,
+                "tools": mcp_tools,
+                "authenticated": self.mcp_authenticated.load(Ordering::Relaxed),
+                "guest": self.mcp_guest.load(Ordering::Relaxed),
+            },
         })
     }
 
@@ -307,18 +423,43 @@ impl Stats {
         }
     }
 
-    pub fn title_work(&self, source: &str, id: &str, title: &str) {
+    pub fn record_mcp(&self, method: &str, tool: &str, user: &str, success: bool) {
+        if !self.collect {
+            return;
+        }
+        self.mcp_total.fetch_add(1, Ordering::Relaxed);
+        if !success {
+            self.mcp_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        let method = if method.is_empty() { "unknown" } else { method }
+            .chars()
+            .take(48)
+            .collect::<String>();
+        count_map_insert(&self.mcp_methods, method);
+        if !tool.is_empty() {
+            count_map_insert(&self.mcp_tools, tool.chars().take(64).collect::<String>());
+        }
+        if user.is_empty() {
+            self.mcp_guest.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.mcp_authenticated.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn title_work(&self, source: &str, kind: &str, id: &str, title: &str) {
+        if !self.collect {
+            return;
+        }
         if title.trim().is_empty() || id.trim().is_empty() {
             return;
         }
-        let source = if source == "bika" { "bika" } else { "jm" };
-        let key = format!("{source}:{id}");
+        let key = work_key(source, kind, id.trim());
         if let Some(ws) = self.works.get(&key) {
             *ws.title.write() = title.chars().take(120).collect();
         }
     }
 
-    pub fn record_work(&self, source: &str, id: &str, kind: WorkEvent, title: &str) {
+    pub fn record_work(&self, source: &str, kind: &str, id: &str, event: WorkEvent, title: &str) {
         if !self.collect {
             return;
         }
@@ -326,8 +467,7 @@ impl Stats {
         if id.is_empty() || id.len() > 96 {
             return;
         }
-        let source = if source == "bika" { "bika" } else { "jm" };
-        let key = format!("{source}:{id}");
+        let key = work_key(source, kind, id);
         if self.works.get(&key).is_none() {
             if self.works.len() >= MAX_WORK_KEYS {
                 let cutoff = now() - 7 * 86400;
@@ -347,7 +487,7 @@ impl Stats {
                 *ws.title.write() = short;
             }
         }
-        ws.total.add(kind);
+        ws.total.add(event);
         ws.last_seen.store(now() as u64, Ordering::Relaxed);
         let hour = now() / 3600;
         if ws.hours.get(&hour).is_none() {
@@ -356,7 +496,7 @@ impl Stats {
             ws.hours.retain(|h, _| *h >= cutoff);
         }
         if let Some(c) = ws.hours.get(&hour) {
-            c.add(kind);
+            c.add(event);
         };
     }
 
@@ -473,10 +613,12 @@ impl Stats {
                         x24 += x;
                     }
                 }
+                let (source, kind, work_id) = split_work_key(e.key());
                 json!({
                     "key": e.key(),
-                    "source": e.key().split(':').next().unwrap_or(""),
-                    "id": e.key().split_once(':').map(|x| x.1).unwrap_or(""),
+                    "source": source,
+                    "kind": kind,
+                    "id": work_id,
                     "title": e.title.read().clone(),
                     "detail_total": detail,
                     "read_total": read,
@@ -498,6 +640,24 @@ impl Stats {
             .collect::<Vec<_>>();
         searches.sort_by_key(|x| -(x.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as i64));
         searches.truncate(30);
+        let series_start = t - 59;
+        let rps_series = (series_start..=t)
+            .map(|sec| {
+                self.request_seconds
+                    .get(&sec)
+                    .map(|x| x.value().load(Ordering::Relaxed))
+                    .unwrap_or(0)
+            })
+            .collect::<Vec<_>>();
+        let top_map = |map: &DashMap<String, AtomicU64>| {
+            let mut rows = map
+                .iter()
+                .map(|e| json!({"key":e.key(),"count":e.value().load(Ordering::Relaxed)}))
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|x| -(x.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as i64));
+            rows.truncate(20);
+            rows
+        };
         let (rss, cpu) = self.cpu_rss();
         json!({
             "generated_at": t,
@@ -518,9 +678,19 @@ impl Stats {
                 "avg_ms": self.latency_sum_ms.load(Ordering::Relaxed)/total,
                 "p95_ms": p95,
                 "groups": groups,
+                "series_start": series_start,
+                "series": rps_series,
             },
             "process": {"rss_bytes":rss,"cpu_percent":cpu,"downloads":downloads},
             "cache": cache,
+            "mcp": {
+                "total": self.mcp_total.load(Ordering::Relaxed),
+                "errors": self.mcp_errors.load(Ordering::Relaxed),
+                "methods": top_map(&self.mcp_methods),
+                "tools": top_map(&self.mcp_tools),
+                "authenticated": self.mcp_authenticated.load(Ordering::Relaxed),
+                "guest": self.mcp_guest.load(Ordering::Relaxed),
+            },
             "top_works": works,
             "top_searches": searches,
         })
@@ -532,8 +702,12 @@ fn path_group(path: &str) -> &'static str {
         "chapter_image"
     } else if path.starts_with("/api/image-proxy") || path.starts_with("/img/proxy") {
         "image_proxy"
+    } else if path.starts_with("/api/mcp") {
+        "mcp"
     } else if path.starts_with("/api/v2/") {
-        if path.contains("/search") {
+        if path.contains("/novel") {
+            "api_novel"
+        } else if path.contains("/search") {
             "api_search"
         } else if path.contains("/comic/") {
             "api_comic"

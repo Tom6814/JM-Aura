@@ -247,6 +247,10 @@ fn valid_key(key: &str) -> bool {
             .map(|c| c.is_ascii_alphanumeric())
             .unwrap_or(false)
 }
+fn allowed_block_key(key: &str) -> bool {
+    matches!(key, "announcement" | "about" | "changelog")
+}
+
 fn block_defaults() -> Value {
     let ann = normalize_text(
         &std::env::var("JM_AURA_ANNOUNCEMENT")
@@ -258,10 +262,11 @@ fn block_defaults() -> Value {
             .unwrap_or_default()
             .replace("\\n", "\n"),
     );
-    let about_seed = normalize_text(&std::env::var("JM_AURA_ABOUT").unwrap_or_default().replace(
-        "\n", "
-",
-    ));
+    let about_seed = normalize_text(
+        &std::env::var("JM_AURA_ABOUT")
+            .unwrap_or_default()
+            .replace("\\n", "\n"),
+    );
     let about = if !about_seed.is_empty() {
         about_seed
     } else if !official.is_empty() {
@@ -269,30 +274,32 @@ fn block_defaults() -> Value {
     } else {
         "JM-Aura 是一个禁漫天堂 JMComic 的在线阅读、下载平台，希望让你在哪里都能舒服顺畅地读完喜欢的本子。\n\n由一位喜欢看本子的同学在闲余时间独立开发维护，只想给同好们留一个纯净的小角落。\n\n也许有一天它会关闭，但**永远不会变质**：我们会努力保持无广告喵！\n\n但说实话，作者只是一名穷学生，服务器费用并不便宜喵（约 120/月）+ 流量费用（约 0.8/GB，好贵！）。如果你愿意，一点点心意就能让它多陪大家一阵子喵！".to_string()
     };
+    let changelog = std::env::var("JM_AURA_CHANGELOG")
+        .ok()
+        .map(|x| normalize_text(&x.replace("\\n", "\n")))
+        .filter(|x| !x.is_empty())
+        .unwrap_or_else(|| {
+            "## 更新日志\n\n- Rust 高性能后端上线\n- 内容运营后台上线\n- 图片 CDN 缓存优化\n".into()
+        });
     json!({
         "announcement": {"key":"announcement","title":"公告","content":ann,"format":"markdown","enabled":!ann.is_empty(),"sort":0},
         "about": {"key":"about","title":"关于","content":about,"format":"markdown","enabled":true,"sort":10},
-        "official_copy": {"key":"official_copy","title":"官语","content":official,"format":"markdown","enabled":!official.is_empty(),"sort":20}
+        "changelog": {"key":"changelog","title":"更新日志","content":changelog,"format":"markdown","enabled":true,"sort":20}
     })
 }
 fn ensure_content(store: &Store) {
     ENSURE_CONTENT.call_once(|| {
         let defaults = block_defaults();
-        let existed = store.path(CONTENT_FILE).exists();
         store.update(CONTENT_FILE, json!({"v":2,"blocks":{}}), true, |d| {
             if !d.is_object() {
                 *d = json!({"v":2,"blocks":{}});
             }
             let root = d.as_object_mut().unwrap();
-            let version = i(root.get("v"));
-            root.insert("v".into(), json!(2));
+            root.insert("v".into(), json!(3));
             if !root.get("blocks").map(|x| x.is_object()).unwrap_or(false) {
                 root.insert("blocks".into(), json!({}));
             }
-            // v1→v2 只补齐一次新增板块。之后即使管理员删除非内置板块，重启也不 resurrect。
-            if existed && version >= 2 {
-                return;
-            }
+            // 固定内置板块始终补齐；自定义/旧官语板块不再公开或显示。
             let blocks = root.get_mut("blocks").unwrap().as_object_mut().unwrap();
             let t = now_ms();
             for (key, val) in defaults.as_object().unwrap() {
@@ -321,6 +328,10 @@ fn content_doc(store: &Store) -> Arc<Value> {
 }
 fn invalidate_content_snapshot() {
     *CONTENT_SNAPSHOT.write() = None;
+    crate::api::packed_invalidate("content:all");
+    for key in ["announcement", "about", "changelog"] {
+        crate::api::packed_invalidate(&format!("content:{key}"));
+    }
 }
 fn blocks_map(doc: &Value) -> serde_json::Map<String, Value> {
     doc.get("blocks")
@@ -332,6 +343,7 @@ fn sorted_blocks(doc: &Value, public_only: bool) -> Vec<Value> {
     let mut out: Vec<Value> = blocks_map(doc)
         .into_values()
         .filter(|x| x.is_object())
+        .filter(|x| allowed_block_key(&s(x.get("key"))))
         .filter(|x| !public_only || x.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
         .collect();
     out.sort_by_key(|x| (i(x.get("sort")), s(x.get("key"))));
@@ -346,6 +358,9 @@ fn sorted_blocks(doc: &Value, public_only: bool) -> Vec<Value> {
     }
 }
 pub fn content_text(store: &Store, key: &str) -> String {
+    if !allowed_block_key(key) {
+        return String::new();
+    }
     let doc = content_doc(store);
     let v = doc
         .pointer(&format!("/blocks/{key}"))
@@ -356,13 +371,29 @@ pub fn content_text(store: &Store, key: &str) -> String {
     }
     normalize_text(&s(v.get("content")))
 }
-pub async fn content_blocks(State(st): State<AppState>) -> Json<Value> {
+pub async fn content_blocks(State(st): State<AppState>, h: HeaderMap) -> Response {
+    if let Some(r) = crate::api::packed_lookup("content:all", &h) {
+        return r;
+    }
     let doc = content_doc(&st.store);
-    Json(ok(json!({"blocks":sorted_blocks(&doc,true)})))
+    crate::api::packed_json(
+        "content:all".into(),
+        3600,
+        &h,
+        json!({"blocks":sorted_blocks(&doc,true)}),
+    )
 }
-pub async fn content_block(State(st): State<AppState>, Path(key): Path<String>) -> Response {
-    if !valid_key(&key) {
+pub async fn content_block(
+    State(st): State<AppState>,
+    Path(key): Path<String>,
+    h: HeaderMap,
+) -> Response {
+    if !valid_key(&key) || !allowed_block_key(&key) {
         return hidden();
+    }
+    let cache_key = format!("content:{key}");
+    if let Some(r) = crate::api::packed_lookup(&cache_key, &h) {
+        return r;
     }
     let doc = content_doc(&st.store);
     let v = doc
@@ -372,12 +403,20 @@ pub async fn content_block(State(st): State<AppState>, Path(key): Path<String>) 
     if !v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) {
         return hidden();
     }
-    no_store(Json(ok(json!({"key":key,"title":s(v.get("title")),"content":s(v.get("content")),"format":s(v.get("format")),"updated_at":i(v.get("updated_at"))}))).into_response())
+    crate::api::packed_json(
+        cache_key,
+        3600,
+        &h,
+        json!({"key":key,"title":s(v.get("title")),"content":s(v.get("content")),"format":s(v.get("format")),"updated_at":i(v.get("updated_at"))}),
+    )
 }
 fn clean_block(input: &Value, existing: Option<&Value>) -> Result<(String, Value), String> {
     let key = s(input.get("key"));
     if !valid_key(&key) {
         return Err("key 只能包含 2-32 位字母、数字、_ 或 -".into());
+    }
+    if !allowed_block_key(&key) {
+        return Err("只允许内置内容板块".into());
     }
     let title = normalize_text(&s(input.get("title")));
     if title.is_empty() {
@@ -490,6 +529,165 @@ pub async fn sw_logout(h: HeaderMap) -> Response {
     );
     no_store(r)
 }
+fn mask_guest(key: &str) -> String {
+    let raw = key.strip_prefix("g:").unwrap_or(key);
+    if raw.len() <= 10 {
+        format!("访客 {raw}")
+    } else {
+        format!("访客 {}…{}", &raw[..4], &raw[raw.len() - 4..])
+    }
+}
+
+fn mask_order(order: &str) -> String {
+    if order.len() <= 8 {
+        return "*".repeat(order.len());
+    }
+    format!("{}…{}", &order[..4], &order[order.len() - 4..])
+}
+
+fn users_summary(st: &AppState) -> Value {
+    crate::api::afdian_migrate_legacy(st);
+    let t = now();
+    let users_doc = st.store.doc("site_users.json");
+    let users = users_doc
+        .get("users")
+        .and_then(|x| x.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut bindings = std::collections::HashMap::<String, (String, i64, String)>::new();
+    if let Some(orders) = st
+        .store
+        .doc("afdian_bindings.json")
+        .get("orders")
+        .and_then(|x| x.as_object())
+    {
+        for (order, rec) in orders {
+            let user = s(rec.get("u"));
+            if user.is_empty() {
+                continue;
+            }
+            let at = rec.get("at").and_then(|x| x.as_i64()).unwrap_or(0);
+            let amount = s(rec.get("amt"));
+            let replace = bindings.get(&user).map(|x| at >= x.1).unwrap_or(true);
+            if replace {
+                bindings.insert(user, (order.clone(), at, amount));
+            }
+        }
+    }
+    let mut admin_total = 0usize;
+    for (_, u) in users.iter() {
+        if u.get("is_admin").and_then(|x| x.as_bool()).unwrap_or(false) {
+            admin_total += 1;
+        }
+    }
+    let mut online_rows = vec![];
+    for e in st.online.iter() {
+        let last_seen = *e.value();
+        if last_seen < t - 1800 {
+            continue;
+        }
+        let key = e.key().clone();
+        if key.starts_with("g:") {
+            online_rows.push(json!({
+                "id": key,
+                "name": mask_guest(&key),
+                "type": "guest",
+                "last_seen": last_seen,
+                "active_seconds": (t-last_seen).max(0),
+                "afdian": {"bound": false},
+            }));
+        } else {
+            let udoc = users.get(&key).cloned().unwrap_or(Value::Null);
+            let binding = bindings.get(&key);
+            online_rows.push(json!({
+                "id": key,
+                "name": key,
+                "type": "account",
+                "last_seen": last_seen,
+                "active_seconds": (t-last_seen).max(0),
+                "created_at": udoc.get("created_at").and_then(|x| x.as_i64()).unwrap_or(0),
+                "is_admin": udoc.get("is_admin").and_then(|x| x.as_bool()).unwrap_or(false),
+                "afdian": binding.map(|(order,at,amount)| json!({
+                    "bound": true,
+                    "bound_at": at,
+                    "amount": amount,
+                    "order_masked": mask_order(order),
+                })).unwrap_or_else(|| json!({"bound": false})),
+            }));
+        }
+    }
+    online_rows.sort_by_key(|x| -(x.get("last_seen").and_then(|v| v.as_i64()).unwrap_or(0)));
+    online_rows.truncate(240);
+    json!({
+        "registered_total": users.len(),
+        "admin_total": admin_total,
+        "afdian_bound_total": bindings.len(),
+        "online": online_rows,
+    })
+}
+
+fn downloads_summary(st: &AppState) -> Value {
+    let mut rows = vec![];
+    let mut queued = 0usize;
+    let mut running = 0usize;
+    let mut comic = 0usize;
+    let mut novel = 0usize;
+    for e in st.dl.tasks.iter() {
+        let task = e.value();
+        let status = s(task.get("status"));
+        let stage = s(task.get("stage"));
+        let active = matches!(
+            status.as_str(),
+            "queued" | "running" | "downloading" | "packing" | "zipping"
+        );
+        if !active {
+            continue;
+        }
+        let is_novel = !s(task.get("novel_id")).is_empty();
+        if status == "queued" {
+            queued += 1;
+        } else {
+            running += 1;
+        }
+        if is_novel {
+            novel += 1;
+        } else {
+            comic += 1;
+        }
+        let title = if is_novel {
+            s(task.get("novel_title"))
+        } else {
+            s(task.get("album_title"))
+        };
+        rows.push(json!({
+            "task_id": s(task.get("task_id")),
+            "kind": if is_novel {"novel"} else {"comic"},
+            "source": s(task.get("source")),
+            "work_id": if is_novel {s(task.get("novel_id"))} else {s(task.get("album_id"))},
+            "title": title,
+            "status": status,
+            "stage": stage,
+            "message": s(task.get("message")),
+            "percent": task.get("percent").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            "total": if is_novel {i(task.get("total_chapters"))} else {i(task.get("total_images"))},
+            "done": if is_novel {i(task.get("downloaded_chapters"))} else {i(task.get("downloaded_images"))},
+            "failed": if is_novel {i(task.get("failed_chapters"))} else {0},
+            "owner": s(task.get("owner")),
+            "created_at": i(task.get("created_at")),
+        }));
+    }
+    rows.sort_by_key(|x| x.get("created_at").and_then(|v| v.as_i64()).unwrap_or(0));
+    rows.truncate(80);
+    json!({
+        "active": queued+running,
+        "queued": queued,
+        "running": running,
+        "comic_active": comic,
+        "novel_active": novel,
+        "items": rows,
+    })
+}
+
 pub async fn sw_stats(
     State(st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -507,7 +705,11 @@ pub async fn sw_stats(
         "packed_responses": crate::api::json_resp_cache_stats(),
         "images": st.img.stats(),
     });
-    let snap = st.stats.snapshot(&st.online, cache, st.dl.tasks.len());
+    let mut snap = st.stats.snapshot(&st.online, cache, st.dl.tasks.len());
+    if let Some(root) = snap.as_object_mut() {
+        root.insert("downloads".into(), downloads_summary(&st));
+        root.insert("users".into(), users_summary(&st));
+    }
     no_store(Json(ok(json!({"stats":snap,"csrf":csrf_for(&auth)}))).into_response())
 }
 
@@ -606,7 +808,7 @@ pub async fn sw_content_delete(
     if admin_auth(&h, true, &ip).is_none() {
         return hidden();
     }
-    if key == "announcement" || key == "about" || key == "official_copy" {
+    if allowed_block_key(&key) {
         return no_store(
             (
                 StatusCode::BAD_REQUEST,

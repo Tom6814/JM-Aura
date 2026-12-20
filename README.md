@@ -211,7 +211,8 @@ cp -a /path/to/data /path/to/data.backup
 | `JM_AURA_CONFIG_PATH` | 旧版 `op.yml` 路径（仅用于首次兼容导入） | 自动探测 |
 | `JM_AURA_ANNOUNCEMENT` | 首次启动时的公告种子；之后以 `/sliverwhale` 内容板块为准，`\n` 会转换为换行 | 空 |
 | `JM_AURA_ABOUT` | 首次启动时的关于页正文种子；之后以内容板块为准 | 空 |
-| `JM_AURA_OFFICIAL_COPY` | 首次启动时的官语种子；若没有 `JM_AURA_ABOUT` 也会作为关于正文种子 | 空 |
+| `JM_AURA_OFFICIAL_COPY` | 旧部署兼容种子；没有 `JM_AURA_ABOUT` 时只作为关于页正文来源，不再有独立“官语”板块 | 空 |
+| `JM_AURA_CHANGELOG` | 首次启动时的更新日志种子；之后以后台内容板块为准 | 内置简版 |
 | `JM_AURA_ADMIN_TOKEN` | 内容运营后台高强度令牌；默认至少 24 字符，留空则关闭后台 | 空 |
 | `JM_AURA_ADMIN_TOKEN_FILE` | 从文件读取管理令牌，优先避免 Docker env 泄露；文件建议 `chmod 600` | 空 |
 | `JM_AURA_ADMIN_TOKEN_MIN_LEN` | 管理令牌最低长度；仅在明确接受较低强度时调整，范围 12–128 | `24` |
@@ -259,8 +260,8 @@ cp -a /path/to/data /path/to/data.backup
 | `filters.json` | 用户屏蔽规则 |
 | `afdian_bindings.json` | 爱发电订单号绑定 |
 | `jm.json` | 用户资料、收藏状态等缓存 |
-| `content_blocks.json` | 公告、官语与自定义内容板块 |
-| `stats_counters.json` | 低开销聚合统计：作品热度、搜索词、请求计数，不包含 IP |
+| `content_blocks.json` | 公告、关于页与更新日志三个固定内容板块 |
+| `stats_counters.json` | 低开销聚合统计：作品热度、搜索词、请求计数、MCP 工具计数，不包含 IP |
 | `admin_audit.log` | 内容后台成功登录和变更审计，不记录正文 |
 | `download_tasks.json` | 当前下载/导出任务快照 |
 | `downloads/` | ZIP/TXT 产物与任务临时文件 |
@@ -303,9 +304,9 @@ cp -a /path/to/data /path/to/data.backup
 
 真实后台入口是 `/sliverwhale`，复用主站 React + Material UI 主题和导航，但它是独立懒加载 chunk，普通浏览页面不会下载后台代码。`/admin` 是刻意保留的静态蜜罐登录页，任何登录请求都会失败，不查数据库、不写日志、不访问上游，几乎不消耗资源。
 
-后台当前内置 `announcement`（公告）、`about`（关于页正文）与 `official_copy`（官语/备用官方文案）三个板块，也可以新增自定义板块。公开读取接口为 `GET /api/content` 与 `GET /api/content/{key}`；`/api/config` 同时继续返回 `announcement` 并附带 `about` / `official_copy`，前端公告弹窗和关于页会直接使用动态内容。
+后台固定内置 `announcement`（公告）、`about`（关于页正文）与 `changelog`（更新日志）三个板块；为了收敛攻击面和运营路径，不支持新增自定义板块，内置板块也只能启停/编辑、不能删除。公开读取接口为 `GET /api/content` 与 `GET /api/content/{key}`；这些响应会在内存中预序列化/预压缩，保存后即时失效。`/api/config` 继续返回 `announcement` 并附带 `about`，公告弹窗、关于页和 `/updates` 更新日志页都会使用动态内容。更新日志页也是独立懒加载 chunk，不进入首屏主包。
 
-后台顶部还有低开销仪表盘：复用现有在线会话统计，展示 2/5/30 分钟活跃会话、登录/游客构成、RPS、平均/p95 延迟、5xx、进程 RSS/CPU、下载任务数、上游与图片缓存命中率、24 小时热门作品和热门搜索。统计只在请求路径里做内存原子计数，不记录 IP 或完整访问日志；作品与搜索计数每分钟聚合并原子写入 `stats_counters.json`，只有管理员打开后台时才排序 Top 数据，普通用户不需要额外心跳请求。
+后台顶部还有低开销仪表盘：复用现有在线会话统计，展示 2/5/30 分钟活跃会话、登录/游客构成、最近 60 秒请求图、RPS、平均/p95 延迟、5xx、进程 RSS/CPU、当前进行/排队的漫画和小说下载任务、上游与图片缓存命中率、MCP 调用/错误/热门工具、24 小时热门漫画（含哔咔）与小说、热门搜索、注册用户/在线用户和爱发电激活状态。用户行可展开查看账号注册时间、管理员标记、脱敏订单、绑定时间和金额。统计只在请求路径里做内存原子计数，不记录 IP 或完整访问日志；聚合数据每分钟原子写入 `stats_counters.json`，只有管理员打开后台时才排序 Top 和组装明细，普通用户不需要额外心跳请求。
 
 安全设计按“路径一定会被扫到”处理，而不是依赖路径保密：
 

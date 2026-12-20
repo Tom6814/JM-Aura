@@ -1,38 +1,36 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import Alert from '@mui/material/Alert'
 import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
+import ButtonBase from '@mui/material/ButtonBase'
 import Card from '@mui/material/Card'
 import CardContent from '@mui/material/CardContent'
 import Chip from '@mui/material/Chip'
 import Divider from '@mui/material/Divider'
 import FormControlLabel from '@mui/material/FormControlLabel'
-import MenuItem from '@mui/material/MenuItem'
 import LinearProgress from '@mui/material/LinearProgress'
 import Paper from '@mui/material/Paper'
 import Stack from '@mui/material/Stack'
 import Switch from '@mui/material/Switch'
 import TextField from '@mui/material/TextField'
 import Typography from '@mui/material/Typography'
-import AddCircleOutlineIcon from '@mui/icons-material/AddCircleOutline'
 import ArticleOutlinedIcon from '@mui/icons-material/ArticleOutlined'
+import CampaignOutlinedIcon from '@mui/icons-material/CampaignOutlined'
 import DashboardOutlinedIcon from '@mui/icons-material/DashboardOutlined'
 import DownloadOutlinedIcon from '@mui/icons-material/DownloadOutlined'
-import MemoryOutlinedIcon from '@mui/icons-material/MemoryOutlined'
-import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline'
-import SearchOutlinedIcon from '@mui/icons-material/SearchOutlined'
-import SpeedOutlinedIcon from '@mui/icons-material/SpeedOutlined'
-import TrendingUpOutlinedIcon from '@mui/icons-material/TrendingUpOutlined'
-import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined'
-import CampaignOutlinedIcon from '@mui/icons-material/CampaignOutlined'
-import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline'
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import LogoutIcon from '@mui/icons-material/Logout'
+import MemoryOutlinedIcon from '@mui/icons-material/MemoryOutlined'
+import NewReleasesIcon from '@mui/icons-material/NewReleases'
+import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline'
 import SaveOutlinedIcon from '@mui/icons-material/SaveOutlined'
+import SearchOutlinedIcon from '@mui/icons-material/SearchOutlined'
 import SecurityIcon from '@mui/icons-material/Security'
+import SmartToyIcon from '@mui/icons-material/SmartToy'
+import SpeedOutlinedIcon from '@mui/icons-material/SpeedOutlined'
+import TrendingUpOutlinedIcon from '@mui/icons-material/TrendingUpOutlined'
 import VpnKeyIcon from '@mui/icons-material/VpnKey'
 import { CenterLoading, SectionTitle } from '../components'
-import { SafeMarkdown } from '../components/AnnouncementDialog'
 import { useToast } from '../toast'
 
 interface ContentBlock {
@@ -44,6 +42,59 @@ interface ContentBlock {
   sort: number
   created_at?: number
   updated_at?: number
+}
+
+interface CountRow {
+  key?: string
+  count?: number
+}
+
+interface WorkRow {
+  key?: string
+  source?: string
+  kind?: 'comic' | 'novel' | string
+  id?: string
+  title?: string
+  detail_24h?: number
+  read_24h?: number
+  download_24h?: number
+  total_24h?: number
+  detail_total?: number
+  read_total?: number
+  download_total?: number
+}
+
+interface DownloadRow {
+  task_id?: string
+  kind?: string
+  source?: string
+  work_id?: string
+  title?: string
+  status?: string
+  stage?: string
+  message?: string
+  percent?: number
+  total?: number
+  done?: number
+  failed?: number
+  owner?: string
+  created_at?: number
+}
+
+interface OnlineUser {
+  id?: string
+  name?: string
+  type?: 'guest' | 'account' | string
+  last_seen?: number
+  active_seconds?: number
+  created_at?: number
+  is_admin?: boolean
+  afdian?: {
+    bound?: boolean
+    bound_at?: number
+    amount?: string
+    order_masked?: string
+  }
 }
 
 interface StatsSnapshot {
@@ -63,6 +114,8 @@ interface StatsSnapshot {
     rps_60s?: number
     avg_ms?: number
     p95_ms?: number
+    series_start?: number
+    series?: number[]
     groups?: Array<{ group?: string; requests?: number; errors?: number; avg_ms?: number }>
   }
   process?: { rss_bytes?: number; cpu_percent?: number; downloads?: number }
@@ -80,20 +133,30 @@ interface StatsSnapshot {
       processed_misses?: number
     }
   }
-  top_works?: Array<{
-    key?: string
-    source?: string
-    id?: string
-    title?: string
-    detail_24h?: number
-    read_24h?: number
-    download_24h?: number
-    total_24h?: number
-    detail_total?: number
-    read_total?: number
-    download_total?: number
-  }>
-  top_searches?: Array<{ key?: string; count?: number }>
+  mcp?: {
+    total?: number
+    errors?: number
+    methods?: CountRow[]
+    tools?: CountRow[]
+    authenticated?: number
+    guest?: number
+  }
+  downloads?: {
+    active?: number
+    queued?: number
+    running?: number
+    comic_active?: number
+    novel_active?: number
+    items?: DownloadRow[]
+  }
+  users?: {
+    registered_total?: number
+    admin_total?: number
+    afdian_bound_total?: number
+    online?: OnlineUser[]
+  }
+  top_works?: WorkRow[]
+  top_searches?: CountRow[]
 }
 
 interface Envelope<T> {
@@ -101,8 +164,6 @@ interface Envelope<T> {
   msg?: string
   data?: T
 }
-
-const PROTECTED_KEYS = new Set(['announcement', 'about', 'official_copy'])
 
 async function swRequest<T>(path: string, init: RequestInit = {}, csrf = ''): Promise<T> {
   const headers = new Headers(init.headers)
@@ -135,6 +196,13 @@ function fmtBytes(v?: number): string {
   return `${(n / 1024).toFixed(0)} KB`
 }
 
+function fmtAgo(sec?: number): string {
+  const n = sec ?? 0
+  if (n < 60) return `${n} 秒前`
+  if (n < 3600) return `${Math.floor(n / 60)} 分钟前`
+  return `${Math.floor(n / 3600)} 小时前`
+}
+
 function hitRate(x?: { hits?: number; misses?: number }): number {
   const total = (x?.hits ?? 0) + (x?.misses ?? 0)
   return total ? ((x?.hits ?? 0) * 100) / total : 0
@@ -142,8 +210,276 @@ function hitRate(x?: { hits?: number; misses?: number }): number {
 
 function blockIcon(key: string) {
   if (key === 'announcement') return <CampaignOutlinedIcon color="primary" />
-  if (key === 'about' || key === 'official_copy') return <InfoOutlinedIcon color="primary" />
+  if (key === 'about') return <InfoOutlinedIcon color="primary" />
+  if (key === 'changelog') return <NewReleasesIcon color="primary" />
   return <ArticleOutlinedIcon color="primary" />
+}
+
+function Metric({ icon, label, value, hint }: { icon: ReactNode; label: string; value: string; hint?: string }) {
+  return (
+    <Card sx={{ borderRadius: 4, height: '100%' }}>
+      <CardContent sx={{ p: 2.25 }}>
+        <Stack direction="row" spacing={1.25} alignItems="center" sx={{ mb: 1 }}>
+          {icon}
+          <Typography variant="body2" color="text.secondary">{label}</Typography>
+        </Stack>
+        <Typography variant="h5" sx={{ fontWeight: 800, letterSpacing: '-0.02em' }}>{value}</Typography>
+        {hint && <Typography variant="caption" color="text.secondary">{hint}</Typography>}
+      </CardContent>
+    </Card>
+  )
+}
+
+function Panel({ icon, title, action, children }: { icon: ReactNode; title: string; action?: ReactNode; children: ReactNode }) {
+  return (
+    <Card sx={{ borderRadius: 4 }}>
+      <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
+        <Stack direction="row" spacing={1.25} alignItems="center" sx={{ mb: 1.5 }}>
+          {icon}
+          <Typography variant="h6" sx={{ fontWeight: 700, flex: 1 }}>{title}</Typography>
+          {action}
+        </Stack>
+        {children}
+      </CardContent>
+    </Card>
+  )
+}
+
+function MiniBars({ values, height = 52 }: { values: number[]; height?: number }) {
+  const max = Math.max(1, ...values)
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'end', gap: 0.35, height, mt: 1 }} aria-label="最近 60 秒请求柱状图">
+      {values.map((v, i) => (
+        <Box
+          key={i}
+          sx={{
+            flex: 1,
+            minWidth: 2,
+            height: `${Math.max(4, (v / max) * 100)}%`,
+            borderRadius: 0.6,
+            bgcolor: v ? 'primary.main' : 'action.hover',
+            opacity: v ? 0.45 + (v / max) * 0.55 : 0.5,
+          }}
+        />
+      ))}
+    </Box>
+  )
+}
+
+function RankRows({ rows, empty, renderMeta }: { rows: CountRow[]; empty: string; renderMeta?: (row: CountRow) => string }) {
+  const max = Math.max(1, ...rows.map((x) => x.count ?? 0))
+  if (!rows.length) return <Typography variant="body2" color="text.secondary">{empty}</Typography>
+  return (
+    <Stack spacing={1}>
+      {rows.slice(0, 8).map((row) => (
+        <Box key={row.key}>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{row.key}</Typography>
+            {renderMeta && <Typography variant="caption" color="text.secondary">{renderMeta(row)}</Typography>}
+            <Chip size="small" label={fmtNum(row.count)} variant="outlined" />
+          </Stack>
+          <LinearProgress variant="determinate" value={((row.count ?? 0) / max) * 100} sx={{ mt: 0.5, height: 5, borderRadius: 3 }} />
+        </Box>
+      ))}
+    </Stack>
+  )
+}
+
+function WorkList({ title, rows }: { title: string; rows: WorkRow[] }) {
+  const max = Math.max(1, ...rows.map((x) => x.total_24h ?? 0))
+  return (
+    <Box>
+      <Typography variant="subtitle2" sx={{ mb: 1, fontWeight: 700 }}>{title}</Typography>
+      {!rows.length ? (
+        <Typography variant="body2" color="text.secondary">暂无 24 小时数据</Typography>
+      ) : (
+        <Stack spacing={1.1}>
+          {rows.slice(0, 8).map((w) => (
+            <Box key={w.key}>
+              <Stack direction="row" spacing={0.75} alignItems="center">
+                <Chip size="small" label={w.source === 'bika' ? '哔咔' : 'JM'} color={w.source === 'bika' ? 'secondary' : 'primary'} variant="outlined" />
+                <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{w.title || w.id}</Typography>
+                <Typography variant="caption" color="text.secondary">看 {fmtNum(w.read_24h)} · 下 {fmtNum(w.download_24h)}</Typography>
+                <Chip size="small" label={fmtNum(w.total_24h)} />
+              </Stack>
+              <LinearProgress variant="determinate" value={((w.total_24h ?? 0) / max) * 100} sx={{ mt: 0.45, height: 5, borderRadius: 3 }} />
+            </Box>
+          ))}
+        </Stack>
+      )}
+    </Box>
+  )
+}
+
+function DownloadsPanel({ data }: { data?: StatsSnapshot['downloads'] }) {
+  const items = data?.items ?? []
+  return (
+    <Panel icon={<DownloadOutlinedIcon color="primary" />} title="下载任务" action={<Chip size="small" label={`漫画 ${fmtNum(data?.comic_active)} / 小说 ${fmtNum(data?.novel_active)}`} variant="outlined" />}>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(3,1fr)' }, gap: 1, mb: 1.5 }}>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">进行中</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(data?.running)}</Typography></Paper>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">排队中</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(data?.queued)}</Typography></Paper>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">活动总数</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(data?.active)}</Typography></Paper>
+      </Box>
+      {!items.length ? (
+        <Typography variant="body2" color="text.secondary">当前没有进行或排队的下载任务。</Typography>
+      ) : (
+        <Stack spacing={1.2}>
+          {items.map((t) => (
+            <Paper key={t.task_id} variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}>
+              <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.5 }}>
+                <Chip size="small" label={t.kind === 'novel' ? '小说' : '漫画'} color={t.kind === 'novel' ? 'secondary' : 'primary'} variant="outlined" />
+                <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{t.title || t.work_id}</Typography>
+                <Typography variant="caption" color="text.secondary">{t.status}/{t.stage}</Typography>
+              </Stack>
+              <LinearProgress variant="determinate" value={Math.max(0, Math.min(100, t.percent ?? 0))} sx={{ height: 6, borderRadius: 3 }} />
+              <Stack direction="row" spacing={1} sx={{ mt: 0.5 }}>
+                <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>{fmtNum(t.done)}/{fmtNum(t.total)}{t.failed ? ` · 失败 ${fmtNum(t.failed)}` : ''}</Typography>
+                <Typography variant="caption" color="text.secondary">{t.owner || '未知用户'}</Typography>
+              </Stack>
+            </Paper>
+          ))}
+        </Stack>
+      )}
+    </Panel>
+  )
+}
+
+function McpPanel({ mcp }: { mcp?: StatsSnapshot['mcp'] }) {
+  const total = mcp?.total ?? 0
+  const errors = mcp?.errors ?? 0
+  const success = total ? ((total - errors) * 100) / total : 100
+  return (
+    <Panel icon={<SmartToyIcon color="primary" />} title="MCP 接口" action={<Chip size="small" label={`成功率 ${fmtNum(success, 1)}%`} color={errors ? 'warning' : 'success'} variant="outlined" />}>
+      <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(2,1fr)', gap: 1, mb: 1.5 }}>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">调用总数</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(total)}</Typography></Paper>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">错误数</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(errors)}</Typography></Paper>
+      </Box>
+      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>登录调用 {fmtNum(mcp?.authenticated)} · 游客/未认证 {fmtNum(mcp?.guest)}</Typography>
+      <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>热门工具</Typography>
+      <RankRows rows={mcp?.tools ?? []} empty="暂无 MCP 工具调用" />
+      <Divider sx={{ my: 1.5 }} />
+      <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>方法分布</Typography>
+      <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap">
+        {(mcp?.methods ?? []).slice(0, 8).map((x) => <Chip key={x.key} size="small" label={`${x.key} ${fmtNum(x.count)}`} variant="outlined" />)}
+        {!(mcp?.methods ?? []).length && <Typography variant="body2" color="text.secondary">暂无数据</Typography>}
+      </Stack>
+    </Panel>
+  )
+}
+
+function UsersPanel({ users }: { users?: StatsSnapshot['users'] }) {
+  const [open, setOpen] = useState('')
+  const rows = users?.online ?? []
+  return (
+    <Panel icon={<PeopleOutlineIcon color="primary" />} title="用户统计" action={<Chip size="small" label={`爱发电 ${fmtNum(users?.afdian_bound_total)}/${fmtNum(users?.registered_total)}`} variant="outlined" />}>
+      <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 1, mb: 1.5 }}>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">注册账号</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(users?.registered_total)}</Typography></Paper>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">赞助激活</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(users?.afdian_bound_total)}</Typography></Paper>
+        <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}><Typography variant="caption" color="text.secondary">管理员</Typography><Typography variant="h6" fontWeight={800}>{fmtNum(users?.admin_total)}</Typography></Paper>
+      </Box>
+      {!rows.length ? (
+        <Typography variant="body2" color="text.secondary">最近 30 分钟暂无活跃用户。</Typography>
+      ) : (
+        <Stack spacing={0.75}>
+          {rows.map((u) => {
+            const expanded = open === u.id
+            return (
+              <Paper key={u.id} variant="outlined" sx={{ borderRadius: 3, overflow: 'hidden' }}>
+                <ButtonBase onClick={() => setOpen(expanded ? '' : (u.id || ''))} sx={{ width: '100%', p: 1.25, textAlign: 'left', alignItems: 'center' }}>
+                  <Stack direction="row" spacing={0.75} alignItems="center" sx={{ width: '100%', minWidth: 0 }}>
+                    <Chip size="small" label={u.type === 'guest' ? '游客' : '账号'} color={u.type === 'guest' ? 'default' : 'primary'} variant="outlined" />
+                    <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{u.name}</Typography>
+                    <Typography variant="caption" color="text.secondary">{fmtAgo(u.active_seconds)}</Typography>
+                  </Stack>
+                </ButtonBase>
+                {expanded && (
+                  <Box sx={{ px: 1.25, pb: 1.25 }}>
+                    <Divider sx={{ mb: 1 }} />
+                    <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap">
+                      <Chip size="small" label={u.afdian?.bound ? '爱发电已激活' : '爱发电未激活'} color={u.afdian?.bound ? 'success' : 'default'} variant={u.afdian?.bound ? 'filled' : 'outlined'} />
+                      {u.is_admin && <Chip size="small" color="secondary" label="管理员" />}
+                      {u.created_at ? <Chip size="small" variant="outlined" label={`注册 ${fmtTime(u.created_at)}`} /> : null}
+                      {u.afdian?.bound_at ? <Chip size="small" variant="outlined" label={`绑定 ${fmtTime(u.afdian.bound_at)}`} /> : null}
+                      {u.afdian?.amount ? <Chip size="small" variant="outlined" label={`金额 ${u.afdian.amount}`} /> : null}
+                      {u.afdian?.order_masked ? <Chip size="small" variant="outlined" label={`订单 ${u.afdian.order_masked}`} /> : null}
+                    </Stack>
+                  </Box>
+                )}
+              </Paper>
+            )
+          })}
+        </Stack>
+      )}
+    </Panel>
+  )
+}
+
+function Dashboard({ stats }: { stats: StatsSnapshot | null }) {
+  if (!stats) return <CenterLoading />
+  const works = stats.top_works ?? []
+  const comics = works.filter((x) => x.kind !== 'novel')
+  const novels = works.filter((x) => x.kind === 'novel')
+  const upstream = stats.cache?.upstream_api
+  const upstreamTotal = (upstream?.hits ?? 0) + (upstream?.upstream_misses ?? 0) + (upstream?.swr_hits ?? 0) + (upstream?.singleflight_hits ?? 0)
+  const upstreamHit = upstreamTotal ? (((upstream?.hits ?? 0) + (upstream?.swr_hits ?? 0) + (upstream?.singleflight_hits ?? 0)) * 100) / upstreamTotal : 0
+  return (
+    <Stack spacing={2.5} sx={{ mb: 3 }}>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', md: 'repeat(4,1fr)' }, gap: 1.5 }}>
+        <Metric icon={<PeopleOutlineIcon color="primary" />} label="当前在线（2 分钟）" value={fmtNum(stats.online?.active_2m)} hint={`30 分钟 ${fmtNum(stats.online?.active_30m)} · 登录 ${fmtNum(stats.online?.logged_accounts_30m)}`} />
+        <Metric icon={<SpeedOutlinedIcon color="primary" />} label="请求速率" value={`${fmtNum(stats.requests?.rps_60s, 1)}/s`} hint={`p95 ${fmtNum(stats.requests?.p95_ms)}ms · 错误 ${fmtNum(stats.requests?.errors)}`} />
+        <Metric icon={<MemoryOutlinedIcon color="primary" />} label="内存 / CPU" value={fmtBytes(stats.process?.rss_bytes)} hint={`CPU ${fmtNum(stats.process?.cpu_percent, 1)}%`} />
+        <Metric icon={<TrendingUpOutlinedIcon color="primary" />} label="上游缓存命中" value={`${fmtNum(upstreamHit, 1)}%`} hint={`单飞 ${fmtNum(upstream?.singleflight_hits)} · SWR ${fmtNum(upstream?.swr_hits)}`} />
+      </Box>
+
+      <Panel icon={<DashboardOutlinedIcon color="primary" />} title="请求趋势" action={<Typography variant="caption" color="text.secondary">60 秒</Typography>}>
+        <MiniBars values={stats.requests?.series ?? []} />
+      </Panel>
+
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '1fr 1fr' }, gap: 2 }}>
+        <DownloadsPanel data={stats.downloads} />
+        <McpPanel mcp={stats.mcp} />
+      </Box>
+
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '1.2fr 1fr' }, gap: 2 }}>
+        <Panel icon={<TrendingUpOutlinedIcon color="primary" />} title="24 小时热门作品">
+          <Stack spacing={2}>
+            <WorkList title="漫画（含哔咔）" rows={comics} />
+            <Divider />
+            <WorkList title="小说" rows={novels} />
+          </Stack>
+        </Panel>
+        <UsersPanel users={stats.users} />
+      </Box>
+
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '1fr 1fr' }, gap: 2 }}>
+        <Panel icon={<MemoryOutlinedIcon color="primary" />} title="缓存与端点">
+          <Stack spacing={1.2}>
+            <Box>
+              <Stack direction="row"><Typography variant="body2" sx={{ flex: 1 }}>响应包缓存</Typography><Typography variant="caption" color="text.secondary">{fmtBytes(stats.cache?.packed_responses?.bytes)} · {fmtNum(hitRate(stats.cache?.packed_responses), 1)}%</Typography></Stack>
+              <LinearProgress variant="determinate" value={hitRate(stats.cache?.packed_responses)} sx={{ mt: 0.5, height: 5, borderRadius: 3 }} />
+            </Box>
+            <Box>
+              <Stack direction="row"><Typography variant="body2" sx={{ flex: 1 }}>图片原图缓存</Typography><Typography variant="caption" color="text.secondary">{fmtBytes(stats.cache?.images?.raw_bytes)} · {fmtNum(hitRate({ hits: stats.cache?.images?.raw_hits, misses: stats.cache?.images?.raw_misses }), 1)}%</Typography></Stack>
+              <LinearProgress variant="determinate" value={hitRate({ hits: stats.cache?.images?.raw_hits, misses: stats.cache?.images?.raw_misses })} sx={{ mt: 0.5, height: 5, borderRadius: 3 }} />
+            </Box>
+            <Divider />
+            <Stack spacing={0.6}>
+              {(stats.requests?.groups ?? []).slice(0, 7).map((g) => (
+                <Stack key={g.group} direction="row" spacing={1}>
+                  <Typography variant="caption" sx={{ width: 104, color: 'text.secondary' }}>{g.group}</Typography>
+                  <Typography variant="caption" sx={{ flex: 1 }}>{fmtNum(g.requests)} 次</Typography>
+                  <Typography variant="caption" color="text.secondary">{fmtNum(g.avg_ms)}ms</Typography>
+                </Stack>
+              ))}
+            </Stack>
+          </Stack>
+        </Panel>
+        <Panel icon={<SearchOutlinedIcon color="primary" />} title="热门搜索">
+          <RankRows rows={(stats.top_searches ?? []).map((x) => ({ ...x, key: (x.key || '').replace(/^[^:]+:/, '') }))} empty="暂无搜索统计" />
+        </Panel>
+      </Box>
+    </Stack>
+  )
 }
 
 export default function Sliverwhale() {
@@ -155,8 +491,6 @@ export default function Sliverwhale() {
   const [stats, setStats] = useState<StatsSnapshot | null>(null)
   const [statsEnabled, setStatsEnabled] = useState(true)
   const [drafts, setDrafts] = useState<Record<string, ContentBlock>>({})
-  const [newKey, setNewKey] = useState('')
-  const [newTitle, setNewTitle] = useState('')
   const [busy, setBusy] = useState(false)
 
   const applyBlocks = (items: ContentBlock[]) => {
@@ -263,86 +597,37 @@ export default function Sliverwhale() {
     }
   }
 
-  const createBlock = async () => {
-    const key = newKey.trim()
-    const title = newTitle.trim()
-    if (!key || !title || busy) return
-    setBusy(true)
-    try {
-      const created = await swRequest<ContentBlock>(
-        '/content',
-        {
-          method: 'POST',
-          body: JSON.stringify({ key, title, content: '', format: 'markdown', enabled: false, sort: 100 }),
-        },
-        csrfRef.current,
-      )
-      applyBlocks([...blocks.filter((b) => b.key !== created.key), created])
-      setNewKey('')
-      setNewTitle('')
-      toast('新板块已创建，保存内容并启用后才会公开')
-    } catch (e) {
-      if (e instanceof Error && e.message === 'unauthorized') failAuth()
-      else toast(e instanceof Error ? e.message : '创建失败', 'error')
-    } finally {
-      setBusy(false)
-    }
+  if (stage === 'loading') {
+    return <Box sx={{ py: 8 }}><CenterLoading /></Box>
   }
-
-  const removeBlock = async (key: string) => {
-    if (!window.confirm(`确定删除板块「${key}」？此操作不可撤销。`)) return
-    setBusy(true)
-    try {
-      await swRequest(`/content/${encodeURIComponent(key)}`, { method: 'DELETE' }, csrfRef.current)
-      setBlocks((items) => items.filter((x) => x.key !== key))
-      setDrafts((d) => {
-        const next = { ...d }
-        delete next[key]
-        return next
-      })
-      toast('板块已删除', 'info')
-    } catch (e) {
-      if (e instanceof Error && e.message === 'unauthorized') failAuth()
-      else toast(e instanceof Error ? e.message : '删除失败', 'error')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const enabledCount = useMemo(() => blocks.filter((b) => b.enabled).length, [blocks])
-
-  if (stage === 'loading') return <CenterLoading label="正在检查管理会话…" />
 
   if (stage === 'login') {
     return (
-      <Box sx={{ maxWidth: 520, mx: 'auto', pt: { xs: 2, md: 6 } }}>
-        <Card sx={{ borderRadius: 4 }}>
-          <CardContent sx={{ p: { xs: 2.5, sm: 4 } }}>
-            <Stack spacing={2.5} component="form" onSubmit={(e) => { e.preventDefault(); void login() }}>
-              <Box sx={{ textAlign: 'center' }}>
-                <Box sx={{ display: 'inline-grid', placeItems: 'center', width: 64, height: 64, borderRadius: 4, bgcolor: 'aura.secondaryContainer', color: 'aura.onSecondaryContainer', mb: 1.5 }}>
-                  <SecurityIcon sx={{ fontSize: 34 }} />
+      <Box sx={{ maxWidth: 460, mx: 'auto', mt: { xs: 2, md: 5 } }}>
+        <Card sx={{ borderRadius: 5 }}>
+          <CardContent sx={{ p: { xs: 3, md: 4 } }}>
+            <Stack spacing={2.2}>
+              <Stack direction="row" spacing={1.5} alignItems="center">
+                <SecurityIcon color="primary" sx={{ fontSize: 34 }} />
+                <Box>
+                  <Typography variant="h5" sx={{ fontWeight: 800, letterSpacing: '-0.02em' }}>内容运营</Typography>
+                  <Typography variant="body2" color="text.secondary">使用独立管理令牌进入</Typography>
                 </Box>
-                <Typography variant="h5" fontWeight={700}>内容运营</Typography>
-                <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75 }}>
-                  使用独立管理令牌进入；不会使用或覆盖漫画站账号。
-                </Typography>
-              </Box>
+              </Stack>
+              <Alert severity="info" variant="outlined">管理接口使用独立令牌、内存会话、CSRF、限速和审计；路径本身不是安全边界。</Alert>
               <TextField
                 label="管理令牌"
                 type="password"
                 value={token}
-                autoComplete="current-password"
-                onChange={(e) => setToken(e.target.value)}
-                fullWidth
                 autoFocus
+                fullWidth
+                onChange={(e) => setToken(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') login() }}
+                InputProps={{ startAdornment: <VpnKeyIcon color="action" sx={{ mr: 1 }} /> }}
               />
-              <Button type="submit" variant="contained" size="large" disabled={busy || !token.trim()} startIcon={<VpnKeyIcon />}>
-                进入后台
+              <Button variant="contained" size="large" disabled={!token.trim() || busy} onClick={login} sx={{ borderRadius: 3, fontWeight: 700 }}>
+                {busy ? '验证中…' : '进入后台'}
               </Button>
-              <Alert severity="info" variant="outlined">
-                会话仅保存在服务器内存中，12 小时过期；令牌不会被写入浏览器存储。
-              </Alert>
             </Stack>
           </CardContent>
         </Card>
@@ -351,276 +636,77 @@ export default function Sliverwhale() {
   }
 
   return (
-    <Stack spacing={2.5} sx={{ maxWidth: 1080, mx: 'auto' }}>
-      <SectionTitle
-        action={
-          <Stack direction="row" spacing={1} alignItems="center">
-            <Chip size="small" color={enabledCount ? 'primary' : 'default'} label={`${enabledCount}/${blocks.length} 已启用`} />
-            <Button variant="outlined" color="inherit" startIcon={<LogoutIcon />} onClick={() => void logout()} disabled={busy}>
-              退出
-            </Button>
-          </Stack>
-        }
-      >
-        <SecurityIcon sx={{ color: 'primary.main' }} /> 内容运营
+    <Box>
+      <Stack direction="row" alignItems="center" spacing={1.5} sx={{ mb: 2.5 }}>
+        <DashboardOutlinedIcon color="primary" sx={{ fontSize: 32 }} />
+        <Box sx={{ flex: 1 }}>
+          <Typography variant="h5" sx={{ fontWeight: 800, letterSpacing: '-0.02em' }}>内容运营</Typography>
+          <Typography variant="body2" color="text.secondary">公告、关于与更新日志立即生效；仪表盘只读且低开销。</Typography>
+        </Box>
+        <Button variant="outlined" startIcon={<LogoutIcon />} onClick={logout} disabled={busy} sx={{ borderRadius: 999 }}>退出</Button>
+      </Stack>
+
+      {statsEnabled ? <Dashboard stats={stats} /> : (
+        <Alert severity="info" variant="outlined" sx={{ mb: 3 }}>仪表盘统计当前未启用。生产默认关闭，只有配置 JM_AURA_DASHBOARD 后才会收集低开销聚合数据。</Alert>
+      )}
+
+      <SectionTitle>
+        <ArticleOutlinedIcon sx={{ color: 'primary.main' }} /> 内容板块
       </SectionTitle>
-      <Typography variant="body2" color="text.secondary" sx={{ mt: -1 }}>
-        管理公告、关于页正文、官语及未来扩展板块。公开接口只返回已启用内容；所有写操作都经过独立会话与 CSRF 校验。
-      </Typography>
-
-      {statsEnabled && <Dashboard stats={stats} />}
-
-      <Card sx={{ borderRadius: 3 }}>
-        <CardContent>
-          <SectionTitle>
-            <AddCircleOutlineIcon /> 新增板块
-          </SectionTitle>
-          <Stack direction={{ xs: 'column', md: 'row' }} spacing={1.5} alignItems={{ md: 'flex-end' }}>
-            <TextField
-              label="Key"
-              size="small"
-              value={newKey}
-              onChange={(e) => setNewKey(e.target.value)}
-              placeholder="notice_bar"
-              helperText="2-32 位英文、数字、_ 或 -"
-              sx={{ flex: 1 }}
-            />
-            <TextField
-              label="标题"
-              size="small"
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              placeholder="新板块"
-              sx={{ flex: 1 }}
-            />
-            <Button variant="contained" onClick={() => void createBlock()} disabled={busy || !newKey.trim() || !newTitle.trim()}>
-              创建
-            </Button>
-          </Stack>
-        </CardContent>
-      </Card>
-
-      {blocks.map((base) => {
-        const b = drafts[base.key] || base
-        const protectedKey = PROTECTED_KEYS.has(b.key)
-        return (
-          <Card key={b.key} sx={{ borderRadius: 3 }}>
-            <CardContent>
-              <Stack spacing={2}>
-                <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" spacing={1.5}>
-                  <Box>
-                    <Typography variant="h6" sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                      {blockIcon(b.key)} {b.title || b.key}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {b.key} · 更新于 {fmtTime(b.updated_at)} · {b.content.length} 字
-                    </Typography>
-                  </Box>
-                  <Chip size="small" color={b.enabled ? 'success' : 'default'} label={b.enabled ? '已启用' : '已停用'} />
-                </Stack>
-                <Divider />
-                <TextField label="标题" size="small" value={b.title} onChange={(e) => updateDraft(b.key, { title: e.target.value })} />
-                <TextField
-                  label="内容"
-                  value={b.content}
-                  onChange={(e) => updateDraft(b.key, { content: e.target.value })}
-                  multiline
-                  minRows={7}
-                  maxRows={18}
-                  fullWidth
-                  helperText="支持自写 Markdown 与少量白名单 HTML；脚本、事件和危险 URL 会在前端渲染时被剥离。"
-                />
-                {b.format === 'markdown' && b.content.trim() && (
-                  <Paper variant="outlined" sx={{ p: 2, borderRadius: 2, bgcolor: 'aura.surfaceContainerLow' }}>
-                    <Typography variant="caption" color="text.secondary">安全渲染预览</Typography>
-                    <Box sx={{ mt: 1, '& img': { maxWidth: '100%' }, '& p': { lineHeight: 1.8 } }}>
-                      <SafeMarkdown content={b.content} />
-                    </Box>
-                  </Paper>
-                )}
-                <Stack direction={{ xs: 'column', md: 'row' }} spacing={1.5} alignItems={{ md: 'center' }}>
-                  <TextField
-                    select
-                    label="格式"
-                    size="small"
-                    value={b.format}
-                    onChange={(e) => updateDraft(b.key, { format: e.target.value as ContentBlock['format'] })}
-                    sx={{ minWidth: 190 }}
-                  >
-                    <MenuItem value="markdown">Markdown / 白名单 HTML</MenuItem>
-                    <MenuItem value="text">纯文本</MenuItem>
-                  </TextField>
-                  <TextField
-                    label="排序"
-                    type="number"
-                    size="small"
-                    value={b.sort}
-                    onChange={(e) => updateDraft(b.key, { sort: Number(e.target.value) })}
-                    sx={{ width: 130 }}
-                  />
-                  <FormControlLabel
-                    control={<Switch checked={b.enabled} onChange={(e) => updateDraft(b.key, { enabled: e.target.checked })} />}
-                    label="公开启用"
-                  />
-                  <Box sx={{ flexGrow: 1 }} />
-                  <Button
-                    color="error"
-                    variant="outlined"
-                    startIcon={<DeleteOutlineIcon />}
-                    disabled={busy || protectedKey}
-                    onClick={() => void removeBlock(b.key)}
-                  >
-                    删除
-                  </Button>
-                  <Button variant="contained" startIcon={<SaveOutlinedIcon />} disabled={busy} onClick={() => void save(b.key)}>
-                    保存
-                  </Button>
-                </Stack>
-                {protectedKey && (
-                  <Typography variant="caption" color="text.secondary">
-                    内置板块不能删除；不想展示时请关闭「公开启用」。
-                  </Typography>
-                )}
-              </Stack>
-            </CardContent>
-          </Card>
-        )
-      })}
-    </Stack>
-  )
-}
-
-function MetricCard({ icon, label, value, hint }: { icon: ReactNode; label: string; value: string; hint: string }) {
-  return (
-    <Card sx={{ borderRadius: 3, height: '100%' }}>
-      <CardContent sx={{ p: 2 }}>
-        <Stack direction="row" spacing={1.25} alignItems="center">
-          <Box sx={{ display: 'grid', placeItems: 'center', width: 42, height: 42, borderRadius: 2, bgcolor: 'aura.secondaryContainer', color: 'aura.onSecondaryContainer', flexShrink: 0 }}>
-            {icon}
-          </Box>
-          <Box sx={{ minWidth: 0 }}>
-            <Typography variant="caption" color="text.secondary">{label}</Typography>
-            <Typography variant="h6" fontWeight={800} noWrap>{value}</Typography>
-            <Typography variant="caption" color="text.secondary" noWrap>{hint}</Typography>
-          </Box>
-        </Stack>
-      </CardContent>
-    </Card>
-  )
-}
-
-function Dashboard({ stats }: { stats: StatsSnapshot | null }) {
-  if (!stats) {
-    return (
-      <Card sx={{ borderRadius: 3 }}>
-        <CardContent>
-          <SectionTitle><DashboardOutlinedIcon /> 仪表盘</SectionTitle>
-          <Typography variant="body2" color="text.secondary">正在加载低开销运行统计…</Typography>
-          <LinearProgress sx={{ mt: 2, borderRadius: 1 }} />
-        </CardContent>
-      </Card>
-    )
-  }
-  const online = stats.online || {}
-  const req = stats.requests || {}
-  const proc = stats.process || {}
-  const cache = stats.cache || {}
-  const images = cache.images || {}
-  const packedHit = hitRate(cache.packed_responses)
-  const upstreamHit = hitRate({ hits: cache.upstream_api?.hits, misses: cache.upstream_api?.upstream_misses })
-  const rawImgHit = hitRate({ hits: images.raw_hits, misses: images.raw_misses })
-  const outImgHit = hitRate({ hits: images.processed_hits, misses: images.processed_misses })
-  const works = stats.top_works || []
-  const maxWork = Math.max(1, ...works.slice(0, 8).map((x) => x.total_24h || 0))
-  const groups = (req.groups || []).slice(0, 6)
-  const searches = stats.top_searches || []
-
-  return (
-    <Card sx={{ borderRadius: 3 }}>
-      <CardContent>
-        <Stack spacing={2}>
-          <SectionTitle action={<Typography variant="caption" color="text.secondary">更新于 {fmtTime(stats.generated_at)}</Typography>}>
-            <DashboardOutlinedIcon /> 仪表盘
-          </SectionTitle>
-          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)', lg: 'repeat(4, 1fr)' }, gap: 1.5 }}>
-            <MetricCard icon={<PeopleOutlineIcon />} label="活跃会话" value={fmtNum(online.active_2m)} hint={`5分钟 ${fmtNum(online.active_5m)} · 30分钟 ${fmtNum(online.active_30m)}`} />
-            <MetricCard icon={<SpeedOutlinedIcon />} label="请求速度" value={`${fmtNum(req.rps_10s, 1)}/s`} hint={`60秒均值 ${fmtNum(req.rps_60s, 1)}/s · p95 ${fmtNum(req.p95_ms)}ms`} />
-            <MetricCard icon={<MemoryOutlinedIcon />} label="进程资源" value={fmtBytes(proc.rss_bytes)} hint={`CPU ${fmtNum(proc.cpu_percent, 1)}% · 下载任务 ${fmtNum(proc.downloads)}`} />
-            <MetricCard icon={<VisibilityOutlinedIcon />} label="账号构成" value={fmtNum(online.logged_accounts_30m)} hint={`登录会话 ${fmtNum(online.logged_sessions_30m)} · 游客 ${fmtNum(online.guest_sessions_30m)}`} />
-          </Box>
-
-          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1.3fr 1fr' }, gap: 1.5 }}>
-            <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
-              <Typography variant="subtitle1" fontWeight={700} sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-                <TrendingUpOutlinedIcon color="primary" /> 24小时热门作品
-              </Typography>
-              {works.length === 0 ? (
-                <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>还没有聚合数据；统计从现在开始累积。</Typography>
-              ) : (
-                <Stack spacing={1.25} sx={{ mt: 1.5 }}>
-                  {works.slice(0, 8).map((w) => (
-                    <Box key={w.key}>
-                      <Stack direction="row" spacing={1} alignItems="baseline" justifyContent="space-between">
-                        <Typography variant="body2" fontWeight={600} noWrap sx={{ maxWidth: '78%' }}>
-                          {w.title || w.id} <Typography component="span" variant="caption" color="text.secondary">{w.source} #{w.id}</Typography>
-                        </Typography>
-                        <Typography variant="body2" fontWeight={800}>{fmtNum(w.total_24h)}</Typography>
-                      </Stack>
-                      <LinearProgress variant="determinate" value={((w.total_24h || 0) * 100) / maxWork} sx={{ height: 6, borderRadius: 3, mt: 0.5 }} />
-                      <Typography variant="caption" color="text.secondary">
-                        详情 {fmtNum(w.detail_24h)} · 阅读 {fmtNum(w.read_24h)} · 下载 {fmtNum(w.download_24h)} · 累计 {fmtNum((w.detail_total || 0) + (w.read_total || 0) + (w.download_total || 0))}
-                      </Typography>
-                    </Box>
-                  ))}
-                </Stack>
-              )}
-            </Paper>
-
-            <Stack spacing={1.5}>
-              <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
-                <Typography variant="subtitle1" fontWeight={700} sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-                  <DownloadOutlinedIcon color="primary" /> 缓存与请求健康
-                </Typography>
-                <Stack spacing={1} sx={{ mt: 1 }}>
-                  {[
-                    ['预压缩响应', packedHit, fmtBytes(cache.packed_responses?.bytes)],
-                    ['上游 API', upstreamHit, fmtBytes(cache.upstream_api?.bytes)],
-                    ['原图缓存', rawImgHit, fmtBytes(images.raw_bytes)],
-                    ['处理后图片', outImgHit, fmtBytes(images.processed_bytes)],
-                  ].map(([label, rate, size]) => (
-                    <Box key={String(label)}>
-                      <Stack direction="row" justifyContent="space-between"><Typography variant="caption">{label}</Typography><Typography variant="caption">{fmtNum(Number(rate), 1)}% · {size}</Typography></Stack>
-                      <LinearProgress variant="determinate" value={Number(rate) || 0} sx={{ height: 5, borderRadius: 3 }} />
-                    </Box>
-                  ))}
-                  <Typography variant="caption" color="text.secondary">
-                    总请求 {fmtNum(req.total)} · 5xx {fmtNum(req.errors)} · 平均 {fmtNum(req.avg_ms)}ms
-                  </Typography>
-                </Stack>
-              </Paper>
-
-              <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
-                <Typography variant="subtitle1" fontWeight={700} sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-                  <SearchOutlinedIcon color="primary" /> 热门搜索与入口
-                </Typography>
-                <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
-                  {searches.slice(0, 8).map((x) => <Chip key={x.key} size="small" label={`${(x.key || '').replace(/^[^:]+:/, '')} ×${fmtNum(x.count)}`} />)}
-                  {searches.length === 0 && <Typography variant="caption" color="text.secondary">暂无搜索统计</Typography>}
-                </Stack>
-                <Divider sx={{ my: 1.25 }} />
-                <Stack spacing={0.5}>
-                  {groups.map((g) => (
-                    <Stack key={g.group} direction="row" justifyContent="space-between">
-                      <Typography variant="caption" color="text.secondary">{g.group}</Typography>
-                      <Typography variant="caption">{fmtNum(g.requests)} 次 · {fmtNum(g.avg_ms)}ms</Typography>
+      <Stack spacing={2.5}>
+        {blocks.map((b) => {
+          const d = drafts[b.key] || b
+          const dirty = JSON.stringify({ ...d, updated_at: 0 }) !== JSON.stringify({ ...b, updated_at: 0 })
+          return (
+            <Card key={b.key} sx={{ borderRadius: 4 }}>
+              <CardContent sx={{ p: { xs: 2, md: 2.5 } }}>
+                <Stack direction={{ xs: 'column', md: 'row' }} spacing={2}>
+                  <Box sx={{ width: { md: 260 }, flexShrink: 0 }}>
+                    <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+                      {blockIcon(b.key)}
+                      <Typography variant="h6" sx={{ fontWeight: 700 }}>{b.title || b.key}</Typography>
+                      {dirty && <Chip size="small" color="warning" label="未保存" />}
                     </Stack>
-                  ))}
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>
+                      key: {b.key} · 更新于 {fmtTime(b.updated_at)}
+                    </Typography>
+                    <FormControlLabel
+                      control={<Switch checked={!!d.enabled} onChange={(e) => updateDraft(b.key, { enabled: e.target.checked })} />}
+                      label="启用"
+                    />
+                  </Box>
+                  <Box sx={{ flex: 1, minWidth: 0 }}>
+                    <TextField
+                      label="标题"
+                      value={d.title || ''}
+                      fullWidth
+                      size="small"
+                      inputProps={{ maxLength: 80 }}
+                      onChange={(e) => updateDraft(b.key, { title: e.target.value })}
+                      sx={{ mb: 1.5 }}
+                    />
+                    <TextField
+                      label="内容（支持安全 Markdown）"
+                      value={d.content || ''}
+                      fullWidth
+                      multiline
+                      minRows={b.key === 'announcement' ? 5 : 9}
+                      maxRows={18}
+                      onChange={(e) => updateDraft(b.key, { content: e.target.value })}
+                    />
+                    <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1.5 }}>
+                      <Button variant="contained" startIcon={<SaveOutlinedIcon />} disabled={busy || !dirty} onClick={() => save(b.key)} sx={{ borderRadius: 999 }}>
+                        保存
+                      </Button>
+                      <Typography variant="caption" color="text.secondary">固定内置板块，只能启停和编辑，不能删除。</Typography>
+                    </Stack>
+                  </Box>
                 </Stack>
-              </Paper>
-            </Stack>
-          </Box>
-        </Stack>
-      </CardContent>
-    </Card>
+              </CardContent>
+            </Card>
+          )
+        })}
+      </Stack>
+    </Box>
   )
 }
