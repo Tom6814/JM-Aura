@@ -17,9 +17,9 @@ interface ChangelogBlock {
 }
 
 export default function Updates() {
-  const block = useAsync<ChangelogBlock | null>(async () => {
+  const block = useAsync<ChangelogBlock | null>(async (signal) => {
     try {
-      return await api.get<ChangelogBlock>('/api/content/changelog')
+      return await api.get<ChangelogBlock>('/api/content/changelog', { signal })
     } catch {
       return null
     }

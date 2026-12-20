@@ -78,14 +78,14 @@ export default function NovelReader() {
   }, [params])
 
   const chapter = useAsync(
-    () => api.get<NovelChapterDetail>(`/api/v2/jm/novel_chapter/${encodeURIComponent(chapterId)}?lang=${lang}`),
+    (signal) => api.get<NovelChapterDetail>(`/api/v2/jm/novel_chapter/${encodeURIComponent(chapterId)}?lang=${lang}`, { signal }),
     [chapterId, lang],
   )
 
-  const novel = useAsync(async () => {
+  const novel = useAsync(async (signal) => {
     if (!nid) return null
     try {
-      return await api.get<NovelDetail>(`/api/v2/jm/novel/${encodeURIComponent(nid)}`)
+      return await api.get<NovelDetail>(`/api/v2/jm/novel/${encodeURIComponent(nid)}`, { signal })
     } catch {
       return null
     }

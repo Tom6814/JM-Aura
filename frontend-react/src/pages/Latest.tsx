@@ -12,8 +12,8 @@ export default function Latest() {
   const [params, setParams] = useSearchParams()
   const page = Math.max(1, Number(params.get('page') ?? '1') || 1)
 
-  const state = useAsync(async () => {
-    const data = await api.get<unknown>(`/api/latest${api.qs({ page })}`)
+  const state = useAsync(async (signal) => {
+    const data = await api.get<unknown>(`/api/latest${api.qs({ page })}`, { signal })
     return rawListToSummaries(data)
   }, [page])
 

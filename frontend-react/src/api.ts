@@ -37,16 +37,19 @@ interface CacheEntry {
 const GET_CACHE = new Map<string, CacheEntry>()
 const INFLIGHT_GET = new Map<string, Promise<unknown>>()
 const MAX_CACHE_ENTRIES = 64
+let cacheVersion = 0
 
 function getCacheTtlMs(path: string): number {
   const base = path.split('?')[0]
   if (base === '/api/content' || base === '/api/promote') return 60_000
-  if (/^\/api\/v2\/[^/]+\/(capabilities|categories|rankings|leaderboard)/.test(base)) return 60_000
-  if (/^\/api\/v2\/[^/]+\/(latest|comic\/[^/]+)$/.test(base)) return 15_000
+  if (/^\/api\/v2\/[^/]+\/(capabilities|categories|rankings|leaderboard)$/.test(base)) return 60_000
+  if (base === '/api/latest') return 15_000
   return 0
 }
 
 export function clearApiCache() {
+  cacheVersion++
+  INFLIGHT_GET.clear()
   GET_CACHE.clear()
 }
 
@@ -59,9 +62,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   path = apiSourcePath(path)
   init = withHistorySource(path, init)
   const method = (init.method || 'GET').toUpperCase()
-  if (method !== 'GET') {
-    GET_CACHE.clear()
-  }
+  if (init.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  if (method !== 'GET') clearApiCache()
+  const version = cacheVersion
   const ttl = method === 'GET' ? getCacheTtlMs(path) : 0
   if (ttl > 0) {
     const cached = GET_CACHE.get(path)
@@ -83,11 +86,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       }
       throw new ApiError(-1, '网络错误：无法连接服务器')
     }
+    if (res.status === 401) clearApiCache()
     let body: EnvelopeBody = {}
     try {
       body = (await res.json()) as EnvelopeBody
-    } catch {
-      /* 空响应体或非 JSON */
+    } catch (e) {
+      if (init.signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e
+      if (res.ok && res.status !== 204) throw new ApiError(-1, '服务器响应格式错误', res.status)
     }
     if (body.detail !== undefined || (!res.ok && body.st === undefined)) {
       const detail =
@@ -104,7 +109,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     // 信封端点返回 data；legacy 裸响应（如 /api/config，st 内嵌且无 data 键）返回整个响应体。
     const result = (body.data !== undefined ? body.data : body) as T
-    if (ttl > 0) {
+    if (ttl > 0 && version === cacheVersion && !init.signal?.aborted) {
       if (GET_CACHE.size >= MAX_CACHE_ENTRIES) {
         const firstKey = GET_CACHE.keys().next().value
         if (firstKey !== undefined) GET_CACHE.delete(firstKey)
@@ -115,12 +120,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (ttl > 0 && !init.signal) {
     const p = run().finally(() => {
-      INFLIGHT_GET.delete(path)
+      if (INFLIGHT_GET.get(path) === p) INFLIGHT_GET.delete(path)
     })
     INFLIGHT_GET.set(path, p)
     return p
   }
-  return run()
+  try {
+    return await run()
+  } finally {
+    if (method !== 'GET') clearApiCache()
+  }
 }
 
 function jsonInit(method: string, body?: unknown): RequestInit {

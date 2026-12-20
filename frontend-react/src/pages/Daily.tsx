@@ -10,7 +10,7 @@ import { ComicGrid, CenterLoading, EmptyState, ErrorState, useAsync } from '../c
 import type { ComicSummary } from '../types'
 
 export default function Daily() {
-  const list = useAsync(() => api.get<ComicSummary[]>('/api/v2/jm/daily'), [])
+  const list = useAsync((signal) => api.get<ComicSummary[]>('/api/v2/jm/daily', { signal }), [])
 
   return (
     <Box>

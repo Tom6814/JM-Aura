@@ -315,12 +315,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = state::Store::with_dir(dir.clone());
         let stats = stats::Stats::new(&store);
+        let mut dl = download::Dl::new();
+        dl.dir = Arc::new(dir.join("downloads"));
+        std::fs::create_dir_all(dl.dir.as_ref()).unwrap();
         let st = AppState {
             store,
             jm: jm::Jm::new(),
             bika: bika::Bika::new(),
             img: img::Img::new(),
-            dl: download::Dl::new(),
+            dl,
             online: Arc::new(dashmap::DashMap::new()),
             stats,
         };
@@ -346,7 +349,12 @@ mod tests {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(!img::is_public_ip(ip), "expected blocked: {blocked}");
         }
-        for allowed in ["1.1.1.1", "8.8.8.8", "104.16.132.229", "2606:4700:4700::1111"] {
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "104.16.132.229",
+            "2606:4700:4700::1111",
+        ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(img::is_public_ip(ip), "expected allowed: {allowed}");
         }
@@ -368,7 +376,9 @@ mod tests {
                 "expected url rejected: {bad}"
             );
         }
-        assert!(img::validate_public_url("https://1.1.1.1/cover.jpg").await.is_ok());
+        assert!(img::validate_public_url("https://1.1.1.1/cover.jpg")
+            .await
+            .is_ok());
 
         let (st, dir) = test_state();
         let app = build_app(st);
@@ -395,10 +405,14 @@ mod tests {
     #[test]
     fn chapter_domain_allowlist() {
         assert!(api::is_allowed_jm_image_domain("cdn-msp.jmapiproxy1.cc"));
-        assert!(api::is_allowed_jm_image_domain("cdn-msp3.jmapinodeudzn.net"));
+        assert!(api::is_allowed_jm_image_domain(
+            "cdn-msp3.jmapinodeudzn.net"
+        ));
         assert!(!api::is_allowed_jm_image_domain("cdn.evil.com"));
         assert!(!api::is_allowed_jm_image_domain("cdn-msp.evil.com"));
-        assert!(!api::is_allowed_jm_image_domain("cdn-msp.jmapiproxy1.cc/foo"));
+        assert!(!api::is_allowed_jm_image_domain(
+            "cdn-msp.jmapiproxy1.cc/foo"
+        ));
         assert!(!api::is_allowed_jm_image_domain("127.0.0.1"));
     }
 
@@ -444,7 +458,10 @@ mod tests {
             .get(header::CONTENT_SECURITY_POLICY)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        assert!(!csp.contains("form-action"), "CSP should not contain form-action");
+        assert!(
+            !csp.contains("form-action"),
+            "CSP should not contain form-action"
+        );
 
         // Cookieless static/image requests must not pollute st.online or emit Set-Cookie
         let before = st.online.len();
@@ -487,6 +504,10 @@ mod tests {
         // Create session -> O(1) lookup -> authenticated cache_cleanup clamps keep_days to >=1 for non-admin
         let sid = state::create_session(&st.store, "alice");
         assert_eq!(state::session_user(&st.store, &sid), "alice");
+        assert_eq!(
+            state::session_user(&state::Store::with_dir(dir.clone()), &sid),
+            "alice"
+        );
 
         let resp = app
             .clone()
@@ -505,11 +526,18 @@ mod tests {
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v.pointer("/data/keep_days").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(
+            v.pointer("/data/keep_days").and_then(|x| x.as_i64()),
+            Some(1)
+        );
 
         // Delete session -> immediately invalidated
         state::delete_session(&st.store, &sid);
         assert_eq!(state::session_user(&st.store, &sid), "");
+        assert_eq!(
+            state::session_user(&state::Store::with_dir(dir.clone()), &sid),
+            ""
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -519,6 +547,33 @@ mod tests {
         assert!(cd.contains("filename=\""));
         assert!(cd.contains("filename*=UTF-8''"));
         assert!(axum::http::HeaderValue::from_str(&cd).is_ok());
+    }
+
+    #[tokio::test]
+    async fn image_transform_coalesces_and_retries_after_failure() {
+        let img = img::Img::new();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let src = bytes::Bytes::new();
+        let results = futures::future::join_all((0..100).map(|_| {
+            let runs = runs.clone();
+            img.transform("shared".into(), &src, move |_| {
+                runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok((vec![1], "image/jpeg".into()))
+            })
+        }))
+        .await;
+        assert!(results
+            .iter()
+            .all(|r| r.as_ref().unwrap().0.as_ref() == [1]));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(img
+            .transform("retry".into(), &src, |_| Err("failed".into()))
+            .await
+            .is_err());
+        assert!(img
+            .transform("retry".into(), &src, |_| Ok((vec![2], "image/png".into())))
+            .await
+            .is_ok());
     }
 
     #[test]

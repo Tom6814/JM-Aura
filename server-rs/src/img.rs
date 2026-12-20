@@ -3,7 +3,7 @@ use bytes::Bytes;
 use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use moka::future::Cache;
-use reqwest::{header, redirect, Client};
+use reqwest::{dns, header, redirect, Client};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
@@ -41,6 +41,7 @@ fn is_public_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
     // 0.0.0.0/8 (this network), 100.64.0.0/10 (CGNAT), 198.18.0.0/15 (benchmark), 240.0.0.0/4 (reserved)
     if o[0] == 0
+        || (o[0] == 192 && ((o[1] == 0 && o[2] == 0) || (o[1] == 88 && o[2] == 99)))
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         || o[0] >= 240
@@ -58,11 +59,11 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
         return false;
     }
     let s = v6.segments();
-    // fc00::/7 (Unique Local), fe80::/10 (Link-Local), fec0::/10 (Site-Local), 2001:db8::/32 (Documentation)
-    if (s[0] & 0xfe00) == 0xfc00
-        || (s[0] & 0xffc0) == 0xfe80
-        || (s[0] & 0xffc0) == 0xfec0
-        || (s[0] == 0x2001 && s[1] == 0x0db8)
+    // Global unicast, excluding special allocations, 6to4 and documentation.
+    if (s[0] & 0xe000) != 0x2000
+        || s[0] == 0x2002
+        || (s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0x0db8))
+        || (s[0] == 0x3fff && s[1] < 0x1000)
     {
         return false;
     }
@@ -81,6 +82,11 @@ fn is_forbidden_hostname(host: &str) -> bool {
 
 pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
     let u = url::Url::parse(raw_url).map_err(|_| "invalid url".to_string())?;
+    validate_target(&u)?;
+    Ok(u)
+}
+
+fn validate_target(u: &url::Url) -> Result<(), String> {
     match u.scheme() {
         "http" | "https" => {}
         _ => return Err("invalid url scheme".into()),
@@ -97,23 +103,22 @@ pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
         if !is_public_ip(ip) {
             return Err("private ip not allowed".into());
         }
-        return Ok(u);
     }
-    let port = u.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| "dns lookup failed".to_string())?;
-    let mut resolved_any = false;
-    for sa in addrs {
-        resolved_any = true;
-        if !is_public_ip(sa.ip()) {
-            return Err("private ip not allowed".into());
-        }
+    Ok(())
+}
+
+// Validate exactly the addresses the connector will use, including after redirects.
+struct PublicDns;
+impl dns::Resolve for PublicDns {
+    fn resolve(&self, name: dns::Name) -> dns::Resolving {
+        Box::pin(async move {
+            let addrs: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+                return Err("no public image address".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as dns::Addrs)
+        })
     }
-    if !resolved_any {
-        return Err("dns lookup returned no addresses".into());
-    }
-    Ok(u)
 }
 
 fn safe_redirect_policy() -> redirect::Policy {
@@ -122,21 +127,8 @@ fn safe_redirect_policy() -> redirect::Policy {
             return attempt.error("too many redirects");
         }
         let u = attempt.url();
-        if u.scheme() != "http" && u.scheme() != "https" {
-            return attempt.error("blocked redirect scheme");
-        }
-        if let Some(host) = u.host_str() {
-            if is_forbidden_hostname(host) {
-                return attempt.error("blocked redirect host");
-            }
-            let h = host.trim_start_matches('[').trim_end_matches(']');
-            if let Ok(ip) = h.parse::<IpAddr>() {
-                if !is_public_ip(ip) {
-                    return attempt.error("blocked redirect to private ip");
-                }
-            }
-        } else {
-            return attempt.error("blocked redirect without host");
+        if validate_target(u).is_err() {
+            return attempt.error("blocked image redirect");
         }
         attempt.follow()
     })
@@ -148,7 +140,6 @@ pub struct Img {
 }
 struct Inner {
     verify: Client,
-    noverify: Client,
     raw: Cache<String, Arc<(Bytes, String)>>,
     out: Cache<String, Arc<(Bytes, String)>>,
     fetch_sem: Arc<tokio::sync::Semaphore>,
@@ -162,24 +153,22 @@ impl Img {
             .unwrap_or(256)
             * 1024
             * 1024;
-        let mk = |bad: bool| {
-            Client::builder()
-                .pool_max_idle_per_host(64)
-                .pool_idle_timeout(Duration::from_secs(90))
-                .tcp_keepalive(Duration::from_secs(30))
-                .timeout(Duration::from_secs(15))
-                .redirect(safe_redirect_policy())
-                .danger_accept_invalid_certs(bad)
-                .build()
-                .unwrap()
-        };
+        let verify = Client::builder()
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .timeout(Duration::from_secs(15))
+            .redirect(safe_redirect_policy())
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicDns))
+            .build()
+            .unwrap();
         let weigh = |_: &String, v: &Arc<(Bytes, String)>| -> u32 {
             (v.0.len() + 64).min(u32::MAX as usize) as u32
         };
         Img {
             inner: Arc::new(Inner {
-                verify: mk(false),
-                noverify: mk(true),
+                verify,
                 raw: Cache::builder().max_capacity(cap).weigher(weigh).build(),
                 out: Cache::builder()
                     .max_capacity(cap / 3)
@@ -189,28 +178,23 @@ impl Img {
                     std::env::var("JM_IMAGE_FETCH_CONCURRENCY")
                         .ok()
                         .and_then(|x| x.parse().ok())
-                        .unwrap_or(16),
+                        .unwrap_or(16)
+                        .clamp(1, 64),
                 )),
                 transform_sem: Arc::new(tokio::sync::Semaphore::new(
                     std::env::var("JM_IMAGE_TRANSFORM_CONCURRENCY")
                         .ok()
                         .and_then(|x| x.parse().ok())
-                        .unwrap_or(2),
+                        .unwrap_or(2)
+                        .clamp(1, 8),
                 )),
             }),
         }
     }
     pub async fn fetch(&self, url: &str) -> Result<Arc<(Bytes, String)>, String> {
-        self.fetch_inner(url, true).await
+        self.fetch_strict_tls(url).await
     }
     pub async fn fetch_strict_tls(&self, url: &str) -> Result<Arc<(Bytes, String)>, String> {
-        self.fetch_inner(url, false).await
-    }
-    async fn fetch_inner(
-        &self,
-        url: &str,
-        allow_insecure_fallback: bool,
-    ) -> Result<Arc<(Bytes, String)>, String> {
         if let Some(v) = self.inner.raw.get(url).await {
             IMG_RAW_HIT.fetch_add(1, Ordering::Relaxed);
             return Ok(v);
@@ -222,37 +206,21 @@ impl Img {
             .raw
             .try_get_with(key, async move {
                 IMG_RAW_MISS.fetch_add(1, Ordering::Relaxed);
-                let host = url::Url::parse(&url_owned)
-                    .ok()
-                    .and_then(|u| u.host_str().map(|x| x.to_string()))
-                    .unwrap_or_default();
-                let referer = if host.is_empty() {
-                    "https://jmcomic.me/".into()
-                } else {
-                    format!("https://{host}/")
-                };
+                let target = validate_public_url(&url_owned).await?;
+                let referer = format!("https://{}/", target.host_str().unwrap_or_default());
                 let _permit = inner
                     .fetch_sem
                     .clone()
                     .acquire_owned()
                     .await
                     .map_err(|e| e.to_string())?;
-                let send = |c: &Client| {
-                    c.get(&url_owned)
+                let mut resp = inner.verify.get(target)
                         .header(header::REFERER, &referer)
                         .header(
                             header::USER_AGENT,
                             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
                         )
-                        .send()
-                };
-                let mut resp = match send(&inner.verify).await {
-                    Ok(r) => r,
-                    Err(e) if allow_insecure_fallback => {
-                        send(&inner.noverify).await.map_err(|_| e.to_string())?
-                    }
-                    Err(e) => return Err(e.to_string()),
-                };
+                        .send().await.map_err(|e| e.without_url().to_string())?;
                 if !resp.status().is_success() {
                     return Err(format!("HTTP {}", resp.status()));
                 }
@@ -261,16 +229,6 @@ impl Img {
                         return Err("image too large".into());
                     }
                 }
-                let ct = resp
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|x| x.to_str().ok())
-                    .unwrap_or("image/jpeg")
-                    .split(';')
-                    .next()
-                    .unwrap_or("image/jpeg")
-                    .trim()
-                    .to_string();
                 let hint = resp
                     .content_length()
                     .map(|n| (n as usize).min(2 * 1024 * 1024))
@@ -282,6 +240,8 @@ impl Img {
                     }
                     buf.extend_from_slice(&chunk);
                 }
+                let format = image::guess_format(&buf).map_err(|_| "invalid image".to_string())?;
+                let ct = format.to_mime_type().to_string();
                 Ok::<Arc<(Bytes, String)>, String>(Arc::new((Bytes::from(buf), ct)))
             })
             .await

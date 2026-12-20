@@ -16,7 +16,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
 pub const USER_AGENT:&str="Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36";
 pub const API_DOMAINS: &[&str] = &[
@@ -48,7 +48,7 @@ pub struct Jm {
 struct JmInner {
     http: Client,
     cache: Cache<String, Arc<CacheEntry>>,
-    flights: DashMap<String, Arc<Mutex<()>>>,
+    flights: DashMap<String, Arc<Flight>>,
     swr_inflight: DashSet<String>,
     stats: DashMap<String, (u64, u32)>,
     api_domains: RwLock<Vec<String>>,
@@ -59,10 +59,13 @@ impl Drop for SwrGuard {
         self.0.swr_inflight.remove(&self.1);
     }
 }
-struct FlightGuard(Arc<JmInner>, String);
+type Flight = OnceCell<Result<Bytes, String>>;
+struct FlightGuard(Arc<JmInner>, String, Arc<Flight>);
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        self.0.flights.remove(&self.1);
+        self.0.flights.remove_if(&self.1, |_, cell| {
+            Arc::ptr_eq(cell, &self.2) && (cell.initialized() || Arc::strong_count(cell) == 2)
+        });
     }
 }
 #[derive(Clone)]
@@ -502,23 +505,27 @@ impl Jm {
                 .fill(&key, method, path, query, form, cookies, 0, 0)
                 .await;
         }
-        let lock = self
-            .inner
-            .flights
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        let _g = lock.lock().await;
-        let _flight_guard = FlightGuard(self.inner.clone(), key.clone());
-        if let Some(e) = self.inner.cache.get(&key).await {
-            if e.fresh_until > ts() {
-                JM_COALESCED.fetch_add(1, Ordering::Relaxed);
-                return Ok(e.data.clone());
-            }
+        let cell = self.inner.flights.entry(key.clone()).or_default().clone();
+        let guard = FlightGuard(self.inner.clone(), key.clone(), cell);
+        let mut fetched = false;
+        let result = guard
+            .2
+            .get_or_init(|| async {
+                if let Some(e) = self.inner.cache.get(&key).await {
+                    if e.fresh_until > ts() {
+                        return Ok(e.data.clone());
+                    }
+                }
+                fetched = true;
+                JM_MISS.fetch_add(1, Ordering::Relaxed);
+                self.fill(&key, method, path, query, form, cookies, fresh, stale)
+                    .await
+            })
+            .await;
+        if !fetched {
+            JM_COALESCED.fetch_add(1, Ordering::Relaxed);
         }
-        JM_MISS.fetch_add(1, Ordering::Relaxed);
-        self.fill(&key, method, path, query, form, cookies, fresh, stale)
-            .await
+        result.clone()
     }
     async fn fill(
         &self,

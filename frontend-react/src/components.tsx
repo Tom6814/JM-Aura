@@ -22,7 +22,7 @@ import { api, imgUrl } from './api'
 import type { ComicSummary, NovelSummary } from './types'
 
 /** 异步数据加载 Hook：自动执行、可重载、卸载安全并支持 AbortController 取消。 */
-export function useAsync<T>(loader: (signal: AbortSignal) => Promise<T>, deps: unknown[] = []): {
+export function useAsync<T>(loader: (signal?: AbortSignal) => Promise<T>, deps: unknown[] = []): {
   loading: boolean
   error: string | null
   data: T | null
@@ -40,9 +40,8 @@ export function useAsync<T>(loader: (signal: AbortSignal) => Promise<T>, deps: u
   useEffect(() => {
     let alive = true
     const ac = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const signal = ac ? ac.signal : ({ aborted: false } as AbortSignal)
     setState((s) => ({ ...s, loading: true, error: null }))
-    loaderRef.current(signal).then(
+    loaderRef.current(ac?.signal).then(
       (data) => {
         if (alive) setState({ loading: false, error: null, data })
       },
@@ -130,7 +129,7 @@ const FALLBACK_REGISTER_URL = 'https://18comic.ink/signup'
  * 取不到时用兜底地址。登录页与注册页共用，避免两处各写一份。
  */
 export function useRegisterTarget(): { url: string; host: string } {
-  const caps = useAsync(() => api.get<{ register_url?: string }>('/api/v2/jm/capabilities'), [])
+  const caps = useAsync((signal) => api.get<{ register_url?: string }>('/api/v2/jm/capabilities', { signal }), [])
   const url = caps.data?.register_url || FALLBACK_REGISTER_URL
   let host = ''
   try {

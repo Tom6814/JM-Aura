@@ -32,9 +32,9 @@ interface SponsorData {
 
 /** 最近赞助者感谢名单：由后端 /api/afdian/sponsors 代理拉取，未配置凭证时整块隐藏 */
 function SponsorWall() {
-  const sponsors = useAsync<SponsorData | null>(async () => {
+  const sponsors = useAsync<SponsorData | null>(async (signal) => {
     try {
-      return await api.get<SponsorData>('/api/afdian/sponsors')
+      return await api.get<SponsorData>('/api/afdian/sponsors', { signal })
     } catch {
       return null
     }
@@ -95,9 +95,9 @@ interface AboutContent {
 }
 
 export default function About() {
-  const aboutBlock = useAsync<AboutContent | null>(async () => {
+  const aboutBlock = useAsync<AboutContent | null>(async (signal) => {
     try {
-      return await api.get<AboutContent>('/api/content/about')
+      return await api.get<AboutContent>('/api/content/about', { signal })
     } catch {
       return null
     }

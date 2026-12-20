@@ -81,8 +81,8 @@ fn cache_scope(method: &Method, path: &str) -> Option<bool> {
     if p == "categories" || p == "keywords" {
         return Some(true); // public catalog, shared across users
     }
-    if p.starts_with("comics") && !p.starts_with("comics/random") {
-        // Comic detail/lists may include per-user flags (isLiked/isFavourite); scope by token hash.
+    if p == "comics" || p == "comics/leaderboard" || p == "comics/search" {
+        // Mutable detail and comment state must be fetched again after writes.
         return Some(false);
     }
     None
@@ -117,7 +117,7 @@ impl Bika {
             ),
             bases: Arc::new(bases),
             cache: Cache::builder()
-                .max_capacity(2048)
+                .max_capacity(256)
                 .time_to_live(Duration::from_secs(60))
                 .build(),
         }

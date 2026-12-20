@@ -39,8 +39,8 @@ function formatTime(ms: number): string {
 
 export default function AuraHistory() {
   const { user } = useAuth()
-  const history = useAsync<HistoryItem[]>(async () => {
-    const d = await api.get<unknown>(`/api/aura/library/history${api.qs({ limit: 200 })}`)
+  const history = useAsync<HistoryItem[]>(async (signal) => {
+    const d = await api.get<unknown>(`/api/aura/library/history${api.qs({ limit: 200 })}`, { signal })
     return Array.isArray(d) ? (d as HistoryItem[]) : []
   }, [])
 

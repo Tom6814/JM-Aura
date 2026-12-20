@@ -117,7 +117,7 @@ function normalizeRules(raw: unknown): MaskRules {
 
 function MaskFilterCard() {
   const { toast } = useToast()
-  const loaded = useAsync(() => api.get('/api/v2/jm/filter'), [])
+  const loaded = useAsync((signal) => api.get('/api/v2/jm/filter', { signal }), [])
   const [rules, setRules] = useState<MaskRules>(emptyRules)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
@@ -271,8 +271,8 @@ function JmConnectionCard() {
   const [tick, setTick] = useState(0)
   const [busy, setBusy] = useState(false)
   const cfg = useAsync(
-    async () =>
-      asRecord(await api.get('/api/config')) as { username?: string; is_logged_in?: boolean },
+    async (signal) =>
+      asRecord(await api.get('/api/config', { signal })) as { username?: string; is_logged_in?: boolean },
     [tick],
   )
 
@@ -328,7 +328,7 @@ function JmConnectionCard() {
 function CredentialsRow({ onChanged }: { onChanged: () => void }) {
   const { toast } = useToast()
   const cred = useAsync(
-    async () => asRecord(await api.get('/api/credentials')) as { has_saved?: boolean; username?: string },
+    async (signal) => asRecord(await api.get('/api/credentials', { signal })) as { has_saved?: boolean; username?: string },
     [],
   )
 
@@ -414,7 +414,7 @@ function AfdianCard() {
   const { toast } = useToast()
   const [orderNo, setOrderNo] = useState('')
   const [busy, setBusy] = useState(false)
-  const info = useAsync(async () => asRecord(await api.get('/api/afdian/binding')), [])
+  const info = useAsync(async (signal) => asRecord(await api.get('/api/afdian/binding', { signal })), [])
 
   const donor = info.data?.donor === true
   const configured = info.data?.configured !== false

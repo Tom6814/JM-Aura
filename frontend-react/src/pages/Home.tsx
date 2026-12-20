@@ -119,9 +119,9 @@ function normalizeSections(data: unknown): PromoteSection[] {
   return []
 }
 
-async function loadPromote(): Promise<PromoteSection[]> {
+async function loadPromote(signal?: AbortSignal): Promise<PromoteSection[]> {
   try {
-    const d = await api.get<unknown>('/api/promote')
+    const d = await api.get<unknown>('/api/promote', { signal })
     const sections = normalizeSections(d)
     if (sections.length > 0) {
       try {
@@ -160,10 +160,10 @@ interface ResumeItem {
 
 function ContinueReading() {
   const { user } = useAuth()
-  const last = useAsync<ResumeItem | null>(async () => {
+  const last = useAsync<ResumeItem | null>(async (signal) => {
     if (!user) return null
     try {
-      const d = await api.get<unknown>(`/api/aura/library/history${api.qs({ limit: 1 })}`)
+      const d = await api.get<unknown>(`/api/aura/library/history${api.qs({ limit: 1 })}`, { signal })
       const arr = Array.isArray(d) ? (d as ResumeItem[]) : []
       return arr.length > 0 ? arr[0] : null
     } catch {

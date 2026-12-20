@@ -121,9 +121,9 @@ function ComicFavoritesPane() {
   const [page, setPage] = useState(1)
   const [folderId, setFolderId] = useState('0')
 
-  const favs = useAsync<JmFavorites>(async () => {
+  const favs = useAsync<JmFavorites>(async (signal) => {
     const d = asRecord(
-      await api.get(`/api/v2/jm/favorites${api.qs({ page, folder_id: folderId })}`),
+      await api.get(`/api/v2/jm/favorites${api.qs({ page, folder_id: folderId })}`, { signal }),
     )
     return {
       comics: asComicSummaries(d.items),
@@ -182,8 +182,8 @@ function NovelFavoritesPane() {
   const [page, setPage] = useState(1)
   const [folderId, setFolderId] = useState('')
 
-  const favs = useAsync<JmNovelFavorites>(async () => {
-    const d = asRecord(await api.get(`/api/v2/jm/novel_favorites${api.qs({ page, folder_id: folderId, o: 'mr' })}`))
+  const favs = useAsync<JmNovelFavorites>(async (signal) => {
+    const d = asRecord(await api.get(`/api/v2/jm/novel_favorites${api.qs({ page, folder_id: folderId, o: 'mr' })}`, { signal }))
     return {
       list: asNovelSummaries(d.list),
       folders: asFolders(d.folders),

@@ -43,14 +43,14 @@ export function BikaAccountPanel({ onBound }: { onBound?: () => void }) {
   const aliveRef = useRef(true)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const info = useAsync(async () => {
-    const caps = asRecord(await api.get('/api/v2/bika/capabilities'))
+  const info = useAsync(async (signal) => {
+    const caps = asRecord(await api.get('/api/v2/bika/capabilities', { signal }))
     const loggedIn = Boolean(caps.logged_in)
     const capMap = asRecord(caps.caps)
     let nickname = ''
     if (loggedIn) {
       try {
-        const p = asRecord(await api.get('/api/v2/bika/user/profile'))
+        const p = asRecord(await api.get('/api/v2/bika/user/profile', { signal }))
         nickname = String(p.nickname ?? p.username ?? '')
       } catch {
         /* 资料拉取失败不影响登录态展示 */

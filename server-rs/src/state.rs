@@ -53,10 +53,7 @@ fn atomic_write_bytes(p: &Path, b: &[u8]) {
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = p
-        .file_name()
-        .and_then(|x| x.to_str())
-        .unwrap_or("data");
+    let file_name = p.file_name().and_then(|x| x.to_str()).unwrap_or("data");
     let tmp = p.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
     if fs::write(&tmp, b).is_ok() {
         if fs::rename(&tmp, p).is_err() {
@@ -219,9 +216,14 @@ impl Store {
             return;
         }
         let cutoff = now();
-        let before = self.inner.sessions.len();
         self.inner.sessions.retain(|_, (_, exp)| *exp > cutoff);
-        if self.inner.sessions.len() != before {
+        let has_expired = self.read_doc("site_sessions.json", |doc| {
+            doc.as_object().is_some_and(|m| {
+                m.values()
+                    .any(|r| r.get("exp").and_then(Value::as_i64).unwrap_or(0) <= cutoff)
+            })
+        });
+        if has_expired {
             self.update("site_sessions.json", json!({}), false, |d| {
                 if let Some(m) = d.as_object_mut() {
                     m.retain(|_, r| r.get("exp").and_then(|x| x.as_i64()).unwrap_or(0) > cutoff);
@@ -377,7 +379,7 @@ pub fn create_session(st: &Store, u: &str) -> String {
     let sid = random_b64(32);
     let exp = now() + 7 * 86400;
     st.inner.sessions.insert(sid.clone(), (u.to_string(), exp));
-    st.update("site_sessions.json", json!({}), false, |d| {
+    st.update("site_sessions.json", json!({}), true, |d| {
         if !d.is_object() {
             *d = json!({});
         }
@@ -390,7 +392,7 @@ pub fn create_session(st: &Store, u: &str) -> String {
 pub fn delete_session(st: &Store, sid: &str) {
     st.ensure_sessions_loaded();
     st.inner.sessions.remove(sid);
-    st.update("site_sessions.json", json!({}), false, |d| {
+    st.update("site_sessions.json", json!({}), true, |d| {
         if let Some(m) = d.as_object_mut() {
             m.remove(sid);
         }
@@ -408,10 +410,5 @@ pub fn session_user(st: &Store, sid: &str) -> String {
         return String::new();
     }
     st.inner.sessions.remove(sid);
-    st.update("site_sessions.json", json!({}), false, |d| {
-        if let Some(m) = d.as_object_mut() {
-            m.remove(sid);
-        }
-    });
     String::new()
 }

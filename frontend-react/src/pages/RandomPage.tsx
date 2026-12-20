@@ -12,7 +12,7 @@ import { ComicGrid, CenterLoading, EmptyState, ErrorState, useAsync } from '../c
 import type { ComicSummary } from '../types'
 
 export default function RandomPage() {
-  const list = useAsync(() => api.get<ComicSummary[]>('/api/v2/jm/random'), [])
+  const list = useAsync((signal) => api.get<ComicSummary[]>('/api/v2/jm/random', { signal }), [])
 
   return (
     <Box>
