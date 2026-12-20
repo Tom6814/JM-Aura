@@ -199,18 +199,20 @@ fn uncached_rule(st: &AppState, id: &Identity, src: &str) -> bool {
 pub(crate) fn json_resp_cache_stats() -> Value {
     json!({"entries":JSON_RESP_CACHE.entry_count(),"bytes":JSON_RESP_CACHE.weighted_size(),"hits":PACKED_HIT.load(Ordering::Relaxed),"misses":PACKED_MISS.load(Ordering::Relaxed)})
 }
-fn parse_cookies(h: &HeaderMap) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+fn identity_cookies(h: &HeaderMap) -> (Option<&str>, Option<&str>) {
+    let (mut session, mut guest) = (None, None);
     for v in h.get_all(header::COOKIE) {
         if let Ok(s) = v.to_str() {
             for p in s.split(';') {
-                if let Some((a, b)) = p.trim().split_once('=') {
-                    out.insert(a.into(), b.into());
+                match p.trim().split_once('=') {
+                    Some(("jm_aura_sid", value)) => session = Some(value),
+                    Some(("jm_aura_gid", value)) => guest = Some(value),
+                    _ => {}
                 }
             }
         }
     }
-    out
+    (session, guest)
 }
 static BASIC_AUTH_CACHE: once_cell::sync::Lazy<dashmap::DashMap<String, (bool, String, i64)>> =
     once_cell::sync::Lazy::new(dashmap::DashMap::new);
@@ -261,9 +263,9 @@ pub async fn identity_mw(
     mut req: Request<Body>,
     next: middleware::Next,
 ) -> Response {
-    let c = parse_cookies(req.headers());
+    let (session, guest) = identity_cookies(req.headers());
     let mut site = String::new();
-    if let Some(sid) = c.get("jm_aura_sid") {
+    if let Some(sid) = session {
         site = session_user(&st.store, sid);
     }
     let auth_supplied = req.headers().contains_key(header::AUTHORIZATION);
@@ -338,10 +340,7 @@ pub async fn identity_mw(
     let mut user = site.clone();
     let mut newgid = None;
     if user.is_empty() {
-        if let Some(g) = c
-            .get("jm_aura_gid")
-            .filter(|x| x.len() >= 8 && x.len() < 100)
-        {
+        if let Some(g) = guest.filter(|x| x.len() >= 8 && x.len() < 100) {
             user = format!("g:{g}");
         } else if image_or_static {
             user = "anon".into();
@@ -359,7 +358,7 @@ pub async fn identity_mw(
         }
     }
     let id = Identity {
-        user: user.clone(),
+        user,
         site_user: site,
     };
     req.extensions_mut().insert(id);
@@ -514,6 +513,20 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identity_cookies_keep_last_match_across_headers() {
+        let mut h = HeaderMap::new();
+        assert_eq!(identity_cookies(&h), (None, None));
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("other=ignored; jm_aura_sid=old"),
+        );
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("jm_aura_gid=visitor01; jm_aura_sid=new="),
+        );
+        assert_eq!(identity_cookies(&h), (Some("new="), Some("visitor01")));
+    }
     #[test]
     fn oauth_codes_are_one_time_and_per_store() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
