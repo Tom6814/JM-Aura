@@ -18,16 +18,16 @@ interface RawCategory {
 export default function Categories() {
   const [selected, setSelected] = useState('0')
 
-  const cats = useAsync(async () => {
+  const cats = useAsync(async (signal) => {
     try {
-      return await api.get<RawCategory[]>('/api/v2/jm/categories')
+      return await api.get<RawCategory[]>('/api/v2/jm/categories', { signal })
     } catch {
       return [] as RawCategory[]
     }
   }, [])
 
   const list = useAsync(
-    () => api.get<ComicSummary[]>(`/api/v2/jm/leaderboard${api.qs({ sort: 'mr', category: selected, page: 1 })}`),
+    (signal) => api.get<ComicSummary[]>(`/api/v2/jm/leaderboard${api.qs({ sort: 'mr', category: selected, page: 1 })}`, { signal }),
     [selected],
   )
 

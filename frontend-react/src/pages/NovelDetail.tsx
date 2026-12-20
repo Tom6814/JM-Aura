@@ -134,17 +134,17 @@ export default function NovelDetail() {
   const [dlTask, setDlTask] = useState<NovelExportTask | null>(null)
   const [dlStarting, setDlStarting] = useState(false)
 
-  const detail = useAsync(() => api.get<NovelDetailData>(`/api/v2/jm/novel/${encodeURIComponent(novelId)}`), [novelId])
+  const detail = useAsync((signal) => api.get<NovelDetailData>(`/api/v2/jm/novel/${encodeURIComponent(novelId)}`, { signal }), [novelId])
 
   useEffect(() => {
     if (detail.data) setIsFav(Boolean(detail.data.is_favorite))
   }, [detail.data])
 
   const comments = useAsync(
-    async () => {
+    async (signal) => {
       try {
         return await api.get<{ list?: V2Comment[]; total?: number } | V2Comment[]>(
-          `/api/v2/jm/novel/${encodeURIComponent(novelId)}/comments${api.qs({ page: commentPage })}`,
+          `/api/v2/jm/novel/${encodeURIComponent(novelId)}/comments${api.qs({ page: commentPage })}`, { signal },
         )
       } catch (e) {
         if (e instanceof ApiError && e.st === 1014) return null

@@ -21,9 +21,9 @@ export default function Search() {
   const [input, setInput] = useState(q)
 
   const state = useAsync(
-    async () => {
+    async (signal) => {
       if (!q.trim()) return null
-      return api.get<ComicSummary[]>(`/api/v2/jm/search${api.qs({ q, page })}`)
+      return api.get<ComicSummary[]>(`/api/v2/jm/search${api.qs({ q, page })}`, { signal })
     },
     [q, page],
   )

@@ -25,11 +25,11 @@ export default function NovelList() {
   const q = params.get('q') ?? ''
   const [input, setInput] = useState(q)
 
-  const state = useAsync<NovelListResponse | null>(async () => {
+  const state = useAsync<NovelListResponse | null>(async (signal) => {
     if (q.trim()) {
-      return api.get<NovelListResponse>(`/api/v2/jm/novel/search${api.qs({ q, page })}`)
+      return api.get<NovelListResponse>(`/api/v2/jm/novel/search${api.qs({ q, page })}`, { signal })
     }
-    const d = await api.get<NovelListResponse>(`/api/v2/jm/novels${api.qs({ page })}`)
+    const d = await api.get<NovelListResponse>(`/api/v2/jm/novels${api.qs({ page })}`, { signal })
     return d
   }, [q, page])
 

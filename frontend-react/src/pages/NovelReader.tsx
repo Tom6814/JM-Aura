@@ -78,14 +78,14 @@ export default function NovelReader() {
   }, [params])
 
   const chapter = useAsync(
-    () => api.get<NovelChapterDetail>(`/api/v2/jm/novel_chapter/${encodeURIComponent(chapterId)}?lang=${lang}`),
+    (signal) => api.get<NovelChapterDetail>(`/api/v2/jm/novel_chapter/${encodeURIComponent(chapterId)}?lang=${lang}`, { signal }),
     [chapterId, lang],
   )
 
-  const novel = useAsync(async () => {
+  const novel = useAsync(async (signal) => {
     if (!nid) return null
     try {
-      return await api.get<NovelDetail>(`/api/v2/jm/novel/${encodeURIComponent(nid)}`)
+      return await api.get<NovelDetail>(`/api/v2/jm/novel/${encodeURIComponent(nid)}`, { signal })
     } catch {
       return null
     }
@@ -345,7 +345,8 @@ export default function NovelReader() {
           px: { xs: 2, sm: 4 },
           pt: controls ? 7 : 3,
           pb: controls && (prevCh || nextCh) ? 11 : 6,
-          minHeight: '100dvh',
+          minHeight: '100vh',
+          '@supports (min-height: 100dvh)': { minHeight: '100dvh' },
           cursor: 'pointer',
         }}
         onClick={() => setControls((v) => !v)}

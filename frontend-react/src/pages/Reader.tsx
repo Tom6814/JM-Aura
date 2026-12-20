@@ -1010,14 +1010,14 @@ function DockButton({
 // 章节数据加载（保留旧数据，切话时平滑过渡）
 function useAsyncChapter(chapterId: string) {
   return useAsync<ChapterDetail>(
-    () => api.get<ChapterDetail>(`/api/v2/jm/chapter/${encodeURIComponent(chapterId)}`),
+    (signal) => api.get<ChapterDetail>(`/api/v2/jm/chapter/${encodeURIComponent(chapterId)}`, { signal }),
     [chapterId],
   )
 }
 
 function useAsyncAlbum(albumId: string) {
   return useAsync<ComicDetail | null>(
-    () => (albumId ? api.get<ComicDetail>(`/api/v2/jm/comic/${encodeURIComponent(albumId)}`) : Promise.resolve(null)),
+    (signal) => (albumId ? api.get<ComicDetail>(`/api/v2/jm/comic/${encodeURIComponent(albumId)}`, { signal }) : Promise.resolve(null)),
     [albumId],
   )
 }

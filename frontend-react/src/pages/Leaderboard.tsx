@@ -48,7 +48,7 @@ function BikaLeaderboard() {
   const [period, setPeriod] = useState('H24')
 
   const list = useAsync(
-    () => api.get<ComicSummary[]>(`/api/v2/jm/leaderboard${api.qs({ period, category: 'VC' })}`),
+    (signal) => api.get<ComicSummary[]>(`/api/v2/jm/leaderboard${api.qs({ period, category: 'VC' })}`, { signal }),
     [period],
   )
 
@@ -94,16 +94,16 @@ function JmLeaderboard() {
   const [category, setCategory] = useState('0')
   const [page, setPage] = useState(1)
 
-  const cats = useAsync(async () => {
+  const cats = useAsync(async (signal) => {
     try {
-      return await api.get<RawCategory[]>('/api/v2/jm/categories')
+      return await api.get<RawCategory[]>('/api/v2/jm/categories', { signal })
     } catch {
       return [] as RawCategory[]
     }
   }, [])
 
   const list = useAsync(
-    () => api.get<ComicSummary[]>(`/api/v2/jm/leaderboard${api.qs({ sort, category, page })}`),
+    (signal) => api.get<ComicSummary[]>(`/api/v2/jm/leaderboard${api.qs({ sort, category, page })}`, { signal }),
     [sort, category, page],
   )
 

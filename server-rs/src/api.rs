@@ -3,7 +3,8 @@ use crate::{
     img::Img,
     jm::{Jm, IMAGE_DOMAINS},
     state::{
-        create_session, hash_pw, norm_user, random_b64, session_user, site_user, verify_pw, Store,
+        create_session, delete_session, hash_pw_async, norm_user, random_b64, session_user,
+        site_user, verify_pw_async, Store,
     },
     util::*,
 };
@@ -296,6 +297,11 @@ pub async fn identity_mw(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return resp;
     }
+    let request_path = req.uri().path().to_string();
+    let image_or_static = request_path.starts_with("/api/chapter_image")
+        || request_path.starts_with("/api/image-proxy")
+        || request_path.starts_with("/img/proxy")
+        || request_path.starts_with("/assets/");
     let mut user = site.clone();
     let mut newgid = None;
     if user.is_empty() {
@@ -304,29 +310,36 @@ pub async fn identity_mw(
             .filter(|x| x.len() >= 8 && x.len() < 100)
         {
             user = format!("g:{g}");
+        } else if image_or_static {
+            user = "anon".into();
         } else {
             let g = random_b64(18);
             user = format!("g:{g}");
             newgid = Some(g);
         }
     }
-    st.online.insert(user.clone(), now());
+    if user != "anon" {
+        let t = now();
+        let should_update = st
+            .online
+            .get(&user)
+            .map(|v| t - *v >= 15)
+            .unwrap_or(true);
+        if should_update {
+            st.online.insert(user.clone(), t);
+        }
+    }
     let id = Identity {
         user: user.clone(),
         site_user: site,
-        guest: user.starts_with("g:"),
+        guest: user.starts_with("g:") || user == "anon",
     };
     req.extensions_mut().insert(id);
-    let request_path = req.uri().path().to_string();
     let started = std::time::Instant::now();
     let mut resp = next.run(req).await;
     st.stats
         .record_request(&request_path, resp.status().as_u16(), started.elapsed());
     if let Some(g) = newgid {
-        let image_or_static = request_path.starts_with("/api/chapter_image")
-            || request_path.starts_with("/api/image-proxy")
-            || request_path.starts_with("/img/proxy")
-            || request_path.starts_with("/assets/");
         if !image_or_static {
             if let Ok(v) = HeaderValue::from_str(&format!(
                 "jm_aura_gid={g}; Path=/; Max-Age=31536000; SameSite=Lax"
@@ -335,8 +348,6 @@ pub async fn identity_mw(
             }
         }
     }
-    let cutoff = now() - 1800;
-    st.online.retain(|_, v| *v > cutoff);
     resp
 }
 fn id_of(req: &axum::http::request::Parts) -> Identity {
@@ -396,7 +407,18 @@ fn mime(path: &str) -> &'static str {
     }
 }
 pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
-    let mut p = req.uri().path().trim_start_matches('/').to_string();
+    let raw_path = req.uri().path();
+    if raw_path == "/api"
+        || raw_path.starts_with("/api/")
+        || raw_path.starts_with("/.well-known/")
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"code":404,"st":404,"error":"Not Found","errorMsg":"Not Found"})),
+        )
+            .into_response();
+    }
+    let mut p = raw_path.trim_start_matches('/').to_string();
     if p.is_empty() {
         p = "index.html".into()
     }
@@ -407,38 +429,53 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
         .headers()
         .get(header::ACCEPT_ENCODING)
         .and_then(|x| x.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let mut name = p.clone();
+        .unwrap_or("");
+    let want_br = ae.contains("br");
+    let want_gz = ae.contains("gzip");
+    let missing_file = WEBDIST.get_file(&p).is_none() && p.contains('.');
     let mut enc = "";
-    if ae.contains("br") && WEBDIST.get_file(format!("{p}.br")).is_some() {
-        name = format!("{p}.br");
-        enc = "br"
-    } else if ae.contains("gzip") && WEBDIST.get_file(format!("{p}.gz")).is_some() {
-        name = format!("{p}.gz");
-        enc = "gzip"
-    }
-    let missing_file = !WEBDIST.get_file(&p).is_some() && p.contains('.');
-    let f = WEBDIST
-        .get_file(&name)
-        .or_else(|| WEBDIST.get_file(&p))
-        .or_else(|| {
-            if missing_file {
-                None
-            } else {
-                WEBDIST.get_file(if enc == "br" {
-                    "index.html.br"
-                } else if enc == "gzip" {
-                    "index.html.gz"
+    let mut isindex = p == "index.html";
+    let f = if !missing_file {
+        if let Some(file) = (want_br)
+            .then(|| WEBDIST.get_file(format!("{p}.br")))
+            .flatten()
+        {
+            enc = "br";
+            Some(file)
+        } else if let Some(file) = (want_gz)
+            .then(|| WEBDIST.get_file(format!("{p}.gz")))
+            .flatten()
+        {
+            enc = "gzip";
+            Some(file)
+        } else if let Some(file) = WEBDIST.get_file(&p) {
+            Some(file)
+        } else {
+            isindex = true;
+            if want_br {
+                if let Some(file) = WEBDIST.get_file("index.html.br") {
+                    enc = "br";
+                    Some(file)
                 } else {
-                    "index.html"
-                })
+                    WEBDIST.get_file("index.html")
+                }
+            } else if want_gz {
+                if let Some(file) = WEBDIST.get_file("index.html.gz") {
+                    enc = "gzip";
+                    Some(file)
+                } else {
+                    WEBDIST.get_file("index.html")
+                }
+            } else {
+                WEBDIST.get_file("index.html")
             }
-        });
+        }
+    } else {
+        None
+    };
     let Some(f) = f else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let isindex = p == "index.html" || !p.contains('.');
     let mut r = Response::new(Body::from(Bytes::from_static(f.contents())));
     let h = r.headers_mut();
     h.insert(
@@ -453,23 +490,26 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static(if isindex {
             "no-cache"
-        } else {
+        } else if p.starts_with("assets/") {
             "public, max-age=31536000, immutable"
+        } else {
+            "public, max-age=3600"
         }),
     );
     if !enc.is_empty() {
         h.insert(
             header::CONTENT_ENCODING,
-            HeaderValue::from_str(enc).unwrap(),
+            HeaderValue::from_static(enc),
         );
         h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
     // 后台现在复用主站 SPA，因此整个静态入口都按同源应用处理：
     // 脚本只允许本站构建产物；MUI/Emotion 需要 inline style，但脚本不放行 inline。
+    // 不设置 form-action，以免拦截 OAuth 授权回调跳转。
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; manifest-src 'self'",
         ),
     );
     h.insert(
@@ -654,7 +694,7 @@ pub async fn site_login(
             let sb = general_purpose::STANDARD
                 .decode(&salt)
                 .unwrap_or_else(|_| salt.as_bytes().to_vec());
-            let h = hash_pw(pw, &sb);
+            let h = hash_pw_async(pw.to_string(), sb.clone()).await;
             st.store.update("site_users.json", json!({"v":1,"users":{}}), true, |d| {
                 let users = site_users_map_mut(d);
                 let old_admin = users
@@ -673,10 +713,12 @@ pub async fn site_login(
             migrate_legacy_cookies(&st, &u);
             jm_profile_store(&st, &u, &_raw);
             let sid = create_session(&st.store, &u);
-            let is_admin = site_user(&st.store.doc("site_users.json"), &u)
-                .and_then(|x| x.get("is_admin"))
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
+            let is_admin = st.store.read_doc("site_users.json", |users| {
+                site_user(users, &u)
+                    .and_then(|x| x.get("is_admin"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+            });
             let mut resp = Json(ok(json!({"username":u,"is_admin":is_admin}))).into_response();
             if let Ok(v) = HeaderValue::from_str(&format!(
                 "jm_aura_sid={sid}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax"
@@ -692,11 +734,12 @@ pub async fn site_me(State(st): State<AppState>, id: Extension<Identity>) -> Jso
     if id.site_user.is_empty() {
         return fail(1014, "未登录");
     }
-    let users = st.store.doc("site_users.json");
-    let admin = site_user(&users, &id.site_user)
-        .and_then(|x| x.get("is_admin"))
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
+    let admin = st.store.read_doc("site_users.json", |users| {
+        site_user(users, &id.site_user)
+            .and_then(|x| x.get("is_admin"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+    });
     env(json!({"username":id.site_user,"is_admin":admin}))
 }
 pub async fn site_logout(State(st): State<AppState>, req: Request<Body>) -> Response {
@@ -708,9 +751,7 @@ pub async fn site_logout(State(st): State<AppState>, req: Request<Body>) -> Resp
         for p in c.split(';') {
             if let Some((a, b)) = p.trim().split_once('=') {
                 if a == "jm_aura_sid" {
-                    st.store.update("site_sessions.json", json!({}), true, |d| {
-                        d.as_object_mut().unwrap().remove(b);
-                    });
+                    delete_session(&st.store, b);
                 }
             }
         }
@@ -2242,19 +2283,49 @@ pub async fn fetch_jm_image(st: &AppState, url: &str) -> Result<Arc<(Bytes, Stri
     }
     Err(last)
 }
+fn img_error_resp(status: StatusCode, msg: &str) -> Response {
+    let mut r = (status, Json(errst(1002, msg))).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+pub fn is_allowed_jm_image_domain(d: &str) -> bool {
+    if IMAGE_DOMAINS.contains(&d) {
+        return true;
+    }
+    let dl = d.to_ascii_lowercase();
+    if dl.len() < 8 || dl.len() > 128 || dl.contains("..") {
+        return false;
+    }
+    if !dl
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    dl.starts_with("cdn-msp")
+        && (dl.contains(".jmapiproxy") || dl.contains(".jmapinode") || dl.contains(".18comic"))
+}
+fn is_allowed_image_content_type(ct: &str) -> bool {
+    let c = ct.trim().to_ascii_lowercase();
+    c.starts_with("image/") || c == "application/octet-stream" || c == "binary/octet-stream"
+}
 pub async fn image_proxy(
     State(st): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let url = qv(&q, "url", "");
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return fail(1002, "invalid url").into_response();
+    if let Err(e) = crate::img::validate_public_url(&url).await {
+        return img_error_resp(StatusCode::BAD_REQUEST, &e);
     }
     let w = qi(&q, "w", 0).clamp(0, 1600) as u32;
     let raw = match fetch_jm_image(&st, &url).await {
         Ok(x) => x,
-        Err(e) => return fail(1002, &e).into_response(),
+        Err(e) => return img_error_resp(StatusCode::BAD_GATEWAY, &e),
     };
+    if !is_allowed_image_content_type(&raw.1) {
+        return img_error_resp(StatusCode::UNSUPPORTED_MEDIA_TYPE, "upstream response is not an image");
+    }
     if w >= 32 {
         let small_enough = crate::img::dimensions(&raw.0)
             .map(|(sw, _)| sw <= w + 16)
@@ -2288,7 +2359,7 @@ pub async fn chapter_image(
 ) -> Response {
     let mut domains = vec![];
     let d = qv(&q, "domain", "");
-    if d.starts_with("cdn") {
+    if is_allowed_jm_image_domain(&d) {
         domains.push(d)
     }
     for x in IMAGE_DOMAINS {
@@ -2309,15 +2380,14 @@ pub async fn chapter_image(
         }
     }
     let Some(raw) = raw else {
-        return fail(
-            1002,
+        return img_error_resp(
+            StatusCode::BAD_GATEWAY,
             &if last.is_empty() {
                 String::from("Image not found")
             } else {
                 last
             },
-        )
-        .into_response();
+        );
     };
     let eps = photo.parse::<i64>().unwrap_or(0);
     let sid = qi(&q, "scramble", 0);
@@ -3943,9 +4013,20 @@ pub async fn dl_file(
     let len = f.metadata().await.map(|x| x.len()).unwrap_or(0);
     let stream = tokio_util::io::ReaderStream::new(f);
     let mut r = Response::new(Body::from_stream(stream));
+    let ext = std::path::Path::new(&zp)
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_type = match ext.as_str() {
+        "txt" => "text/plain; charset=utf-8",
+        "epub" => "application/epub+zip",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    };
     r.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/zip"),
+        HeaderValue::from_static(content_type),
     );
     r.headers_mut().insert(
         header::CONTENT_LENGTH,
@@ -3955,11 +4036,38 @@ pub async fn dl_file(
         .file_name()
         .and_then(|x| x.to_str())
     {
-        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        let cd = content_disposition_attachment(name);
+        if let Ok(v) = HeaderValue::from_str(&cd) {
             r.headers_mut().insert(header::CONTENT_DISPOSITION, v);
         }
     }
     r
+}
+pub fn content_disposition_attachment(name: &str) -> String {
+    let ascii_fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if ascii_fallback.trim_matches('_').is_empty() {
+        "download".to_string()
+    } else {
+        ascii_fallback
+    };
+    let mut encoded = String::with_capacity(name.len() * 3);
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 pub async fn cache_stats(State(st): State<AppState>) -> Json<Value> {
     env(
@@ -3968,30 +4076,51 @@ pub async fn cache_stats(State(st): State<AppState>) -> Json<Value> {
 }
 pub async fn cache_cleanup(
     State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
-    let keep = qi(&q, "keep_days", 7).max(0);
+) -> Response {
+    if id.site_user.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(errst(1014, "Not authenticated")),
+        )
+            .into_response();
+    }
+    let is_admin = st.store.read_doc("site_users.json", |users| {
+        site_user(users, &id.site_user)
+            .and_then(|x| x.get("is_admin"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+    });
+    let min_keep = if is_admin { 0 } else { 1 };
+    let keep = qi(&q, "keep_days", 7).max(min_keep);
     let cutoff = now() - keep * 86400;
-    let mut removed = 0;
-    if let Ok(rd) = std::fs::read_dir(&*st.dl.dir) {
-        for e in rd.flatten() {
-            if let Ok(md) = e.metadata() {
-                if md
-                    .modified()
-                    .ok()
-                    .and_then(|x| x.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|x| x.as_secs() as i64)
-                    .unwrap_or(0)
-                    < cutoff
-                {
-                    if std::fs::remove_file(e.path()).is_ok() {
-                        removed += 1
+    let dir = (*st.dl.dir).clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed = 0;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if let Ok(md) = e.metadata() {
+                    if md
+                        .modified()
+                        .ok()
+                        .and_then(|x| x.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|x| x.as_secs() as i64)
+                        .unwrap_or(0)
+                        < cutoff
+                    {
+                        if std::fs::remove_file(e.path()).is_ok() {
+                            removed += 1
+                        }
                     }
                 }
             }
         }
-    }
-    env(json!({"removed_dirs":0,"removed_work":removed}))
+        removed
+    })
+    .await
+    .unwrap_or(0);
+    env(json!({"removed_dirs":removed,"removed_work":removed,"keep_days":keep})).into_response()
 }
 
 fn rec_doc_posts(d: &Value) -> Vec<Value> {
@@ -6450,9 +6579,11 @@ async fn mcp_verify_aura_account(st: &AppState, user: &str, pass: &str) -> bool 
     if u.is_empty() || pass.is_empty() {
         return false;
     }
-    let users = st.store.doc("site_users.json");
-    if site_user(&users, &u).is_some() {
-        return verify_pw(&users, &u, pass);
+    let has_user = st
+        .store
+        .read_doc("site_users.json", |users| site_user(users, &u).is_some());
+    if has_user {
+        return verify_pw_async(&st.store, &u, pass).await;
     }
     let Ok((raw, captured)) = st.jm.login(&u, pass).await else {
         return false;
@@ -6461,7 +6592,7 @@ async fn mcp_verify_aura_account(st: &AppState, user: &str, pass: &str) -> bool 
     let sb = general_purpose::STANDARD
         .decode(&salt)
         .unwrap_or_else(|_| salt.as_bytes().to_vec());
-    let h = hash_pw(pass, &sb);
+    let h = hash_pw_async(pass.to_string(), sb.clone()).await;
     st.store.update("site_users.json", json!({"v":1,"users":{}}), true, |d| {
         let users = site_users_map_mut(d);
         users.insert(

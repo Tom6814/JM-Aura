@@ -3,7 +3,7 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use aes::Aes256;
 use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures::stream::{FuturesUnordered, StreamExt};
 use moka::future::Cache;
 use reqwest::{header, Client, Method};
@@ -16,7 +16,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
 pub const USER_AGENT:&str="Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36";
 pub const API_DOMAINS: &[&str] = &[
@@ -48,9 +48,25 @@ pub struct Jm {
 struct JmInner {
     http: Client,
     cache: Cache<String, Arc<CacheEntry>>,
-    flights: DashMap<String, Arc<Mutex<()>>>,
+    flights: DashMap<String, Arc<Flight>>,
+    swr_inflight: DashSet<String>,
     stats: DashMap<String, (u64, u32)>,
     api_domains: RwLock<Vec<String>>,
+}
+struct SwrGuard(Arc<JmInner>, String);
+impl Drop for SwrGuard {
+    fn drop(&mut self) {
+        self.0.swr_inflight.remove(&self.1);
+    }
+}
+type Flight = OnceCell<Result<Bytes, String>>;
+struct FlightGuard(Arc<JmInner>, String, Arc<Flight>);
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.0.flights.remove_if(&self.1, |_, cell| {
+            Arc::ptr_eq(cell, &self.2) && (cell.initialized() || Arc::strong_count(cell) == 2)
+        });
+    }
 }
 #[derive(Clone)]
 struct CacheEntry {
@@ -198,6 +214,7 @@ impl Jm {
                     })
                     .build(),
                 flights: DashMap::new(),
+                swr_inflight: DashSet::new(),
                 stats: DashMap::new(),
                 api_domains: RwLock::new(API_DOMAINS.iter().map(|x| x.to_string()).collect()),
             }),
@@ -462,41 +479,53 @@ impl Jm {
                     return Ok(e.data.clone());
                 }
                 if e.stale_until > now {
-                    let me = self.clone();
-                    let (m, p, q, f, c, k) = (
-                        method.clone(),
-                        path.to_string(),
-                        query.clone(),
-                        form.clone(),
-                        cookies.clone(),
-                        key.clone(),
-                    );
-                    tokio::spawn(async move {
-                        let _ = me.fill(&k, m, &p, q, f, c, fresh, stale).await;
-                    });
+                    if self.inner.swr_inflight.insert(key.clone()) {
+                        let me = self.clone();
+                        let (m, p, q, f, c, k) = (
+                            method.clone(),
+                            path.to_string(),
+                            query.clone(),
+                            form.clone(),
+                            cookies.clone(),
+                            key.clone(),
+                        );
+                        tokio::spawn(async move {
+                            let _swr_guard = SwrGuard(me.inner.clone(), k.clone());
+                            let _ = me.fill(&k, m, &p, q, f, c, fresh, stale).await;
+                        });
+                    }
                     JM_SWR.fetch_add(1, Ordering::Relaxed);
                     return Ok(e.data.clone());
                 }
             }
         }
-        let lock = self
-            .inner
-            .flights
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        let _g = lock.lock().await;
-        if fresh > 0 {
-            if let Some(e) = self.inner.cache.get(&key).await {
-                if e.fresh_until > now {
-                    JM_COALESCED.fetch_add(1, Ordering::Relaxed);
-                    return Ok(e.data.clone());
-                }
-            }
+        if fresh == 0 {
+            JM_MISS.fetch_add(1, Ordering::Relaxed);
+            return self
+                .fill(&key, method, path, query, form, cookies, 0, 0)
+                .await;
         }
-        JM_MISS.fetch_add(1, Ordering::Relaxed);
-        self.fill(&key, method, path, query, form, cookies, fresh, stale)
-            .await
+        let cell = self.inner.flights.entry(key.clone()).or_default().clone();
+        let guard = FlightGuard(self.inner.clone(), key.clone(), cell);
+        let mut fetched = false;
+        let result = guard
+            .2
+            .get_or_init(|| async {
+                if let Some(e) = self.inner.cache.get(&key).await {
+                    if e.fresh_until > ts() {
+                        return Ok(e.data.clone());
+                    }
+                }
+                fetched = true;
+                JM_MISS.fetch_add(1, Ordering::Relaxed);
+                self.fill(&key, method, path, query, form, cookies, fresh, stale)
+                    .await
+            })
+            .await;
+        if !fetched {
+            JM_COALESCED.fetch_add(1, Ordering::Relaxed);
+        }
+        result.clone()
     }
     async fn fill(
         &self,
@@ -509,9 +538,7 @@ impl Jm {
         fresh: i64,
         stale: i64,
     ) -> Result<Bytes, String> {
-        let r = self.upstream(method, path, &query, &form, &cookies).await;
-        self.inner.flights.remove(key);
-        let (data, _) = r?;
+        let (data, _) = self.upstream(method, path, &query, &form, &cookies).await?;
         if fresh > 0 {
             let now = ts();
             self.inner

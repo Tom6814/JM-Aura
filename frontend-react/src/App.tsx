@@ -535,7 +535,7 @@ export default function App() {
   )
 
   return (
-    <Box sx={{ display: 'flex', minHeight: '100dvh' }}>
+    <Box sx={{ display: 'flex', minHeight: '100vh', '@supports (min-height: 100dvh)': { minHeight: '100dvh' } }}>
       <Announcement />
       {!isReader && (
         <AppBar position="fixed" sx={{ zIndex: (t) => t.zIndex.drawer + 1, pt: TOP_INSET }}>

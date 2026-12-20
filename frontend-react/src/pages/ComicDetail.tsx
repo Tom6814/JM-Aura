@@ -149,12 +149,12 @@ export default function ComicDetail() {
   const [recommendOpen, setRecommendOpen] = useState(false)
   const [revealed, setRevealed] = useState(false)
 
-  const detail = useAsync(() => api.get<ComicDetailData>(`/api/v2/jm/comic/${encodeURIComponent(comicId)}`), [comicId])
+  const detail = useAsync((signal) => api.get<ComicDetailData>(`/api/v2/jm/comic/${encodeURIComponent(comicId)}`, { signal }), [comicId])
   const comments = useAsync(
-    async () => {
+    async (signal) => {
       try {
         return await api.get<{ list?: V2Comment[]; total?: number } | V2Comment[]>(
-          `/api/v2/jm/comic/${encodeURIComponent(comicId)}/comments${api.qs({ page: commentPage })}`,
+          `/api/v2/jm/comic/${encodeURIComponent(comicId)}/comments${api.qs({ page: commentPage })}`, { signal },
         )
       } catch (e) {
         // 未登录时评论区降级为空，不阻塞页面

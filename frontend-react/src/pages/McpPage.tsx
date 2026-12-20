@@ -573,7 +573,7 @@ function ToolsCard({ tools }: { tools: McpToolItem[] }) {
 }
 
 export default function McpPage() {
-  const info = useAsync(async () => normalize(await api.get('/api/mcp/info')), [])
+  const info = useAsync(async (signal) => normalize(await api.get('/api/mcp/info', { signal })), [])
 
   if (info.loading) return <CenterLoading label="读取 MCP 配置…" />
   if (info.error)

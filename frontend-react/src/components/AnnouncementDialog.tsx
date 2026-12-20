@@ -22,7 +22,8 @@ export default function AnnouncementDialog({ content, onDismiss }: AnnouncementD
           sx: {
             display: 'flex',
             flexDirection: 'column',
-            maxHeight: { xs: '82dvh', sm: '70dvh' },
+            maxHeight: { xs: '82vh', sm: '70vh' },
+            '@supports (max-height: 100dvh)': { maxHeight: { xs: '82dvh', sm: '70dvh' } },
             borderRadius: 4,
             overflow: 'hidden',
           },

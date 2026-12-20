@@ -636,10 +636,15 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
     });
     let zname = format!("{}-{}.{}", safe(&title), &task_id[..8], format);
     let zpath = st.dl.dir.join(&zname);
-    let ok = (|| -> Result<(), String> {
-        let mut f = fs::File::create(&zpath).map_err(|e| e.to_string())?;
-        if format == "txt" {
-            let mut out = format!("{title}\n作者：{author}\n\n");
+    let zpath_bg = zpath.clone();
+    let format_bg = format.clone();
+    let title_bg = title.clone();
+    let author_bg = author.clone();
+    let task_id_bg = task_id.clone();
+    let ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut f = fs::File::create(&zpath_bg).map_err(|e| e.to_string())?;
+        if format_bg == "txt" {
+            let mut out = format!("{title_bg}\n作者：{author_bg}\n\n");
             for (ct, c) in &texts {
                 out.push_str(&format!("\n\n===== {ct} =====\n\n{c}"))
             }
@@ -672,7 +677,7 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
             }
             zip.start_file("OEBPS/content.opf", opts)
                 .map_err(|e| e.to_string())?;
-            zip.write_all(format!(r#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">{}</dc:identifier><dc:title>{}</dc:title><dc:creator>{}</dc:creator><dc:language>zh</dc:language></metadata><manifest>{}</manifest><spine>{}</spine></package>"#,task_id,esc(&title),esc(&author),manifest,spine).as_bytes()).map_err(|e|e.to_string())?;
+            zip.write_all(format!(r#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">{}</dc:identifier><dc:title>{}</dc:title><dc:creator>{}</dc:creator><dc:language>zh</dc:language></metadata><manifest>{}</manifest><spine>{}</spine></package>"#,task_id_bg,esc(&title_bg),esc(&author_bg),manifest,spine).as_bytes()).map_err(|e|e.to_string())?;
             for (idx, (ct, c)) in texts.iter().enumerate() {
                 zip.start_file(format!("OEBPS/c{}.xhtml", idx + 1), opts)
                     .map_err(|e| e.to_string())?;
@@ -685,7 +690,10 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
             zip.finish().map_err(|e| e.to_string())?;
         }
         Ok(())
-    })();
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
     st.dl.update(&task_id, |m| {
         if ok.is_ok() {
             m.insert("status".into(), json!("completed"));
