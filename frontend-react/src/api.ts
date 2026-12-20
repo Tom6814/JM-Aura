@@ -116,7 +116,7 @@ export const api = {
 export function imgUrl(rawUrl: string | null | undefined, width = 320): string | undefined {
   if (!rawUrl) return undefined
   const path = rawUrl.startsWith('http')
-    ? `/api/image-proxy?url=${encodeURIComponent(rawUrl)}&w=${width}`
+    ? `/api/image-proxy.jpg?url=${encodeURIComponent(rawUrl)}&w=${width}`
     : rawUrl
   return API_BASE + path
 }

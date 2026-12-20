@@ -10,7 +10,7 @@ use crate::{
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -41,6 +41,7 @@ pub struct AppState {
     pub img: Img,
     pub dl: crate::download::Dl,
     pub online: Arc<dashmap::DashMap<String, i64>>,
+    pub stats: Arc<crate::stats::Stats>,
 }
 #[derive(Clone)]
 pub struct Identity {
@@ -153,7 +154,7 @@ fn packed_value(key: String, ttl: u64, h: &HeaderMap, data: Value, wrap: bool) -
 fn uncached_rule(st: &AppState, id: &Identity, src: &str) -> bool {
     !rule_active(&filter_rule(&st.store, &id.user, src))
 }
-fn json_resp_cache_stats() -> Value {
+pub(crate) fn json_resp_cache_stats() -> Value {
     json!({"entries":JSON_RESP_CACHE.entry_count(),"bytes":JSON_RESP_CACHE.weighted_size(),"hits":PACKED_HIT.load(Ordering::Relaxed),"misses":PACKED_MISS.load(Ordering::Relaxed)})
 }
 fn parse_cookies(h: &HeaderMap) -> HashMap<String, String> {
@@ -313,15 +314,25 @@ pub async fn identity_mw(
         guest: user.starts_with("g:"),
     };
     req.extensions_mut().insert(id);
+    let request_path = req.uri().path().to_string();
+    let started = std::time::Instant::now();
     let mut resp = next.run(req).await;
+    st.stats
+        .record_request(&request_path, resp.status().as_u16(), started.elapsed());
     if let Some(g) = newgid {
-        if let Ok(v) = HeaderValue::from_str(&format!(
-            "jm_aura_gid={g}; Path=/; Max-Age=31536000; SameSite=Lax"
-        )) {
-            resp.headers_mut().append(header::SET_COOKIE, v);
+        let image_or_static = request_path.starts_with("/api/chapter_image")
+            || request_path.starts_with("/api/image-proxy")
+            || request_path.starts_with("/img/proxy")
+            || request_path.starts_with("/assets/");
+        if !image_or_static {
+            if let Ok(v) = HeaderValue::from_str(&format!(
+                "jm_aura_gid={g}; Path=/; Max-Age=31536000; SameSite=Lax"
+            )) {
+                resp.headers_mut().append(header::SET_COOKIE, v);
+            }
         }
     }
-    let cutoff = now() - 120;
+    let cutoff = now() - 1800;
     st.online.retain(|_, v| *v > cutoff);
     resp
 }
@@ -349,6 +360,18 @@ fn bytes_resp(data: Bytes, ct: &str, cache: &str) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_str(cache).unwrap_or(HeaderValue::from_static("no-cache")),
     );
+    if cache.starts_with("public") {
+        r.headers_mut().insert(
+            HeaderName::from_static("cdn-cache-control"),
+            HeaderValue::from_str(cache)
+                .unwrap_or(HeaderValue::from_static("public, max-age=604800")),
+        );
+        r.headers_mut().insert(
+            HeaderName::from_static("cloudflare-cdn-cache-control"),
+            HeaderValue::from_str(cache)
+                .unwrap_or(HeaderValue::from_static("public, max-age=604800")),
+        );
+    }
     r.headers_mut().insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&len.to_string()).unwrap(),
@@ -697,7 +720,9 @@ pub async fn site_logout(State(st): State<AppState>, req: Request<Body>) -> Resp
     resp
 }
 pub async fn site_online(State(st): State<AppState>) -> Json<Value> {
-    env(json!({"online":st.online.len()}))
+    let cutoff = now() - 120;
+    let n = st.online.iter().filter(|x| *x.value() >= cutoff).count();
+    env(json!({"online":n}))
 }
 fn announcement_text(st: &AppState) -> String {
     crate::admin::content_text(&st.store, "announcement")
@@ -1031,7 +1056,7 @@ pub async fn v2_categories(
                             String::new()
                         } else {
                             format!(
-                                "/api/image-proxy?url={}",
+                                "/api/image-proxy.jpg?url={}",
                                 url::form_urlencoded::byte_serialize(raw.as_bytes())
                                     .collect::<String>()
                             )
@@ -1062,6 +1087,7 @@ pub async fn v2_search(
 ) -> Response {
     let page = qv(&q, "page", "1");
     let kw = qv(&q, "q", "");
+    st.stats.record_search(&src, &kw);
     let packed_key = format!("v2search:{src}:{kw}:{page}");
     if uncached_rule(&st, &id, &src) {
         if let Some(r) = packed_lookup(&packed_key, &h) {
@@ -1448,12 +1474,22 @@ async fn v2_comic_data(st: &AppState, id: &Identity, src: &str, cid: &str) -> Js
         Err(e) => fail(1002, &e),
     }
 }
+fn envelope_title(x: &Json<Value>) -> String {
+    x.0.pointer("/data/title")
+        .and_then(|v| v.as_str())
+        .or_else(|| x.0.pointer("/data/name").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
 pub async fn v2_comic(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
     Path((src, cid)): Path<(String, String)>,
     h: HeaderMap,
 ) -> Response {
+    st.stats
+        .record_work(&src, &cid, crate::stats::WorkEvent::Detail, "");
     if src == "jm" {
         let cacheable = uncached_rule(&st, &id, &src) && !local_fav(&st, &id.user, &cid);
         let key = format!("comic:{cid}");
@@ -1463,12 +1499,15 @@ pub async fn v2_comic(
             }
         }
         let x = v2_comic_data(&st, &id, &src, &cid).await;
+        st.stats.title_work(&src, &cid, &envelope_title(&x));
         if cacheable && x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
             return packed_json(key, 900, &h, x.0.get("data").cloned().unwrap_or(json!({})));
         }
         return x.into_response();
     }
-    v2_comic_data(&st, &id, &src, &cid).await.into_response()
+    let x = v2_comic_data(&st, &id, &src, &cid).await;
+    st.stats.title_work(&src, &cid, &envelope_title(&x));
+    x.into_response()
 }
 struct ChapterViewEntry {
     exp: i64,
@@ -1637,18 +1676,30 @@ async fn v2_chapter_data(st: &AppState, id: &Identity, src: &str, cid: &str) -> 
     }
 }
 
+fn chapter_work_id(src: &str, cid: &str) -> String {
+    if src == "bika" {
+        cid.split(':').next().unwrap_or(cid).to_string()
+    } else {
+        cid.to_string()
+    }
+}
+
 pub async fn v2_chapter(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
     Path((src, cid)): Path<(String, String)>,
     h: HeaderMap,
 ) -> Response {
+    let work_id = chapter_work_id(&src, &cid);
+    st.stats
+        .record_work(&src, &work_id, crate::stats::WorkEvent::Read, "");
     if src == "jm" {
         let key = format!("chapter:{cid}");
         if let Some(r) = packed_lookup(&key, &h) {
             return r;
         }
         let x = v2_chapter_data(&st, &id, &src, &cid).await;
+        st.stats.title_work(&src, &work_id, &envelope_title(&x));
         if x.0.get("st").and_then(|v| v.as_i64()) == Some(1001)
             && chapter_view_cached(&cid).is_some()
         {
@@ -1662,12 +1713,15 @@ pub async fn v2_chapter(
             return r;
         }
         let x = v2_chapter_data(&st, &id, &src, &cid).await;
+        st.stats.title_work(&src, &work_id, &envelope_title(&x));
         if x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
             return packed_json(key, 1800, &h, x.0.get("data").cloned().unwrap_or(json!({})));
         }
         return x.into_response();
     }
-    v2_chapter_data(&st, &id, &src, &cid).await.into_response()
+    let x = v2_chapter_data(&st, &id, &src, &cid).await;
+    st.stats.title_work(&src, &work_id, &envelope_title(&x));
+    x.into_response()
 }
 pub fn bika_img_kind(file_server: &str, pathv: &str, kind: &str) -> String {
     let mut u = file_server.trim().to_string();
@@ -2144,7 +2198,7 @@ async fn bika_chapter_detail(st: &AppState, id: &Identity, key: &str) -> Json<Va
                 Value::Null
             } else {
                 json!(format!(
-                    "/api/image-proxy?url={}",
+                    "/api/image-proxy.jpg?url={}",
                     url::form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>()
                 ))
             };
@@ -2206,11 +2260,19 @@ pub async fn image_proxy(
                 .transform(key, &src, move |b| crate::img::thumb(b, w))
                 .await
             {
-                return bytes_resp(v.0.clone(), &v.1, "public, max-age=604800");
+                return bytes_resp(
+                    v.0.clone(),
+                    &v.1,
+                    "public, max-age=604800, stale-while-revalidate=86400, stale-if-error=86400",
+                );
             }
         }
     }
-    bytes_resp(raw.0.clone(), &raw.1, "public, max-age=604800")
+    bytes_resp(
+        raw.0.clone(),
+        &raw.1,
+        "public, max-age=604800, stale-while-revalidate=86400, stale-if-error=86400",
+    )
 }
 pub async fn chapter_image(
     State(st): State<AppState>,
@@ -2265,10 +2327,14 @@ pub async fn chapter_image(
             })
             .await
         {
-            return bytes_resp(v.0.clone(), &v.1, "public, max-age=31536000");
+            return bytes_resp(v.0.clone(), &v.1, "public, max-age=31536000, immutable, stale-while-revalidate=86400, stale-if-error=86400");
         }
     }
-    bytes_resp(raw.0.clone(), &raw.1, "public, max-age=31536000")
+    bytes_resp(
+        raw.0.clone(),
+        &raw.1,
+        "public, max-age=31536000, immutable, stale-while-revalidate=86400, stale-if-error=86400",
+    )
 }
 
 fn aura_doc_mut<'a>(d: &'a mut Value, user: &str) -> &'a mut serde_json::Map<String, Value> {
@@ -2716,7 +2782,7 @@ pub async fn v2_profile(
                     Value::Null
                 } else {
                     json!(format!(
-                        "/api/image-proxy?url={}",
+                        "/api/image-proxy.jpg?url={}",
                         url::form_urlencoded::byte_serialize(rawav.as_bytes()).collect::<String>()
                     ))
                 };
@@ -3176,7 +3242,7 @@ fn bika_comment_node(item: &Value) -> Value {
         Value::Null
     } else {
         json!(format!(
-            "/api/image-proxy?url={}",
+            "/api/image-proxy.jpg?url={}",
             url::form_urlencoded::byte_serialize(rawav.as_bytes()).collect::<String>()
         ))
     };
@@ -3786,6 +3852,8 @@ pub async fn dl_create(
             "无损下载为爱发电赞助者专享，请在「设置」中绑定赞助订单号",
         );
     }
+    st.stats
+        .record_work(&src, &comic, crate::stats::WorkEvent::Download, &title);
     let task = json!({"task_id":tid,"album_id":comic,"album_title":title,"status":"queued","stage":"queued","message":"排队中","total_images":0,"downloaded_images":0,"total_zip_files":0,"zipped_files":0,"percent":0,"chapters":chapters,"source":src,"owner":id.site_user,"identity":identity,"lossless":lossless,"created_at":now()});
     st.dl.insert(tid.clone(), task.clone());
     st.dl.persist(&st.store);

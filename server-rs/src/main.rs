@@ -5,6 +5,7 @@ mod img;
 mod jm;
 mod s2t;
 mod state;
+mod stats;
 mod util;
 use mimalloc::MiMalloc;
 #[global_allocator]
@@ -13,7 +14,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 mod api;
 use admin::{
     admin_honeypot, admin_honeypot_login, content_block, content_blocks, sw_content_delete,
-    sw_content_list, sw_content_save, sw_login, sw_logout,
+    sw_content_list, sw_content_save, sw_login, sw_logout, sw_stats,
 };
 use api::*;
 use axum::{
@@ -37,14 +38,18 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+    let store = state::Store::new();
+    let stats = stats::Stats::new(&store);
     let st = AppState {
-        store: state::Store::new(),
+        store: store.clone(),
         jm: jm::Jm::new(),
         bika: bika::Bika::new(),
         img: img::Img::new(),
         dl: download::Dl::new(),
         online: Arc::new(dashmap::DashMap::new()),
+        stats,
     };
+    st.stats.spawn_persist(store.clone());
     st.jm.warmup().await;
     st.dl.restore(&st.store);
     st.dl.spawn_cleanup();
@@ -89,6 +94,7 @@ async fn main() {
         .route("/api/content", get(content_blocks))
         .route("/api/content/{key}", get(content_block))
         .route("/api/sliverwhale/session", post(sw_login).delete(sw_logout))
+        .route("/api/sliverwhale/stats", get(sw_stats))
         .route(
             "/api/sliverwhale/content",
             get(sw_content_list).post(sw_content_save),
@@ -123,6 +129,7 @@ async fn main() {
             get(reader_settings_get).put(reader_settings_put),
         )
         .route("/api/image-proxy", get(image_proxy))
+        .route("/api/image-proxy.jpg", get(image_proxy))
         .route(
             "/api/chapter_image/{photo_id}/{image_name}",
             get(chapter_image),

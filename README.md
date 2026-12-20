@@ -215,6 +215,7 @@ cp -a /path/to/data /path/to/data.backup
 | `JM_AURA_ADMIN_TOKEN` | 内容运营后台高强度令牌；默认至少 24 字符，留空则关闭后台 | 空 |
 | `JM_AURA_ADMIN_TOKEN_FILE` | 从文件读取管理令牌，优先避免 Docker env 泄露；文件建议 `chmod 600` | 空 |
 | `JM_AURA_ADMIN_TOKEN_MIN_LEN` | 管理令牌最低长度；仅在明确接受较低强度时调整，范围 12–128 | `24` |
+| `JM_AURA_DASHBOARD` | 设为 `1/true/on` 才开放 `/sliverwhale` 低开销仪表盘统计接口 | 关闭 |
 | `JM_AURA_RECOMMEND_ADMIN` | 社区兜底管理员用户名 | `Tom6814` |
 | `JM_AURA_AFDIAN_USER_ID` | 爱发电开放接口 user_id | 空，赞助功能降级 |
 | `JM_AURA_AFDIAN_TOKEN` | 爱发电开放接口 token | 空，赞助功能降级 |
@@ -259,6 +260,7 @@ cp -a /path/to/data /path/to/data.backup
 | `afdian_bindings.json` | 爱发电订单号绑定 |
 | `jm.json` | 用户资料、收藏状态等缓存 |
 | `content_blocks.json` | 公告、官语与自定义内容板块 |
+| `stats_counters.json` | 低开销聚合统计：作品热度、搜索词、请求计数，不包含 IP |
 | `admin_audit.log` | 内容后台成功登录和变更审计，不记录正文 |
 | `download_tasks.json` | 当前下载/导出任务快照 |
 | `downloads/` | ZIP/TXT 产物与任务临时文件 |
@@ -273,7 +275,7 @@ cp -a /path/to/data /path/to/data.backup
 
 - 分块乱序图默认由浏览器本地还原，服务端不重复消耗 CPU；
 - 本地还原失败时回退服务端反置乱；
-- 图片代理支持宽度缩放，缩放结果缓存；
+- 图片代理支持宽度缩放，缩放结果缓存；新封面代理路径以 `.jpg` 结尾并返回 CDN 专用缓存头，便于 Cloudflare 边缘缓存，降低源站带宽和 CPU；
 - iOS 阅读器限制同时持有的画布数量，避免 WebKit 位图上限导致黑页；
 - 登录用户的阅读器设置保存在服务端，换设备可恢复。
 
@@ -302,6 +304,8 @@ cp -a /path/to/data /path/to/data.backup
 真实后台入口是 `/sliverwhale`，复用主站 React + Material UI 主题和导航，但它是独立懒加载 chunk，普通浏览页面不会下载后台代码。`/admin` 是刻意保留的静态蜜罐登录页，任何登录请求都会失败，不查数据库、不写日志、不访问上游，几乎不消耗资源。
 
 后台当前内置 `announcement`（公告）、`about`（关于页正文）与 `official_copy`（官语/备用官方文案）三个板块，也可以新增自定义板块。公开读取接口为 `GET /api/content` 与 `GET /api/content/{key}`；`/api/config` 同时继续返回 `announcement` 并附带 `about` / `official_copy`，前端公告弹窗和关于页会直接使用动态内容。
+
+后台顶部还有低开销仪表盘：复用现有在线会话统计，展示 2/5/30 分钟活跃会话、登录/游客构成、RPS、平均/p95 延迟、5xx、进程 RSS/CPU、下载任务数、上游与图片缓存命中率、24 小时热门作品和热门搜索。统计只在请求路径里做内存原子计数，不记录 IP 或完整访问日志；作品与搜索计数每分钟聚合并原子写入 `stats_counters.json`，只有管理员打开后台时才排序 Top 数据，普通用户不需要额外心跳请求。
 
 安全设计按“路径一定会被扫到”处理，而不是依赖路径保密：
 

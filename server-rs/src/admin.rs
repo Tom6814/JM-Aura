@@ -66,6 +66,16 @@ fn admin_token_min_len() -> usize {
 fn admin_enabled() -> bool {
     admin_token().len() >= admin_token_min_len()
 }
+fn dashboard_enabled() -> bool {
+    matches!(
+        std::env::var("JM_AURA_DASHBOARD")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
 fn ct_eq(a: &str, b: &str) -> bool {
     use sha2::Digest;
     let ah = sha2::Sha256::digest(a.as_bytes());
@@ -480,6 +490,27 @@ pub async fn sw_logout(h: HeaderMap) -> Response {
     );
     no_store(r)
 }
+pub async fn sw_stats(
+    State(st): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+) -> Response {
+    let ip = ip_key(addr);
+    if !dashboard_enabled() {
+        return hidden();
+    }
+    let Some(auth) = admin_auth(&h, false, &ip) else {
+        return hidden();
+    };
+    let cache = json!({
+        "upstream_api": st.jm.cache_stats(),
+        "packed_responses": crate::api::json_resp_cache_stats(),
+        "images": st.img.stats(),
+    });
+    let snap = st.stats.snapshot(&st.online, cache, st.dl.tasks.len());
+    no_store(Json(ok(json!({"stats":snap,"csrf":csrf_for(&auth)}))).into_response())
+}
+
 pub async fn sw_content_list(
     State(_st): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -493,7 +524,7 @@ pub async fn sw_content_list(
     let doc = content_doc(&st.store);
     no_store(
         Json(ok(
-            json!({"blocks":sorted_blocks(&doc,false),"csrf":csrf_for(&auth)}),
+            json!({"blocks":sorted_blocks(&doc,false),"csrf":csrf_for(&auth),"stats_enabled":dashboard_enabled()}),
         ))
         .into_response(),
     )

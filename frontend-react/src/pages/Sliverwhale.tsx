@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import Alert from '@mui/material/Alert'
 import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
@@ -8,6 +8,7 @@ import Chip from '@mui/material/Chip'
 import Divider from '@mui/material/Divider'
 import FormControlLabel from '@mui/material/FormControlLabel'
 import MenuItem from '@mui/material/MenuItem'
+import LinearProgress from '@mui/material/LinearProgress'
 import Paper from '@mui/material/Paper'
 import Stack from '@mui/material/Stack'
 import Switch from '@mui/material/Switch'
@@ -15,6 +16,14 @@ import TextField from '@mui/material/TextField'
 import Typography from '@mui/material/Typography'
 import AddCircleOutlineIcon from '@mui/icons-material/AddCircleOutline'
 import ArticleOutlinedIcon from '@mui/icons-material/ArticleOutlined'
+import DashboardOutlinedIcon from '@mui/icons-material/DashboardOutlined'
+import DownloadOutlinedIcon from '@mui/icons-material/DownloadOutlined'
+import MemoryOutlinedIcon from '@mui/icons-material/MemoryOutlined'
+import PeopleOutlineIcon from '@mui/icons-material/PeopleOutline'
+import SearchOutlinedIcon from '@mui/icons-material/SearchOutlined'
+import SpeedOutlinedIcon from '@mui/icons-material/SpeedOutlined'
+import TrendingUpOutlinedIcon from '@mui/icons-material/TrendingUpOutlined'
+import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined'
 import CampaignOutlinedIcon from '@mui/icons-material/CampaignOutlined'
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline'
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
@@ -35,6 +44,56 @@ interface ContentBlock {
   sort: number
   created_at?: number
   updated_at?: number
+}
+
+interface StatsSnapshot {
+  generated_at?: number
+  online?: {
+    active_2m?: number
+    active_5m?: number
+    active_30m?: number
+    guest_sessions_30m?: number
+    logged_sessions_30m?: number
+    logged_accounts_30m?: number
+  }
+  requests?: {
+    total?: number
+    errors?: number
+    rps_10s?: number
+    rps_60s?: number
+    avg_ms?: number
+    p95_ms?: number
+    groups?: Array<{ group?: string; requests?: number; errors?: number; avg_ms?: number }>
+  }
+  process?: { rss_bytes?: number; cpu_percent?: number; downloads?: number }
+  cache?: {
+    upstream_api?: { entries?: number; bytes?: number; hits?: number; upstream_misses?: number; swr_hits?: number; singleflight_hits?: number }
+    packed_responses?: { entries?: number; bytes?: number; hits?: number; misses?: number }
+    images?: {
+      raw_entries?: number
+      raw_bytes?: number
+      raw_hits?: number
+      raw_misses?: number
+      processed_entries?: number
+      processed_bytes?: number
+      processed_hits?: number
+      processed_misses?: number
+    }
+  }
+  top_works?: Array<{
+    key?: string
+    source?: string
+    id?: string
+    title?: string
+    detail_24h?: number
+    read_24h?: number
+    download_24h?: number
+    total_24h?: number
+    detail_total?: number
+    read_total?: number
+    download_total?: number
+  }>
+  top_searches?: Array<{ key?: string; count?: number }>
 }
 
 interface Envelope<T> {
@@ -65,6 +124,22 @@ function fmtTime(sec?: number): string {
   return new Date(sec < 1_000_000_000_000 ? sec * 1000 : sec).toLocaleString()
 }
 
+function fmtNum(v?: number, digits = 0): string {
+  return (v ?? 0).toLocaleString(undefined, { maximumFractionDigits: digits })
+}
+
+function fmtBytes(v?: number): string {
+  const n = v ?? 0
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`
+  return `${(n / 1024).toFixed(0)} KB`
+}
+
+function hitRate(x?: { hits?: number; misses?: number }): number {
+  const total = (x?.hits ?? 0) + (x?.misses ?? 0)
+  return total ? ((x?.hits ?? 0) * 100) / total : 0
+}
+
 function blockIcon(key: string) {
   if (key === 'announcement') return <CampaignOutlinedIcon color="primary" />
   if (key === 'about' || key === 'official_copy') return <InfoOutlinedIcon color="primary" />
@@ -77,6 +152,8 @@ export default function Sliverwhale() {
   const [stage, setStage] = useState<'loading' | 'login' | 'ready'>('loading')
   const [token, setToken] = useState('')
   const [blocks, setBlocks] = useState<ContentBlock[]>([])
+  const [stats, setStats] = useState<StatsSnapshot | null>(null)
+  const [statsEnabled, setStatsEnabled] = useState(true)
   const [drafts, setDrafts] = useState<Record<string, ContentBlock>>({})
   const [newKey, setNewKey] = useState('')
   const [newTitle, setNewTitle] = useState('')
@@ -93,11 +170,19 @@ export default function Sliverwhale() {
     setStage('login')
   }
 
-  const load = async () => {
-    const data = await swRequest<{ blocks: ContentBlock[]; csrf?: string }>('/content')
+  const loadStats = async () => {
+    const data = await swRequest<{ stats: StatsSnapshot; csrf?: string }>('/stats')
     if (data.csrf) csrfRef.current = data.csrf
+    setStats(data.stats || null)
+  }
+
+  const load = async () => {
+    const data = await swRequest<{ blocks: ContentBlock[]; csrf?: string; stats_enabled?: boolean }>('/content')
+    if (data.csrf) csrfRef.current = data.csrf
+    setStatsEnabled(data.stats_enabled !== false)
     applyBlocks(data.blocks || [])
     setStage('ready')
+    if (data.stats_enabled !== false) await loadStats().catch(() => undefined)
   }
 
   useEffect(() => {
@@ -105,6 +190,17 @@ export default function Sliverwhale() {
     load().catch(() => setStage('login'))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (stage !== 'ready' || !statsEnabled) return undefined
+    const timer = window.setInterval(() => {
+      loadStats().catch((e) => {
+        if (e instanceof Error && e.message === 'unauthorized') failAuth()
+      })
+    }, 10_000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, statsEnabled])
 
   const login = async () => {
     if (!token.trim() || busy) return
@@ -134,6 +230,8 @@ export default function Sliverwhale() {
     }
     csrfRef.current = ''
     setBlocks([])
+    setStats(null)
+    setStatsEnabled(true)
     setDrafts({})
     setStage('login')
     setBusy(false)
@@ -270,6 +368,8 @@ export default function Sliverwhale() {
         管理公告、关于页正文、官语及未来扩展板块。公开接口只返回已启用内容；所有写操作都经过独立会话与 CSRF 校验。
       </Typography>
 
+      {statsEnabled && <Dashboard stats={stats} />}
+
       <Card sx={{ borderRadius: 3 }}>
         <CardContent>
           <SectionTitle>
@@ -387,5 +487,140 @@ export default function Sliverwhale() {
         )
       })}
     </Stack>
+  )
+}
+
+function MetricCard({ icon, label, value, hint }: { icon: ReactNode; label: string; value: string; hint: string }) {
+  return (
+    <Card sx={{ borderRadius: 3, height: '100%' }}>
+      <CardContent sx={{ p: 2 }}>
+        <Stack direction="row" spacing={1.25} alignItems="center">
+          <Box sx={{ display: 'grid', placeItems: 'center', width: 42, height: 42, borderRadius: 2, bgcolor: 'aura.secondaryContainer', color: 'aura.onSecondaryContainer', flexShrink: 0 }}>
+            {icon}
+          </Box>
+          <Box sx={{ minWidth: 0 }}>
+            <Typography variant="caption" color="text.secondary">{label}</Typography>
+            <Typography variant="h6" fontWeight={800} noWrap>{value}</Typography>
+            <Typography variant="caption" color="text.secondary" noWrap>{hint}</Typography>
+          </Box>
+        </Stack>
+      </CardContent>
+    </Card>
+  )
+}
+
+function Dashboard({ stats }: { stats: StatsSnapshot | null }) {
+  if (!stats) {
+    return (
+      <Card sx={{ borderRadius: 3 }}>
+        <CardContent>
+          <SectionTitle><DashboardOutlinedIcon /> 仪表盘</SectionTitle>
+          <Typography variant="body2" color="text.secondary">正在加载低开销运行统计…</Typography>
+          <LinearProgress sx={{ mt: 2, borderRadius: 1 }} />
+        </CardContent>
+      </Card>
+    )
+  }
+  const online = stats.online || {}
+  const req = stats.requests || {}
+  const proc = stats.process || {}
+  const cache = stats.cache || {}
+  const images = cache.images || {}
+  const packedHit = hitRate(cache.packed_responses)
+  const upstreamHit = hitRate({ hits: cache.upstream_api?.hits, misses: cache.upstream_api?.upstream_misses })
+  const rawImgHit = hitRate({ hits: images.raw_hits, misses: images.raw_misses })
+  const outImgHit = hitRate({ hits: images.processed_hits, misses: images.processed_misses })
+  const works = stats.top_works || []
+  const maxWork = Math.max(1, ...works.slice(0, 8).map((x) => x.total_24h || 0))
+  const groups = (req.groups || []).slice(0, 6)
+  const searches = stats.top_searches || []
+
+  return (
+    <Card sx={{ borderRadius: 3 }}>
+      <CardContent>
+        <Stack spacing={2}>
+          <SectionTitle action={<Typography variant="caption" color="text.secondary">更新于 {fmtTime(stats.generated_at)}</Typography>}>
+            <DashboardOutlinedIcon /> 仪表盘
+          </SectionTitle>
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)', lg: 'repeat(4, 1fr)' }, gap: 1.5 }}>
+            <MetricCard icon={<PeopleOutlineIcon />} label="活跃会话" value={fmtNum(online.active_2m)} hint={`5分钟 ${fmtNum(online.active_5m)} · 30分钟 ${fmtNum(online.active_30m)}`} />
+            <MetricCard icon={<SpeedOutlinedIcon />} label="请求速度" value={`${fmtNum(req.rps_10s, 1)}/s`} hint={`60秒均值 ${fmtNum(req.rps_60s, 1)}/s · p95 ${fmtNum(req.p95_ms)}ms`} />
+            <MetricCard icon={<MemoryOutlinedIcon />} label="进程资源" value={fmtBytes(proc.rss_bytes)} hint={`CPU ${fmtNum(proc.cpu_percent, 1)}% · 下载任务 ${fmtNum(proc.downloads)}`} />
+            <MetricCard icon={<VisibilityOutlinedIcon />} label="账号构成" value={fmtNum(online.logged_accounts_30m)} hint={`登录会话 ${fmtNum(online.logged_sessions_30m)} · 游客 ${fmtNum(online.guest_sessions_30m)}`} />
+          </Box>
+
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1.3fr 1fr' }, gap: 1.5 }}>
+            <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
+              <Typography variant="subtitle1" fontWeight={700} sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
+                <TrendingUpOutlinedIcon color="primary" /> 24小时热门作品
+              </Typography>
+              {works.length === 0 ? (
+                <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>还没有聚合数据；统计从现在开始累积。</Typography>
+              ) : (
+                <Stack spacing={1.25} sx={{ mt: 1.5 }}>
+                  {works.slice(0, 8).map((w) => (
+                    <Box key={w.key}>
+                      <Stack direction="row" spacing={1} alignItems="baseline" justifyContent="space-between">
+                        <Typography variant="body2" fontWeight={600} noWrap sx={{ maxWidth: '78%' }}>
+                          {w.title || w.id} <Typography component="span" variant="caption" color="text.secondary">{w.source} #{w.id}</Typography>
+                        </Typography>
+                        <Typography variant="body2" fontWeight={800}>{fmtNum(w.total_24h)}</Typography>
+                      </Stack>
+                      <LinearProgress variant="determinate" value={((w.total_24h || 0) * 100) / maxWork} sx={{ height: 6, borderRadius: 3, mt: 0.5 }} />
+                      <Typography variant="caption" color="text.secondary">
+                        详情 {fmtNum(w.detail_24h)} · 阅读 {fmtNum(w.read_24h)} · 下载 {fmtNum(w.download_24h)} · 累计 {fmtNum((w.detail_total || 0) + (w.read_total || 0) + (w.download_total || 0))}
+                      </Typography>
+                    </Box>
+                  ))}
+                </Stack>
+              )}
+            </Paper>
+
+            <Stack spacing={1.5}>
+              <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
+                <Typography variant="subtitle1" fontWeight={700} sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
+                  <DownloadOutlinedIcon color="primary" /> 缓存与请求健康
+                </Typography>
+                <Stack spacing={1} sx={{ mt: 1 }}>
+                  {[
+                    ['预压缩响应', packedHit, fmtBytes(cache.packed_responses?.bytes)],
+                    ['上游 API', upstreamHit, fmtBytes(cache.upstream_api?.bytes)],
+                    ['原图缓存', rawImgHit, fmtBytes(images.raw_bytes)],
+                    ['处理后图片', outImgHit, fmtBytes(images.processed_bytes)],
+                  ].map(([label, rate, size]) => (
+                    <Box key={String(label)}>
+                      <Stack direction="row" justifyContent="space-between"><Typography variant="caption">{label}</Typography><Typography variant="caption">{fmtNum(Number(rate), 1)}% · {size}</Typography></Stack>
+                      <LinearProgress variant="determinate" value={Number(rate) || 0} sx={{ height: 5, borderRadius: 3 }} />
+                    </Box>
+                  ))}
+                  <Typography variant="caption" color="text.secondary">
+                    总请求 {fmtNum(req.total)} · 5xx {fmtNum(req.errors)} · 平均 {fmtNum(req.avg_ms)}ms
+                  </Typography>
+                </Stack>
+              </Paper>
+
+              <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
+                <Typography variant="subtitle1" fontWeight={700} sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
+                  <SearchOutlinedIcon color="primary" /> 热门搜索与入口
+                </Typography>
+                <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
+                  {searches.slice(0, 8).map((x) => <Chip key={x.key} size="small" label={`${(x.key || '').replace(/^[^:]+:/, '')} ×${fmtNum(x.count)}`} />)}
+                  {searches.length === 0 && <Typography variant="caption" color="text.secondary">暂无搜索统计</Typography>}
+                </Stack>
+                <Divider sx={{ my: 1.25 }} />
+                <Stack spacing={0.5}>
+                  {groups.map((g) => (
+                    <Stack key={g.group} direction="row" justifyContent="space-between">
+                      <Typography variant="caption" color="text.secondary">{g.group}</Typography>
+                      <Typography variant="caption">{fmtNum(g.requests)} 次 · {fmtNum(g.avg_ms)}ms</Typography>
+                    </Stack>
+                  ))}
+                </Stack>
+              </Paper>
+            </Stack>
+          </Box>
+        </Stack>
+      </CardContent>
+    </Card>
   )
 }
