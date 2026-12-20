@@ -438,6 +438,23 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
         );
         h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
+    // 后台现在复用主站 SPA，因此整个静态入口都按同源应用处理：
+    // 脚本只允许本站构建产物；MUI/Emotion 需要 inline style，但脚本不放行 inline。
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'",
+        ),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
     r
 }
 

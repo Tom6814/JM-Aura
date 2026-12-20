@@ -568,7 +568,7 @@ pub async fn sw_content_delete(
     if admin_auth(&h, true, &ip).is_none() {
         return hidden();
     }
-    if key == "announcement" || key == "about" {
+    if key == "announcement" || key == "about" || key == "official_copy" {
         return no_store(
             (
                 StatusCode::BAD_REQUEST,
@@ -599,25 +599,6 @@ pub async fn sw_content_delete(
     no_store(Json(ok(json!({"deleted":existed}))).into_response())
 }
 
-pub async fn sw_page() -> Response {
-    let nonce = random_b64(16);
-    let html = SW_HTML.replace("__CSP_NONCE__", &nonce);
-    let mut r = Response::new(axum::body::Body::from(html));
-    let h = r.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&format!(
-            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-        ))
-        .unwrap_or(HeaderValue::from_static("default-src 'none'")),
-    );
-    no_store(r)
-}
-
 pub async fn admin_honeypot() -> Response {
     static_page(HONEYPOT_HTML, StatusCode::OK)
 }
@@ -640,21 +621,3 @@ fn static_page(html: &'static str, status: StatusCode) -> Response {
 
 const HONEYPOT_HTML: &str = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>管理后台</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f4f6;font-family:system-ui,-apple-system,sans-serif}form{width:min(360px,90vw);padding:32px;border-radius:12px;background:white;box-shadow:0 10px 35px #0001}h1{font-size:22px;margin:0 0 24px}input{width:100%;box-sizing:border-box;margin:8px 0 14px;padding:11px;border:1px solid #d1d5db;border-radius:7px}button{width:100%;padding:11px;border:0;border-radius:7px;background:#2563eb;color:white;font-weight:650}</style></head><body><form method="post" action="/admin/login"><h1>管理后台</h1><label>用户名<input name="username" autocomplete="username" required></label><label>密码<input name="password" type="password" autocomplete="current-password" required></label><button>登录</button></form></body></html>"#;
 const HONEYPOT_FAIL_HTML: &str = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>管理后台</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f4f6;font-family:system-ui,-apple-system,sans-serif}.box{width:min(360px,90vw);padding:32px;border-radius:12px;background:white;box-shadow:0 10px 35px #0001;text-align:center}a{color:#2563eb}</style></head><body><div class="box"><h1>登录失败</h1><p>用户名或密码错误。</p><p><a href="/admin">返回登录</a></p></div></body></html>"#;
-
-const SW_HTML: &str = r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>内容运营</title><style>
-:root{color-scheme:light dark}body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f6f7f9;color:#172033}main{max-width:920px;margin:0 auto;padding:28px 16px}section{background:white;border:1px solid #e5e7eb;border-radius:12px;padding:18px;margin:14px 0;box-shadow:0 1px 3px #00000008}h1{font-size:24px;margin:0 0 14px}h2{font-size:18px;margin:0 0 12px}label{display:block;font-size:13px;color:#556;margin:10px 0 5px}input,textarea,select{box-sizing:border-box;width:100%;padding:10px;border:1px solid #ccd2dd;border-radius:8px;font:inherit;background:white;color:#172033}textarea{min-height:150px;resize:vertical;line-height:1.55}button{border:0;border-radius:8px;background:#1d4ed8;color:white;padding:9px 14px;font-weight:650;cursor:pointer}button.secondary{background:#6b7280}button.danger{background:#b91c1c}.row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.row>*{flex:1}.row button{flex:0 0 auto}.muted{color:#687385;font-size:12px}.error{color:#b91c1c}.ok{color:#047857}.hidden{display:none}.top{display:flex;justify-content:space-between;align-items:center}.check{display:flex;gap:6px;align-items:center}.check input{width:auto}@media(prefers-color-scheme:dark){body{background:#111827;color:#e5e7eb}section,input,textarea,select{background:#1f2937;color:#e5e7eb;border-color:#374151}label,.muted{color:#9ca3af}}
-</style></head><body><main><div class="top"><h1>内容运营</h1><button id="logout" class="secondary hidden">退出</button></div><section id="loginBox"><h2>管理员登录</h2><form id="loginForm"><label>管理令牌</label><input id="token" type="password" autocomplete="current-password" required><p><button>进入</button></p></form><p class="muted">令牌不会写入页面；会话 12 小时过期。</p></section><div id="app" class="hidden"><section><h2>新增板块</h2><div class="row"><div><label>Key（英文/数字/_/-）</label><input id="newKey" maxlength="32" placeholder="notice_bar"></div><div><label>标题</label><input id="newTitle" maxlength="80" placeholder="新板块"></div><button id="create">创建</button></div></section><div id="blocks"></div></div><p id="msg" class="muted"></p></main><template id="blockTpl"><section class="block"><h2 class="title"></h2><p class="muted meta"></p><label>标题</label><input class="bTitle" maxlength="80"><label>内容</label><textarea class="bContent" maxlength="20000"></textarea><div class="row"><div><label>格式</label><select class="bFormat"><option value="markdown">Markdown/白名单 HTML</option><option value="text">纯文本</option></select></div><div><label>排序</label><input class="bSort" type="number" min="-9999" max="9999"></div><label class="check"><input class="bEnabled" type="checkbox">启用</label><button class="save">保存</button><button class="del danger">删除</button></div></section></template><script nonce="__CSP_NONCE__">
-'use strict';
-const $=x=>document.querySelector(x),msg=$('#msg'),api='/api/sliverwhale';let csrf='';
-function say(t,ok){msg.textContent=t;msg.className=ok?'ok':'error'}
-async function req(path,opt){const o=opt||{};o.headers=Object.assign({'content-type':'application/json'},o.headers||{});if(csrf)o.headers['x-admin-csrf']=csrf;const r=await fetch(api+path,o);if(r.status===404)throw new Error('unauthorized');const j=await r.json().catch(()=>({msg:'请求失败'}));if(!r.ok||j.st!==1001)throw new Error(j.msg||'请求失败');return j.data}
-async function load(){const d=await req('/content');csrf=d.csrf||csrf;$('#loginBox').classList.add('hidden');$('#app').classList.remove('hidden');$('#logout').classList.remove('hidden');render(d.blocks||[])}
-function render(blocks){const box=$('#blocks');box.textContent='';for(const b of blocks){const node=$('#blockTpl').content.cloneNode(true),sec=node.querySelector('.block');sec.dataset.key=b.key;node.querySelector('.title').textContent=(b.title||b.key)+'（'+b.key+'）';node.querySelector('.meta').textContent='更新于 '+new Date(b.updated_at||0).toLocaleString()+' · '+(b.content||'').length+' 字';node.querySelector('.bTitle').value=b.title||'';node.querySelector('.bContent').value=b.content||'';node.querySelector('.bFormat').value=b.format||'markdown';node.querySelector('.bSort').value=b.sort||0;node.querySelector('.bEnabled').checked=!!b.enabled;const fixed=b.key==='announcement'||b.key==='official_copy';node.querySelector('.del').classList.toggle('hidden',fixed);node.querySelector('.save').onclick=()=>save(sec);node.querySelector('.del').onclick=()=>del(sec);box.appendChild(node)}}
-function blockFrom(sec){return{key:sec.dataset.key,title:sec.querySelector('.bTitle').value,content:sec.querySelector('.bContent').value,format:sec.querySelector('.bFormat').value,sort:Number(sec.querySelector('.bSort').value||0),enabled:sec.querySelector('.bEnabled').checked}}
-async function save(sec){try{await req('/content',{method:'POST',body:JSON.stringify(blockFrom(sec))});say('已保存',true);await load()}catch(e){say(e.message||'保存失败')}}
-async function del(sec){if(!confirm('确定删除这个板块？'))return;try{await req('/content/'+encodeURIComponent(sec.dataset.key),{method:'DELETE'});say('已删除',true);await load()}catch(e){say(e.message||'删除失败')}}
-$('#loginForm').onsubmit=async ev=>{ev.preventDefault();try{const d=await req('/session',{method:'POST',body:JSON.stringify({token:$('#token').value})});csrf=d.csrf||'';$('#token').value='';say('');await load()}catch(e){say('登录失败或后台未启用')}};
-$('#create').onclick=async()=>{const key=$('#newKey').value.trim(),title=$('#newTitle').value.trim();if(!key||!title){say('请填写 key 和标题');return}try{await req('/content',{method:'POST',body:JSON.stringify({key,title,content:'',format:'markdown',enabled:false,sort:100})});$('#newKey').value='';$('#newTitle').value='';say('已创建',true);await load()}catch(e){say(e.message||'创建失败')}};
-$('#logout').onclick=async()=>{try{await req('/session',{method:'DELETE'})}catch(e){}csrf='';$('#app').classList.add('hidden');$('#logout').classList.add('hidden');$('#loginBox').classList.remove('hidden')};
-req('/content').then(d=>{csrf=d.csrf||'';$('#loginBox').classList.add('hidden');$('#app').classList.remove('hidden');$('#logout').classList.remove('hidden');render(d.blocks||[])}).catch(()=>{});
-</script></body></html>"##;

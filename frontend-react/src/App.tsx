@@ -84,6 +84,8 @@ const NovelList = lazy(() => import('./pages/NovelList'))
 const NovelDetail = lazy(() => import('./pages/NovelDetail'))
 const NovelReader = lazy(() => import('./pages/NovelReader'))
 const About = lazy(() => import('./pages/About'))
+// 运营后台仍然走主站同一套 MUI/主题/导航，但独立懒加载；普通用户不会下载这块代码。
+const Sliverwhale = lazy(() => import('./pages/Sliverwhale'))
 
 // 源页面表：同一份定义渲染到 JM（无前缀 + /jm）与哔咔（/bika）两套前缀下，
 // 避免重复维护路由；哔咔不支持的能力（小说、legacy 最新）不挂载。
@@ -519,8 +521,8 @@ export default function App() {
   // 标签页标题跟随内容源：JM-Aura / BikaAura。
   useEffect(() => {
     const brand = SOURCE_BRAND[sourceFromPath(location.pathname)]
-    document.title = brand.title
-  }, [location.pathname])
+    document.title = logicalPath === '/sliverwhale' ? `内容运营 · ${brand.title}` : brand.title
+  }, [location.pathname, logicalPath])
 
   const drawerPaper = useMemo(
     () => ({ width: DRAWER_WIDTH, bgcolor: 'aura.surfaceContainerLow' }),
@@ -641,6 +643,8 @@ export default function App() {
               <Route key={'bika-' + p} path={'/bika/' + p} element={el} />
             ))}
 
+            {/* 独立运营入口：不参与导航/源切换，未授权 API 仍一律 404。 */}
+            <Route path="/sliverwhale" element={<Sliverwhale />} />
             <Route path="*" element={<Navigate to={appLink('/')} replace />} />
           </Routes>
         </Suspense>
@@ -649,7 +653,7 @@ export default function App() {
             <Stack direction="row" spacing={1} justifyContent="center" alignItems="center">
               <StarIcon fontSize="small" sx={{ opacity: 0.4 }} />
               <Typography variant="caption" color="text.secondary">
-                由 Material Design 3 与 Go 驱动
+                由 Material Design 3 与 Rust 驱动
               </Typography>
             </Stack>
             <Box sx={{ mt: 1 }}>

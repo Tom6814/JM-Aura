@@ -13,7 +13,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 mod api;
 use admin::{
     admin_honeypot, admin_honeypot_login, content_block, content_blocks, sw_content_delete,
-    sw_content_list, sw_content_save, sw_login, sw_logout, sw_page,
+    sw_content_list, sw_content_save, sw_login, sw_logout,
 };
 use api::*;
 use axum::{
@@ -219,7 +219,6 @@ async fn main() {
         )
         .route("/api/v2/{source}/comic/{comic_id}", get(v2_comic))
         .route("/api/v2/{source}/chapter/{chapter_id}", get(v2_chapter))
-        .route("/sliverwhale", get(sw_page))
         .route("/admin", any(admin_honeypot))
         .route("/admin/login", any(admin_honeypot_login))
         .fallback(spa)

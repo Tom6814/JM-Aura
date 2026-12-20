@@ -297,7 +297,7 @@ cp -a /path/to/data /path/to/data.backup
 
 ### 内容运营后台
 
-真实后台入口是 `/sliverwhale`；`/admin` 是刻意保留的静态蜜罐登录页，任何登录请求都会失败，不查数据库、不写日志、不访问上游，几乎不消耗资源。
+真实后台入口是 `/sliverwhale`，复用主站 React + Material UI 主题和导航，但它是独立懒加载 chunk，普通浏览页面不会下载后台代码。`/admin` 是刻意保留的静态蜜罐登录页，任何登录请求都会失败，不查数据库、不写日志、不访问上游，几乎不消耗资源。
 
 后台当前内置 `announcement`（公告）、`about`（关于页正文）与 `official_copy`（官语/备用官方文案）三个板块，也可以新增自定义板块。公开读取接口为 `GET /api/content` 与 `GET /api/content/{key}`；`/api/config` 同时继续返回 `announcement` 并附带 `about` / `official_copy`，前端公告弹窗和关于页会直接使用动态内容。
 
@@ -310,7 +310,8 @@ cp -a /path/to/data /path/to/data.backup
 - 写操作要求服务端下发的 CSRF token；自动化也可以用 `Authorization: Bearer <token>` 直接调用；
 - 会话只保存在内存中，12 小时过期，重启自动失效；
 - 审计日志只记录操作、key、长度、哈希和 IP 哈希，不记录公告正文；
-- 内容有 key/标题/长度/格式白名单校验；前端公告渲染已有白名单 HTML/Markdown 防护，不把内容塞进 `dangerouslySetInnerHTML`。
+- 内容有 key/标题/长度/格式白名单校验；前端公告渲染已有白名单 HTML/Markdown 防护，不把内容塞进 `dangerouslySetInnerHTML`；
+- 静态入口启用同源 CSP：脚本只允许本站构建产物，禁止 object/ framing/跨站表单，并附带 `nosniff` 与 `X-Frame-Options`。
 
 生成令牌示例：`openssl rand -base64 32`。不要把该令牌提交进仓库或放在公开镜像层中。
 
