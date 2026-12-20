@@ -45,6 +45,7 @@ struct Inner {
     sessions: DashMap<String, (String, i64)>,
     sessions_loaded: AtomicBool,
     cookies_cache: SyncCache<String, Arc<HashMap<String, String>>>,
+    oauth_codes: SyncCache<String, Value>,
 }
 
 fn atomic_write_bytes(p: &Path, b: &[u8]) {
@@ -81,6 +82,10 @@ impl Store {
                     .max_capacity(4096)
                     .time_to_idle(Duration::from_secs(1800))
                     .build(),
+                oauth_codes: SyncCache::builder()
+                    .max_capacity(4096)
+                    .time_to_live(Duration::from_secs(600))
+                    .build(),
             }),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -102,6 +107,14 @@ impl Store {
             });
         }
         st
+    }
+    pub fn issue_oauth_code(&self, record: Value) -> String {
+        let code = random_b64(32);
+        self.inner.oauth_codes.insert(code.clone(), record);
+        code
+    }
+    pub fn take_oauth_code(&self, code: &str) -> Option<Value> {
+        self.inner.oauth_codes.remove(code)
     }
     pub fn path(&self, rel: &str) -> PathBuf {
         let p = Path::new(rel);
@@ -339,6 +352,7 @@ pub fn site_user<'a>(users: &'a Value, u: &str) -> Option<&'a Value> {
         .and_then(|x| x.get(u))
         .or_else(|| users.get(u))
 }
+#[allow(dead_code)]
 pub fn verify_pw(users: &Value, u: &str, pw: &str) -> bool {
     let Some(info) = site_user(users, u) else {
         return false;

@@ -58,9 +58,6 @@ pub fn arr(v: Option<&Value>) -> Vec<Value> {
 pub fn get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
     v.as_object().and_then(|m| m.get(k))
 }
-pub fn trimq(v: &str) -> String {
-    v.trim().to_string()
-}
 pub fn author(v: Option<&Value>) -> String {
     match v {
         Some(Value::Array(a)) => a

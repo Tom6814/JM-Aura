@@ -1,5 +1,4 @@
 use crate::util::md5hex;
-use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use moka::future::Cache;
 use rand::RngCore;
@@ -295,24 +294,5 @@ impl Bika {
             }
         }
         Err(last)
-    }
-    pub async fn bytes(&self, url: &str) -> Result<(Bytes, String), String> {
-        let r = self
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !r.status().is_success() {
-            return Err(format!("HTTP {}", r.status()));
-        }
-        let ct = r
-            .headers()
-            .get("content-type")
-            .and_then(|x| x.to_str().ok())
-            .unwrap_or("image/jpeg")
-            .to_string();
-        Ok((r.bytes().await.map_err(|e| e.to_string())?, ct))
     }
 }
