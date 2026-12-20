@@ -146,7 +146,10 @@ impl Bika {
                     rb = rb.header("authorization", &auth_token)
                 }
                 if let Some(b) = body.clone() {
-                    rb = rb.json(&b)
+                    // 哔咔上游对 POST Content-Type 很严格；缺省 charset 会被 429。
+                    rb = rb
+                        .header("content-type", "application/json; charset=UTF-8")
+                        .body(serde_json::to_vec(&b).unwrap_or_default())
                 }
                 match rb.send().await {
                     Err(e) => {
@@ -206,7 +209,8 @@ impl Bika {
                 .header("app-build-version", "45")
                 .header("user-agent", "okhttp/3.8.1")
                 .header("image-quality", "original")
-                .json(&json!({"email":email,"password":pw}))
+                .header("content-type", "application/json; charset=UTF-8")
+                .body(serde_json::to_vec(&json!({"email":email,"password":pw})).unwrap_or_default())
                 .send()
                 .await;
             match r {
