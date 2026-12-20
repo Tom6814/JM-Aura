@@ -30,6 +30,7 @@ import SmartToyIcon from '@mui/icons-material/SmartToy'
 import SpeedOutlinedIcon from '@mui/icons-material/SpeedOutlined'
 import TrendingUpOutlinedIcon from '@mui/icons-material/TrendingUpOutlined'
 import VpnKeyIcon from '@mui/icons-material/VpnKey'
+import { parseChangelog, serializeChangelog, type ChangelogEntry } from '../changelog'
 import { CenterLoading, SectionTitle } from '../components'
 import { useToast } from '../toast'
 
@@ -245,6 +246,23 @@ function Panel({ icon, title, action, children }: { icon: ReactNode; title: stri
   )
 }
 
+function ScrollBox({ children, maxHeight = 360 }: { children: ReactNode; maxHeight?: number }) {
+  return (
+    <Box
+      sx={{
+        maxHeight,
+        overflowY: 'auto',
+        pr: 0.5,
+        scrollbarWidth: 'thin',
+        '&::-webkit-scrollbar': { width: 8 },
+        '&::-webkit-scrollbar-thumb': { bgcolor: 'action.selected', borderRadius: 4 },
+      }}
+    >
+      {children}
+    </Box>
+  )
+}
+
 function MiniBars({ values, height = 52 }: { values: number[]; height?: number }) {
   const max = Math.max(1, ...values)
   return (
@@ -270,18 +288,20 @@ function RankRows({ rows, empty, renderMeta }: { rows: CountRow[]; empty: string
   const max = Math.max(1, ...rows.map((x) => x.count ?? 0))
   if (!rows.length) return <Typography variant="body2" color="text.secondary">{empty}</Typography>
   return (
-    <Stack spacing={1}>
-      {rows.slice(0, 8).map((row) => (
-        <Box key={row.key}>
-          <Stack direction="row" spacing={1} alignItems="center">
-            <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{row.key}</Typography>
-            {renderMeta && <Typography variant="caption" color="text.secondary">{renderMeta(row)}</Typography>}
-            <Chip size="small" label={fmtNum(row.count)} variant="outlined" />
-          </Stack>
-          <LinearProgress variant="determinate" value={((row.count ?? 0) / max) * 100} sx={{ mt: 0.5, height: 5, borderRadius: 3 }} />
-        </Box>
-      ))}
-    </Stack>
+    <ScrollBox maxHeight={300}>
+      <Stack spacing={1}>
+        {rows.slice(0, 8).map((row) => (
+          <Box key={row.key}>
+            <Stack direction="row" spacing={1} alignItems="center">
+              <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{row.key}</Typography>
+              {renderMeta && <Typography variant="caption" color="text.secondary">{renderMeta(row)}</Typography>}
+              <Chip size="small" label={fmtNum(row.count)} variant="outlined" />
+            </Stack>
+            <LinearProgress variant="determinate" value={((row.count ?? 0) / max) * 100} sx={{ mt: 0.5, height: 5, borderRadius: 3 }} />
+          </Box>
+        ))}
+      </Stack>
+    </ScrollBox>
   )
 }
 
@@ -293,21 +313,76 @@ function WorkList({ title, rows }: { title: string; rows: WorkRow[] }) {
       {!rows.length ? (
         <Typography variant="body2" color="text.secondary">暂无 24 小时数据</Typography>
       ) : (
-        <Stack spacing={1.1}>
-          {rows.slice(0, 8).map((w) => (
-            <Box key={w.key}>
-              <Stack direction="row" spacing={0.75} alignItems="center">
-                <Chip size="small" label={w.source === 'bika' ? '哔咔' : 'JM'} color={w.source === 'bika' ? 'secondary' : 'primary'} variant="outlined" />
-                <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{w.title || w.id}</Typography>
-                <Typography variant="caption" color="text.secondary">看 {fmtNum(w.read_24h)} · 下 {fmtNum(w.download_24h)}</Typography>
-                <Chip size="small" label={fmtNum(w.total_24h)} />
-              </Stack>
-              <LinearProgress variant="determinate" value={((w.total_24h ?? 0) / max) * 100} sx={{ mt: 0.45, height: 5, borderRadius: 3 }} />
-            </Box>
-          ))}
-        </Stack>
+        <ScrollBox maxHeight={320}>
+          <Stack spacing={1.1}>
+            {rows.slice(0, 8).map((w) => (
+              <Box key={w.key}>
+                <Stack direction="row" spacing={0.75} alignItems="center">
+                  <Chip size="small" label={w.source === 'bika' ? '哔咔' : 'JM'} color={w.source === 'bika' ? 'secondary' : 'primary'} variant="outlined" />
+                  <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{w.title || w.id}</Typography>
+                  <Typography variant="caption" color="text.secondary">看 {fmtNum(w.read_24h)} · 下 {fmtNum(w.download_24h)}</Typography>
+                  <Chip size="small" label={fmtNum(w.total_24h)} />
+                </Stack>
+                <LinearProgress variant="determinate" value={((w.total_24h ?? 0) / max) * 100} sx={{ mt: 0.45, height: 5, borderRadius: 3 }} />
+              </Box>
+            ))}
+          </Stack>
+        </ScrollBox>
       )}
     </Box>
+  )
+}
+
+function ChangelogEditor({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const parsed = parseChangelog(value)
+  const entries: ChangelogEntry[] = parsed.length ? parsed : [{ title: '', body: '' }]
+  const commit = (next: ChangelogEntry[]) => onChange(serializeChangelog(next))
+  const patch = (index: number, part: Partial<ChangelogEntry>) => {
+    commit(entries.map((entry, i) => (i === index ? { ...entry, ...part } : entry)))
+  }
+  const add = () => {
+    const day = new Date().toISOString().slice(0, 10)
+    commit([{ title: `${day} 更新`, body: '' }, ...entries])
+  }
+  return (
+    <Stack spacing={1.25}>
+      <ScrollBox maxHeight={560}>
+        <Stack spacing={1.25}>
+          {entries.map((entry, index) => (
+            <Paper key={index} variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}>
+              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+                <Typography variant="subtitle2" sx={{ flex: 1, fontWeight: 700 }}>第 {index + 1} 条</Typography>
+                <Button size="small" color="error" variant="text" onClick={() => commit(entries.filter((_, i) => i !== index))}>
+                  删除
+                </Button>
+              </Stack>
+              <TextField
+                label="条目标题"
+                size="small"
+                fullWidth
+                value={entry.title}
+                inputProps={{ maxLength: 80 }}
+                onChange={(e) => patch(index, { title: e.target.value })}
+                sx={{ mb: 1 }}
+              />
+              <TextField
+                label="条目内容（支持安全 Markdown）"
+                fullWidth
+                multiline
+                minRows={4}
+                maxRows={10}
+                value={entry.body}
+                onChange={(e) => patch(index, { body: e.target.value })}
+              />
+            </Paper>
+          ))}
+        </Stack>
+      </ScrollBox>
+      <Stack direction="row" spacing={1} alignItems="center">
+        <Button variant="outlined" size="small" onClick={add} sx={{ borderRadius: 999 }}>新增一条到顶部</Button>
+        <Typography variant="caption" color="text.secondary">公开页会把每一条单独渲染成一张卡片。</Typography>
+      </Stack>
+    </Stack>
   )
 }
 
@@ -323,22 +398,24 @@ function DownloadsPanel({ data }: { data?: StatsSnapshot['downloads'] }) {
       {!items.length ? (
         <Typography variant="body2" color="text.secondary">当前没有进行或排队的下载任务。</Typography>
       ) : (
-        <Stack spacing={1.2}>
-          {items.map((t) => (
-            <Paper key={t.task_id} variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}>
-              <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.5 }}>
-                <Chip size="small" label={t.kind === 'novel' ? '小说' : '漫画'} color={t.kind === 'novel' ? 'secondary' : 'primary'} variant="outlined" />
-                <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{t.title || t.work_id}</Typography>
-                <Typography variant="caption" color="text.secondary">{t.status}/{t.stage}</Typography>
-              </Stack>
-              <LinearProgress variant="determinate" value={Math.max(0, Math.min(100, t.percent ?? 0))} sx={{ height: 6, borderRadius: 3 }} />
-              <Stack direction="row" spacing={1} sx={{ mt: 0.5 }}>
-                <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>{fmtNum(t.done)}/{fmtNum(t.total)}{t.failed ? ` · 失败 ${fmtNum(t.failed)}` : ''}</Typography>
-                <Typography variant="caption" color="text.secondary">{t.owner || '未知用户'}</Typography>
-              </Stack>
-            </Paper>
-          ))}
-        </Stack>
+        <ScrollBox maxHeight={360}>
+          <Stack spacing={1.2}>
+            {items.map((t) => (
+              <Paper key={t.task_id} variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}>
+                <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.5 }}>
+                  <Chip size="small" label={t.kind === 'novel' ? '小说' : '漫画'} color={t.kind === 'novel' ? 'secondary' : 'primary'} variant="outlined" />
+                  <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{t.title || t.work_id}</Typography>
+                  <Typography variant="caption" color="text.secondary">{t.status}/{t.stage}</Typography>
+                </Stack>
+                <LinearProgress variant="determinate" value={Math.max(0, Math.min(100, t.percent ?? 0))} sx={{ height: 6, borderRadius: 3 }} />
+                <Stack direction="row" spacing={1} sx={{ mt: 0.5 }}>
+                  <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>{fmtNum(t.done)}/{fmtNum(t.total)}{t.failed ? ` · 失败 ${fmtNum(t.failed)}` : ''}</Typography>
+                  <Typography variant="caption" color="text.secondary">{t.owner || '未知用户'}</Typography>
+                </Stack>
+              </Paper>
+            ))}
+          </Stack>
+        </ScrollBox>
       )}
     </Panel>
   )
@@ -380,35 +457,37 @@ function UsersPanel({ users }: { users?: StatsSnapshot['users'] }) {
       {!rows.length ? (
         <Typography variant="body2" color="text.secondary">最近 30 分钟暂无活跃用户。</Typography>
       ) : (
-        <Stack spacing={0.75}>
-          {rows.map((u) => {
-            const expanded = open === u.id
-            return (
-              <Paper key={u.id} variant="outlined" sx={{ borderRadius: 3, overflow: 'hidden' }}>
-                <ButtonBase onClick={() => setOpen(expanded ? '' : (u.id || ''))} sx={{ width: '100%', p: 1.25, textAlign: 'left', alignItems: 'center' }}>
-                  <Stack direction="row" spacing={0.75} alignItems="center" sx={{ width: '100%', minWidth: 0 }}>
-                    <Chip size="small" label={u.type === 'guest' ? '游客' : '账号'} color={u.type === 'guest' ? 'default' : 'primary'} variant="outlined" />
-                    <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{u.name}</Typography>
-                    <Typography variant="caption" color="text.secondary">{fmtAgo(u.active_seconds)}</Typography>
-                  </Stack>
-                </ButtonBase>
-                {expanded && (
-                  <Box sx={{ px: 1.25, pb: 1.25 }}>
-                    <Divider sx={{ mb: 1 }} />
-                    <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap">
-                      <Chip size="small" label={u.afdian?.bound ? '爱发电已激活' : '爱发电未激活'} color={u.afdian?.bound ? 'success' : 'default'} variant={u.afdian?.bound ? 'filled' : 'outlined'} />
-                      {u.is_admin && <Chip size="small" color="secondary" label="管理员" />}
-                      {u.created_at ? <Chip size="small" variant="outlined" label={`注册 ${fmtTime(u.created_at)}`} /> : null}
-                      {u.afdian?.bound_at ? <Chip size="small" variant="outlined" label={`绑定 ${fmtTime(u.afdian.bound_at)}`} /> : null}
-                      {u.afdian?.amount ? <Chip size="small" variant="outlined" label={`金额 ${u.afdian.amount}`} /> : null}
-                      {u.afdian?.order_masked ? <Chip size="small" variant="outlined" label={`订单 ${u.afdian.order_masked}`} /> : null}
+        <ScrollBox maxHeight={430}>
+          <Stack spacing={0.75}>
+            {rows.map((u) => {
+              const expanded = open === u.id
+              return (
+                <Paper key={u.id} variant="outlined" sx={{ borderRadius: 3, overflow: 'hidden' }}>
+                  <ButtonBase onClick={() => setOpen(expanded ? '' : (u.id || ''))} sx={{ width: '100%', p: 1.25, textAlign: 'left', alignItems: 'center' }}>
+                    <Stack direction="row" spacing={0.75} alignItems="center" sx={{ width: '100%', minWidth: 0 }}>
+                      <Chip size="small" label={u.type === 'guest' ? '游客' : '账号'} color={u.type === 'guest' ? 'default' : 'primary'} variant="outlined" />
+                      <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{u.name}</Typography>
+                      <Typography variant="caption" color="text.secondary">{fmtAgo(u.active_seconds)}</Typography>
                     </Stack>
-                  </Box>
-                )}
-              </Paper>
-            )
-          })}
-        </Stack>
+                  </ButtonBase>
+                  {expanded && (
+                    <Box sx={{ px: 1.25, pb: 1.25 }}>
+                      <Divider sx={{ mb: 1 }} />
+                      <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap">
+                        <Chip size="small" label={u.afdian?.bound ? '爱发电已激活' : '爱发电未激活'} color={u.afdian?.bound ? 'success' : 'default'} variant={u.afdian?.bound ? 'filled' : 'outlined'} />
+                        {u.is_admin && <Chip size="small" color="secondary" label="管理员" />}
+                        {u.created_at ? <Chip size="small" variant="outlined" label={`注册 ${fmtTime(u.created_at)}`} /> : null}
+                        {u.afdian?.bound_at ? <Chip size="small" variant="outlined" label={`绑定 ${fmtTime(u.afdian.bound_at)}`} /> : null}
+                        {u.afdian?.amount ? <Chip size="small" variant="outlined" label={`金额 ${u.afdian.amount}`} /> : null}
+                        {u.afdian?.order_masked ? <Chip size="small" variant="outlined" label={`订单 ${u.afdian.order_masked}`} /> : null}
+                      </Stack>
+                    </Box>
+                  )}
+                </Paper>
+              )
+            })}
+          </Stack>
+        </ScrollBox>
       )}
     </Panel>
   )
@@ -685,15 +764,19 @@ export default function Sliverwhale() {
                       onChange={(e) => updateDraft(b.key, { title: e.target.value })}
                       sx={{ mb: 1.5 }}
                     />
-                    <TextField
-                      label="内容（支持安全 Markdown）"
-                      value={d.content || ''}
-                      fullWidth
-                      multiline
-                      minRows={b.key === 'announcement' ? 5 : 9}
-                      maxRows={18}
-                      onChange={(e) => updateDraft(b.key, { content: e.target.value })}
-                    />
+                    {b.key === 'changelog' ? (
+                      <ChangelogEditor value={d.content || ''} onChange={(content) => updateDraft(b.key, { content })} />
+                    ) : (
+                      <TextField
+                        label="内容（支持安全 Markdown）"
+                        value={d.content || ''}
+                        fullWidth
+                        multiline
+                        minRows={b.key === 'announcement' ? 5 : 9}
+                        maxRows={18}
+                        onChange={(e) => updateDraft(b.key, { content: e.target.value })}
+                      />
+                    )}
                     <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1.5 }}>
                       <Button variant="contained" startIcon={<SaveOutlinedIcon />} disabled={busy || !dirty} onClick={() => save(b.key)} sx={{ borderRadius: 999 }}>
                         保存

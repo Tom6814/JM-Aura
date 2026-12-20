@@ -13,7 +13,7 @@ import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import VolunteerActivismIcon from '@mui/icons-material/VolunteerActivism'
 import { api, imgUrl } from '../api'
 import { SectionTitle, useAsync } from '../components'
-import { SafeMarkdown } from '../components/AnnouncementDialog'
+import { SafeMarkdown } from '../components/SafeMarkdown'
 import { AFDIAN_URL, BRAND_GRADIENT } from '../theme'
 
 interface Sponsor {
