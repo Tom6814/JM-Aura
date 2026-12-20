@@ -414,13 +414,23 @@ function renderMarkdown(src: string): ReactNode {
   return <>{blocks}</>
 }
 
+interface SafeMarkdownProps {
+  content: string
+}
+
+/** 服务端运营内容的唯一渲染出口：自写 Markdown + 白名单 HTML，绝不走 innerHTML。 */
+export function SafeMarkdown({ content }: SafeMarkdownProps) {
+  const rendered = useMemo(() => renderMarkdown(content), [content])
+  return <>{rendered}</>
+}
+
 interface AnnouncementDialogProps {
   content: string
   onDismiss: () => void
 }
 
 export default function AnnouncementDialog({ content, onDismiss }: AnnouncementDialogProps) {
-  const rendered = useMemo(() => renderMarkdown(content), [content])
+  const rendered = <SafeMarkdown content={content} />
 
   return (
     <Dialog

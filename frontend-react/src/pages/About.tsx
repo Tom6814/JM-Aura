@@ -13,6 +13,7 @@ import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import VolunteerActivismIcon from '@mui/icons-material/VolunteerActivism'
 import { api, imgUrl } from '../api'
 import { SectionTitle, useAsync } from '../components'
+import { SafeMarkdown } from '../components/AnnouncementDialog'
 import { AFDIAN_URL, BRAND_GRADIENT } from '../theme'
 
 interface Sponsor {
@@ -89,7 +90,20 @@ function SponsorWall() {
   )
 }
 
+interface AboutContent {
+  content?: string
+}
+
 export default function About() {
+  const aboutBlock = useAsync<AboutContent | null>(async () => {
+    try {
+      return await api.get<AboutContent>('/api/content/about')
+    } catch {
+      return null
+    }
+  }, [])
+  const customContent = (aboutBlock.data?.content ?? '').trim()
+
   return (
     <Box sx={{ maxWidth: 720, mx: 'auto' }}>
       <SectionTitle>
@@ -113,32 +127,41 @@ export default function About() {
             </Box>
           </Typography>
 
-          <Typography color="text.secondary" sx={{ lineHeight: 1.9 }}>
-            JM-Aura 是一个 禁漫天堂JMComic 的在线阅读、下载平台，希望让你哪里都能能舒服顺畅地读完喜欢的本子。
-          </Typography>
-          <Typography color="text.secondary" sx={{ lineHeight: 1.9, mt: 1.5 }}>
-            由一位喜欢看本子的同学在闲余时间独立开发维护，只想给同好们留一个纯净的小角落。
-          </Typography>
+          {customContent ? (
+            <Box sx={{ color: 'text.secondary', '& p': { lineHeight: 1.9 } }}>
+              <SafeMarkdown content={customContent} />
+              <Divider sx={{ my: 3 }} />
+            </Box>
+          ) : (
+            <>
+              <Typography color="text.secondary" sx={{ lineHeight: 1.9 }}>
+                JM-Aura 是一个 禁漫天堂JMComic 的在线阅读、下载平台，希望让你哪里都能能舒服顺畅地读完喜欢的本子。
+              </Typography>
+              <Typography color="text.secondary" sx={{ lineHeight: 1.9, mt: 1.5 }}>
+                由一位喜欢看本子的同学在闲余时间独立开发维护，只想给同好们留一个纯净的小角落。
+              </Typography>
 
-          <Divider sx={{ my: 3 }} />
+              <Divider sx={{ my: 3 }} />
 
-          <Stack direction="row" spacing={1.5} alignItems="flex-start" sx={{ mb: 2 }}>
-            <FavoriteIcon color="error" fontSize="small" sx={{ mt: 0.4 }} />
-            <Typography sx={{ lineHeight: 1.9 }}>
-              也许有一天它会关闭，但
-              <Box component="span" sx={{ fontWeight: 700 }}>
-                永远不会变质
-              </Box>
-              ：我会努力保持无广告喵！
-            </Typography>
-          </Stack>
+              <Stack direction="row" spacing={1.5} alignItems="flex-start" sx={{ mb: 2 }}>
+                <FavoriteIcon color="error" fontSize="small" sx={{ mt: 0.4 }} />
+                <Typography sx={{ lineHeight: 1.9 }}>
+                  也许有一天它会关闭，但
+                  <Box component="span" sx={{ fontWeight: 700 }}>
+                    永远不会变质
+                  </Box>
+                  ：我会努力保持无广告喵！
+                </Typography>
+              </Stack>
 
-          <Stack direction="row" spacing={1.5} alignItems="flex-start">
-            <VolunteerActivismIcon color="primary" fontSize="small" sx={{ mt: 0.4 }} />
-            <Typography color="text.secondary" sx={{ lineHeight: 1.9 }}>
-              但说实话，作者只是一名穷学生，服务器费用并不便宜喵（约120/月）+ 流量费用（约0.8/GB，好贵！），目前大概只能再撑 2–3 个月。如果你愿意，一点点心意就能让它多陪大家一阵子喵！
-            </Typography>
-          </Stack>
+              <Stack direction="row" spacing={1.5} alignItems="flex-start">
+                <VolunteerActivismIcon color="primary" fontSize="small" sx={{ mt: 0.4 }} />
+                <Typography color="text.secondary" sx={{ lineHeight: 1.9 }}>
+                  但说实话，作者只是一名穷学生，服务器费用并不便宜喵（约120/月）+ 流量费用（约0.8/GB，好贵！），目前大概只能再撑 2–3 个月。如果你愿意，一点点心意就能让它多陪大家一阵子喵！
+                </Typography>
+              </Stack>
+            </>
+          )}
 
           <Stack
             direction={{ xs: 'column', sm: 'row' }}

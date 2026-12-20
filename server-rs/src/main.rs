@@ -1,3 +1,4 @@
+mod admin;
 mod bika;
 mod download;
 mod img;
@@ -10,10 +11,14 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 mod api;
+use admin::{
+    admin_honeypot, admin_honeypot_login, content_block, content_blocks, sw_content_delete,
+    sw_content_list, sw_content_save, sw_login, sw_logout, sw_page,
+};
 use api::*;
 use axum::{
     middleware,
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, post, put},
     Router,
 };
 use std::sync::Arc;
@@ -81,6 +86,14 @@ async fn main() {
         .route("/api/mcp/oauth/confirm", post(oauth_confirm))
         .route("/api/mcp/oauth/token", post(oauth_token))
         .route("/api/announcement", get(announcement))
+        .route("/api/content", get(content_blocks))
+        .route("/api/content/{key}", get(content_block))
+        .route("/api/sliverwhale/session", post(sw_login).delete(sw_logout))
+        .route(
+            "/api/sliverwhale/content",
+            get(sw_content_list).post(sw_content_save),
+        )
+        .route("/api/sliverwhale/content/{key}", delete(sw_content_delete))
         .route("/api/afdian/sponsors", get(afdian_sponsors))
         .route(
             "/api/afdian/binding",
@@ -206,6 +219,9 @@ async fn main() {
         )
         .route("/api/v2/{source}/comic/{comic_id}", get(v2_comic))
         .route("/api/v2/{source}/chapter/{chapter_id}", get(v2_chapter))
+        .route("/sliverwhale", get(sw_page))
+        .route("/admin", any(admin_honeypot))
+        .route("/admin/login", any(admin_honeypot_login))
         .fallback(spa)
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(st.clone(), identity_mw))

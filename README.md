@@ -209,7 +209,11 @@ cp -a /path/to/data /path/to/data.backup
 | `JM_AURA_DATA_DIR` | 运行态数据目录 | `config`（Docker 中为 `/data`） |
 | `JM_AURA_PUBLIC_BASE` | 外网公开基础 URL，用于 OAuth/MCP 元数据，例如 `https://example.com` | 按请求 Host/proto 推断 |
 | `JM_AURA_CONFIG_PATH` | 旧版 `op.yml` 路径（仅用于首次兼容导入） | 自动探测 |
-| `JM_AURA_ANNOUNCEMENT` | 全站公告；`\n` 会转换为换行 | 空 |
+| `JM_AURA_ANNOUNCEMENT` | 首次启动时的公告种子；之后以 `/sliverwhale` 内容板块为准，`\n` 会转换为换行 | 空 |
+| `JM_AURA_ABOUT` | 首次启动时的关于页正文种子；之后以内容板块为准 | 空 |
+| `JM_AURA_OFFICIAL_COPY` | 首次启动时的官语种子；若没有 `JM_AURA_ABOUT` 也会作为关于正文种子 | 空 |
+| `JM_AURA_ADMIN_TOKEN` | 内容运营后台高强度令牌；至少 24 字符，留空则关闭后台 | 空 |
+| `JM_AURA_ADMIN_TOKEN_FILE` | 从文件读取管理令牌，优先避免 Docker env 泄露；文件建议 `chmod 600` | 空 |
 | `JM_AURA_RECOMMEND_ADMIN` | 社区兜底管理员用户名 | `Tom6814` |
 | `JM_AURA_AFDIAN_USER_ID` | 爱发电开放接口 user_id | 空，赞助功能降级 |
 | `JM_AURA_AFDIAN_TOKEN` | 爱发电开放接口 token | 空，赞助功能降级 |
@@ -252,6 +256,8 @@ cp -a /path/to/data /path/to/data.backup
 | `filters.json` | 用户屏蔽规则 |
 | `afdian_bindings.json` | 爱发电订单号绑定 |
 | `jm.json` | 用户资料、收藏状态等缓存 |
+| `content_blocks.json` | 公告、官语与自定义内容板块 |
+| `admin_audit.log` | 内容后台成功登录和变更审计，不记录正文 |
 | `download_tasks.json` | 当前下载/导出任务快照 |
 | `downloads/` | ZIP/TXT 产物与任务临时文件 |
 
@@ -288,6 +294,25 @@ cp -a /path/to/data /path/to/data.backup
 - 绑定成功后解锁无损 PNG 下载；
 - 同一账号绑定请求有 20 秒冷却，赞助名单缓存 10 分钟；
 - 未配置 `JM_AURA_AFDIAN_USER_ID` / `JM_AURA_AFDIAN_TOKEN` 时，页面会显示功能未配置，不影响其他功能。
+
+### 内容运营后台
+
+真实后台入口是 `/sliverwhale`；`/admin` 是刻意保留的静态蜜罐登录页，任何登录请求都会失败，不查数据库、不写日志、不访问上游，几乎不消耗资源。
+
+后台当前内置 `announcement`（公告）、`about`（关于页正文）与 `official_copy`（官语/备用官方文案）三个板块，也可以新增自定义板块。公开读取接口为 `GET /api/content` 与 `GET /api/content/{key}`；`/api/config` 同时继续返回 `announcement` 并附带 `about` / `official_copy`，前端公告弹窗和关于页会直接使用动态内容。
+
+安全设计按“路径一定会被扫到”处理，而不是依赖路径保密：
+
+- 必须配置至少 24 字符的 `JM_AURA_ADMIN_TOKEN`，或使用 `JM_AURA_ADMIN_TOKEN_FILE`；
+- 未授权的管理 API 一律返回 404，不区分“不存在”和“无权限”；
+- 登录失败按 IP 限速，成功登录使用 HttpOnly + SameSite=Strict 会话 Cookie；
+- HTTPS 反代正确传递 `X-Forwarded-Proto` 时 Cookie 自动带 `Secure`；
+- 写操作要求服务端下发的 CSRF token；自动化也可以用 `Authorization: Bearer <token>` 直接调用；
+- 会话只保存在内存中，12 小时过期，重启自动失效；
+- 审计日志只记录操作、key、长度、哈希和 IP 哈希，不记录公告正文；
+- 内容有 key/标题/长度/格式白名单校验；前端公告渲染已有白名单 HTML/Markdown 防护，不把内容塞进 `dangerouslySetInnerHTML`。
+
+生成令牌示例：`openssl rand -base64 32`。不要把该令牌提交进仓库或放在公开镜像层中。
 
 ### 社区
 
@@ -330,6 +355,7 @@ JM-Aura/
 │   └── src/
 │       ├── main.rs             # axum 路由与启动
 │       ├── api.rs              # API、账号、社区、MCP/OAuth、爱发电
+│       ├── admin.rs            # 内容板块、运营后台、蜜罐与管理安全
 │       ├── jm.rs               # JM 上游客户端与缓存
 │       ├── bika.rs             # 哔咔上游客户端与签名
 │       ├── img.rs              # 图片抓取、反置乱、缩放与对象缓存
@@ -353,7 +379,7 @@ JM-Aura/
 - HTTPS；
 - HTTP/2 或 HTTP/3；
 - 外层压缩与缓存；
-- 正确透传 `X-Forwarded-For` / `X-Forwarded-Proto`。
+- 正确透传 `X-Forwarded-For` / `X-Forwarded-Proto`；后者也用于判断管理后台 Cookie 是否可标记 `Secure`。
 
 漫画阅读会并发加载大量图片，外层 HTTP/2/3 对真实用户体验很重要。
 

@@ -318,7 +318,7 @@ pub async fn identity_mw(
         if let Ok(v) = HeaderValue::from_str(&format!(
             "jm_aura_gid={g}; Path=/; Max-Age=31536000; SameSite=Lax"
         )) {
-            resp.headers_mut().insert(header::SET_COOKIE, v);
+            resp.headers_mut().append(header::SET_COOKIE, v);
         }
     }
     let cutoff = now() - 120;
@@ -682,13 +682,8 @@ pub async fn site_logout(State(st): State<AppState>, req: Request<Body>) -> Resp
 pub async fn site_online(State(st): State<AppState>) -> Json<Value> {
     env(json!({"online":st.online.len()}))
 }
-fn announcement_text() -> String {
-    std::env::var("JM_AURA_ANNOUNCEMENT")
-        .unwrap_or_default()
-        .replace("\r\n", "\n")
-        .replace("\\n", "\n")
-        .trim()
-        .to_string()
+fn announcement_text(st: &AppState) -> String {
+    crate::admin::content_text(&st.store, "announcement")
 }
 pub async fn config_get(State(st): State<AppState>, id: Extension<Identity>) -> Json<Value> {
     let id = id.0;
@@ -698,9 +693,11 @@ pub async fn config_get(State(st): State<AppState>, id: Extension<Identity>) -> 
         crate::api::cred_user(&st, &id.site_user)
     };
     let logged = !u.is_empty() && !st.store.read_cookies(&id.user).is_empty();
-    let txt = announcement_text();
+    let txt = announcement_text(&st);
+    let official_copy = crate::admin::content_text(&st.store, "official_copy");
+    let about = crate::admin::content_text(&st.store, "about");
     Json(
-        json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":logged,"announcement":txt.clone(),"data":{"username":u,"is_logged_in":logged,"announcement":txt}}),
+        json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":logged,"announcement":txt.clone(),"official_copy":official_copy.clone(),"about":about.clone(),"data":{"username":u,"is_logged_in":logged,"announcement":txt,"official_copy":official_copy,"about":about}}),
     )
 }
 pub fn cred_active(st: &AppState, site: &str) -> String {
@@ -4575,8 +4572,8 @@ pub async fn v2_also_viewed(
     }
 }
 
-pub async fn announcement(State(_): State<AppState>) -> Json<Value> {
-    let txt = announcement_text();
+pub async fn announcement(State(st): State<AppState>) -> Json<Value> {
+    let txt = announcement_text(&st);
     let hash = if txt.is_empty() {
         String::new()
     } else {
