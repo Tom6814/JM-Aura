@@ -3,7 +3,7 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use aes::Aes256;
 use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures::stream::{FuturesUnordered, StreamExt};
 use moka::future::Cache;
 use reqwest::{header, Client, Method};
@@ -49,8 +49,21 @@ struct JmInner {
     http: Client,
     cache: Cache<String, Arc<CacheEntry>>,
     flights: DashMap<String, Arc<Mutex<()>>>,
+    swr_inflight: DashSet<String>,
     stats: DashMap<String, (u64, u32)>,
     api_domains: RwLock<Vec<String>>,
+}
+struct SwrGuard(Arc<JmInner>, String);
+impl Drop for SwrGuard {
+    fn drop(&mut self) {
+        self.0.swr_inflight.remove(&self.1);
+    }
+}
+struct FlightGuard(Arc<JmInner>, String);
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.0.flights.remove(&self.1);
+    }
 }
 #[derive(Clone)]
 struct CacheEntry {
@@ -198,6 +211,7 @@ impl Jm {
                     })
                     .build(),
                 flights: DashMap::new(),
+                swr_inflight: DashSet::new(),
                 stats: DashMap::new(),
                 api_domains: RwLock::new(API_DOMAINS.iter().map(|x| x.to_string()).collect()),
             }),
@@ -462,22 +476,31 @@ impl Jm {
                     return Ok(e.data.clone());
                 }
                 if e.stale_until > now {
-                    let me = self.clone();
-                    let (m, p, q, f, c, k) = (
-                        method.clone(),
-                        path.to_string(),
-                        query.clone(),
-                        form.clone(),
-                        cookies.clone(),
-                        key.clone(),
-                    );
-                    tokio::spawn(async move {
-                        let _ = me.fill(&k, m, &p, q, f, c, fresh, stale).await;
-                    });
+                    if self.inner.swr_inflight.insert(key.clone()) {
+                        let me = self.clone();
+                        let (m, p, q, f, c, k) = (
+                            method.clone(),
+                            path.to_string(),
+                            query.clone(),
+                            form.clone(),
+                            cookies.clone(),
+                            key.clone(),
+                        );
+                        tokio::spawn(async move {
+                            let _swr_guard = SwrGuard(me.inner.clone(), k.clone());
+                            let _ = me.fill(&k, m, &p, q, f, c, fresh, stale).await;
+                        });
+                    }
                     JM_SWR.fetch_add(1, Ordering::Relaxed);
                     return Ok(e.data.clone());
                 }
             }
+        }
+        if fresh == 0 {
+            JM_MISS.fetch_add(1, Ordering::Relaxed);
+            return self
+                .fill(&key, method, path, query, form, cookies, 0, 0)
+                .await;
         }
         let lock = self
             .inner
@@ -486,12 +509,11 @@ impl Jm {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
         let _g = lock.lock().await;
-        if fresh > 0 {
-            if let Some(e) = self.inner.cache.get(&key).await {
-                if e.fresh_until > now {
-                    JM_COALESCED.fetch_add(1, Ordering::Relaxed);
-                    return Ok(e.data.clone());
-                }
+        let _flight_guard = FlightGuard(self.inner.clone(), key.clone());
+        if let Some(e) = self.inner.cache.get(&key).await {
+            if e.fresh_until > ts() {
+                JM_COALESCED.fetch_add(1, Ordering::Relaxed);
+                return Ok(e.data.clone());
             }
         }
         JM_MISS.fetch_add(1, Ordering::Relaxed);
@@ -509,9 +531,7 @@ impl Jm {
         fresh: i64,
         stale: i64,
     ) -> Result<Bytes, String> {
-        let r = self.upstream(method, path, &query, &form, &cookies).await;
-        self.inner.flights.remove(key);
-        let (data, _) = r?;
+        let (data, _) = self.upstream(method, path, &query, &form, &cookies).await?;
         if fresh > 0 {
             let now = ts();
             self.inner

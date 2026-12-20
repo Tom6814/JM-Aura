@@ -1,5 +1,7 @@
+use crate::util::md5hex;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
+use moka::future::Cache;
 use rand::RngCore;
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
@@ -20,6 +22,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct Bika {
     http: Arc<Client>,
     bases: Arc<Vec<String>>,
+    cache: Cache<String, Value>,
 }
 fn ts() -> i64 {
     SystemTime::now()
@@ -70,6 +73,21 @@ fn unpack_token(token: &str) -> (String, String, String) {
     (token.to_string(), String::new(), String::new())
 }
 
+fn cache_scope(method: &Method, path: &str) -> Option<bool> {
+    if *method != Method::GET {
+        return None;
+    }
+    let p = path.trim_start_matches('/');
+    if p == "categories" || p == "keywords" {
+        return Some(true); // public catalog, shared across users
+    }
+    if p.starts_with("comics") && !p.starts_with("comics/random") {
+        // Comic detail/lists may include per-user flags (isLiked/isFavourite); scope by token hash.
+        return Some(false);
+    }
+    None
+}
+
 impl Bika {
     pub fn new() -> Self {
         let bases = std::env::var("BIKA_API_BASES")
@@ -98,6 +116,10 @@ impl Bika {
                     .unwrap(),
             ),
             bases: Arc::new(bases),
+            cache: Cache::builder()
+                .max_capacity(2048)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
         }
     }
     pub async fn request(
@@ -108,7 +130,41 @@ impl Bika {
         body: Option<Value>,
         token: &str,
     ) -> Result<Value, String> {
-        let path = format!("/{}", path.trim_start_matches('/'));
+        let norm_path = format!("/{}", path.trim_start_matches('/'));
+        if let Some(is_shared) = cache_scope(&method, &norm_path) {
+            let mut qsorted = query.clone();
+            qsorted.sort();
+            let qkey = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(qsorted)
+                .finish();
+            let scope = if is_shared {
+                String::new()
+            } else {
+                md5hex(token)
+            };
+            let ckey = format!("{norm_path}?{qkey}|{scope}");
+            let me = self.clone();
+            let tok = token.to_string();
+            return self
+                .cache
+                .try_get_with(ckey, async move {
+                    me.request_uncached(method, &norm_path, query, body, &tok)
+                        .await
+                })
+                .await
+                .map_err(|e| (*e).clone());
+        }
+        self.request_uncached(method, &norm_path, query, body, token)
+            .await
+    }
+    async fn request_uncached(
+        &self,
+        method: Method,
+        path: &str,
+        query: Vec<(String, String)>,
+        body: Option<Value>,
+        token: &str,
+    ) -> Result<Value, String> {
         let qs = if query.is_empty() {
             String::new()
         } else {

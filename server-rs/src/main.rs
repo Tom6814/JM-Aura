@@ -23,7 +23,10 @@ use axum::{
     Router,
 };
 use std::sync::Arc;
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{
+    predicate::{NotForContentType, Predicate, SizeAbove},
+    CompressionLayer,
+};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
@@ -53,7 +56,51 @@ async fn main() {
     st.jm.warmup().await;
     st.dl.restore(&st.store);
     st.dl.spawn_cleanup();
-    let app = Router::new()
+    {
+        let online = st.online.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                let cutoff = util::now() - 1800;
+                online.retain(|_, v| *v > cutoff);
+            }
+        });
+    }
+    let app = build_app(st.clone());
+    let port = std::env::var("JM_AURA_PORT")
+        .ok()
+        .or(std::env::var("PORT").ok())
+        .unwrap_or("8000".into())
+        .parse::<u16>()
+        .unwrap_or(8000);
+    let raw_host = std::env::var("JM_AURA_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let ip = raw_host.trim().parse::<std::net::IpAddr>().unwrap_or_else(|_| {
+        tracing::warn!(host = %raw_host, "JM_AURA_HOST is not an IP literal, falling back to 0.0.0.0");
+        std::net::IpAddr::from([0, 0, 0, 0])
+    });
+    let addr = std::net::SocketAddr::new(ip, port);
+    tracing::info!(%addr,"jmaura-rs listening");
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .unwrap();
+    st.store.flush_dirty();
+    st.dl.persist(&st.store);
+}
+
+pub fn build_app(st: AppState) -> Router {
+    let compress_predicate = SizeAbove::new(256)
+        .and(NotForContentType::GRPC)
+        .and(NotForContentType::IMAGES)
+        .and(NotForContentType::const_new("application/zip"))
+        .and(NotForContentType::const_new("application/epub+zip"))
+        .and(NotForContentType::const_new("application/octet-stream"));
+    Router::new()
         .route("/api/site/login", post(site_login))
         .route("/api/site/me", get(site_me))
         .route("/api/site/logout", post(site_logout))
@@ -229,32 +276,9 @@ async fn main() {
         .route("/admin", any(admin_honeypot))
         .route("/admin/login", any(admin_honeypot_login))
         .fallback(spa)
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(compress_predicate))
         .layer(middleware::from_fn_with_state(st.clone(), identity_mw))
-        .with_state(st.clone());
-    let port = std::env::var("JM_AURA_PORT")
-        .ok()
-        .or(std::env::var("PORT").ok())
-        .unwrap_or("8000".into())
-        .parse::<u16>()
-        .unwrap_or(8000);
-    let raw_host = std::env::var("JM_AURA_HOST").unwrap_or_else(|_| "0.0.0.0".into());
-    let ip = raw_host.trim().parse::<std::net::IpAddr>().unwrap_or_else(|_| {
-        tracing::warn!(host = %raw_host, "JM_AURA_HOST is not an IP literal, falling back to 0.0.0.0");
-        std::net::IpAddr::from([0, 0, 0, 0])
-    });
-    let addr = std::net::SocketAddr::new(ip, port);
-    tracing::info!(%addr,"jmaura-rs listening");
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .unwrap();
-    st.store.flush_dirty();
-    st.dl.persist(&st.store);
+        .with_state(st)
 }
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -273,5 +297,246 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use image::ImageEncoder;
+    use serde_json::Value;
+    use std::net::IpAddr;
+    use tower::ServiceExt;
+
+    fn test_state() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jmaura-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = state::Store::with_dir(dir.clone());
+        let stats = stats::Stats::new(&store);
+        let st = AppState {
+            store,
+            jm: jm::Jm::new(),
+            bika: bika::Bika::new(),
+            img: img::Img::new(),
+            dl: download::Dl::new(),
+            online: Arc::new(dashmap::DashMap::new()),
+            stats,
+        };
+        (st, dir)
+    }
+
+    #[test]
+    fn ssrf_ip_classification() {
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!img::is_public_ip(ip), "expected blocked: {blocked}");
+        }
+        for allowed in ["1.1.1.1", "8.8.8.8", "104.16.132.229", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(img::is_public_ip(ip), "expected allowed: {allowed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_url_validation_and_proxy_endpoint() {
+        for bad in [
+            "http://127.0.0.1:8000/api/site/online",
+            "http://localhost/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8000/",
+            "http://user:pass@1.1.1.1/a.jpg",
+            "file:///etc/passwd",
+            "http://metadata.google.internal/",
+        ] {
+            assert!(
+                img::validate_public_url(bad).await.is_err(),
+                "expected url rejected: {bad}"
+            );
+        }
+        assert!(img::validate_public_url("https://1.1.1.1/cover.jpg").await.is_ok());
+
+        let (st, dir) = test_state();
+        let app = build_app(st);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/image-proxy?url=http://127.0.0.1:18080/api/site/online")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chapter_domain_allowlist() {
+        assert!(api::is_allowed_jm_image_domain("cdn-msp.jmapiproxy1.cc"));
+        assert!(api::is_allowed_jm_image_domain("cdn-msp3.jmapinodeudzn.net"));
+        assert!(!api::is_allowed_jm_image_domain("cdn.evil.com"));
+        assert!(!api::is_allowed_jm_image_domain("cdn-msp.evil.com"));
+        assert!(!api::is_allowed_jm_image_domain("cdn-msp.jmapiproxy1.cc/foo"));
+        assert!(!api::is_allowed_jm_image_domain("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn api_404_spa_br_csp_and_online_isolation() {
+        let (st, dir) = test_state();
+        let app = build_app(st.clone());
+
+        // Unknown /api/* returns 404 JSON instead of 200 HTML
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nonexistent_endpoint")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // SPA subroute serves precompressed .br and CSP without form-action
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/comic/12345")
+                    .header(header::ACCEPT_ENCODING, "br, gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(!csp.contains("form-action"), "CSP should not contain form-action");
+
+        // Cookieless static/image requests must not pollute st.online or emit Set-Cookie
+        let before = st.online.len();
+        for _ in 0..20 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/assets/missing-check.js")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(r.headers().get(header::SET_COOKIE).is_none());
+        }
+        assert_eq!(st.online.len(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn session_index_and_cache_cleanup_auth() {
+        let (st, dir) = test_state();
+        let app = build_app(st.clone());
+
+        // Anonymous cache_cleanup -> 401
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/cache/cleanup?keep_days=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Create session -> O(1) lookup -> authenticated cache_cleanup clamps keep_days to >=1 for non-admin
+        let sid = state::create_session(&st.store, "alice");
+        assert_eq!(state::session_user(&st.store, &sid), "alice");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/cache/cleanup?keep_days=0")
+                    .header(header::COOKIE, format!("jm_aura_sid={sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v.pointer("/data/keep_days").and_then(|x| x.as_i64()), Some(1));
+
+        // Delete session -> immediately invalidated
+        state::delete_session(&st.store, &sid);
+        assert_eq!(state::session_user(&st.store, &sid), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn content_disposition_rfc5987_utf8() {
+        let cd = api::content_disposition_attachment("测试漫画-12345678.epub");
+        assert!(cd.contains("filename=\""));
+        assert!(cd.contains("filename*=UTF-8''"));
+        assert!(axum::http::HeaderValue::from_str(&cd).is_ok());
+    }
+
+    #[test]
+    fn rgb_descramble_and_thumb_pipeline() {
+        let mut raw = Vec::new();
+        let im = image::RgbImage::from_fn(100, 200, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, 85)
+            .write_image(im.as_raw(), 100, 200, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let (out, ct) = img::descramble(&raw, 10, false, 90).unwrap();
+        assert_eq!(ct, "image/jpeg");
+        assert_eq!(img::dimensions(&out), Some((100, 200)));
+
+        let (th, th_ct) = img::thumb(&raw, 50).unwrap();
+        assert_eq!(th_ct, "image/jpeg");
+        assert_eq!(img::dimensions(&th), Some((50, 100)));
     }
 }

@@ -21,8 +21,8 @@ import Typography from '@mui/material/Typography'
 import { api, imgUrl } from './api'
 import type { ComicSummary, NovelSummary } from './types'
 
-/** 异步数据加载 Hook：自动执行、可重载、卸载安全。 */
-export function useAsync<T>(loader: () => Promise<T>, deps: unknown[] = []): {
+/** 异步数据加载 Hook：自动执行、可重载、卸载安全并支持 AbortController 取消。 */
+export function useAsync<T>(loader: (signal: AbortSignal) => Promise<T>, deps: unknown[] = []): {
   loading: boolean
   error: string | null
   data: T | null
@@ -39,22 +39,26 @@ export function useAsync<T>(loader: () => Promise<T>, deps: unknown[] = []): {
 
   useEffect(() => {
     let alive = true
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const signal = ac ? ac.signal : ({ aborted: false } as AbortSignal)
     setState((s) => ({ ...s, loading: true, error: null }))
-    loaderRef.current().then(
+    loaderRef.current(signal).then(
       (data) => {
         if (alive) setState({ loading: false, error: null, data })
       },
       (err: unknown) => {
-        if (alive)
-          setState({
-            loading: false,
-            error: err instanceof Error ? err.message : String(err),
-            data: null,
-          })
+        if (!alive) return
+        if (err instanceof DOMException && err.name === 'AbortError') return
+        setState({
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          data: null,
+        })
       },
     )
     return () => {
       alive = false
+      ac?.abort()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, tick])

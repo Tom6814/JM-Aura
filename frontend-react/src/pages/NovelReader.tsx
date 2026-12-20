@@ -345,7 +345,8 @@ export default function NovelReader() {
           px: { xs: 2, sm: 4 },
           pt: controls ? 7 : 3,
           pb: controls && (prevCh || nextCh) ? 11 : 6,
-          minHeight: '100dvh',
+          minHeight: '100vh',
+          '@supports (min-height: 100dvh)': { minHeight: '100dvh' },
           cursor: 'pointer',
         }}
         onClick={() => setControls((v) => !v)}

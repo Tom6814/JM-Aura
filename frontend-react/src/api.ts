@@ -29,37 +29,98 @@ interface EnvelopeBody {
   detail?: unknown
 }
 
+interface CacheEntry {
+  data: unknown
+  exp: number
+}
+
+const GET_CACHE = new Map<string, CacheEntry>()
+const INFLIGHT_GET = new Map<string, Promise<unknown>>()
+const MAX_CACHE_ENTRIES = 64
+
+function getCacheTtlMs(path: string): number {
+  const base = path.split('?')[0]
+  if (base === '/api/content' || base === '/api/promote') return 60_000
+  if (/^\/api\/v2\/[^/]+\/(capabilities|categories|rankings|leaderboard)/.test(base)) return 60_000
+  if (/^\/api\/v2\/[^/]+\/(latest|comic\/[^/]+)$/.test(base)) return 15_000
+  return 0
+}
+
+export function clearApiCache() {
+  GET_CACHE.clear()
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(UNAUTHORIZED_EVENT, clearApiCache)
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   // 多源：页面里写死的 /api/v2/jm/... 跟随当前 URL 前缀切换到对应源。
   path = apiSourcePath(path)
   init = withHistorySource(path, init)
-  let res: Response
-  try {
-    res = await fetch(API_BASE + path, { credentials: 'same-origin', ...init })
-  } catch {
-    throw new ApiError(-1, '网络错误：无法连接服务器')
+  const method = (init.method || 'GET').toUpperCase()
+  if (method !== 'GET') {
+    GET_CACHE.clear()
   }
-  let body: EnvelopeBody = {}
-  try {
-    body = (await res.json()) as EnvelopeBody
-  } catch {
-    /* 空响应体或非 JSON */
+  const ttl = method === 'GET' ? getCacheTtlMs(path) : 0
+  if (ttl > 0) {
+    const cached = GET_CACHE.get(path)
+    if (cached && cached.exp > Date.now()) {
+      return cached.data as T
+    }
+    const pending = INFLIGHT_GET.get(path)
+    if (pending && !init.signal) {
+      return pending as Promise<T>
+    }
   }
-  if (body.detail !== undefined || (!res.ok && body.st === undefined)) {
-    const detail =
-      typeof body.detail === 'string' ? body.detail : `请求失败（HTTP ${res.status}）`
-    throw new ApiError(-1, detail, res.status)
+  const run = async (): Promise<T> => {
+    let res: Response
+    try {
+      res = await fetch(API_BASE + path, { credentials: 'same-origin', ...init })
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') {
+        throw e
+      }
+      throw new ApiError(-1, '网络错误：无法连接服务器')
+    }
+    let body: EnvelopeBody = {}
+    try {
+      body = (await res.json()) as EnvelopeBody
+    } catch {
+      /* 空响应体或非 JSON */
+    }
+    if (body.detail !== undefined || (!res.ok && body.st === undefined)) {
+      const detail =
+        typeof body.detail === 'string' ? body.detail : `请求失败（HTTP ${res.status}）`
+      throw new ApiError(-1, detail, res.status)
+    }
+    const st = typeof body.st === 'number' ? body.st : res.ok ? STATUS_OK : -1
+    if (st === STATUS_NOT_LOGIN) {
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+      throw new ApiError(STATUS_NOT_LOGIN, '请先登录 JM 账号', res.status)
+    }
+    if (st !== STATUS_OK) {
+      throw new ApiError(st, body.msg || `请求失败（st=${st}）`, res.status)
+    }
+    // 信封端点返回 data；legacy 裸响应（如 /api/config，st 内嵌且无 data 键）返回整个响应体。
+    const result = (body.data !== undefined ? body.data : body) as T
+    if (ttl > 0) {
+      if (GET_CACHE.size >= MAX_CACHE_ENTRIES) {
+        const firstKey = GET_CACHE.keys().next().value
+        if (firstKey !== undefined) GET_CACHE.delete(firstKey)
+      }
+      GET_CACHE.set(path, { data: result, exp: Date.now() + ttl })
+    }
+    return result
   }
-  const st = typeof body.st === 'number' ? body.st : res.ok ? STATUS_OK : -1
-  if (st === STATUS_NOT_LOGIN) {
-    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
-    throw new ApiError(STATUS_NOT_LOGIN, '请先登录 JM 账号', res.status)
+  if (ttl > 0 && !init.signal) {
+    const p = run().finally(() => {
+      INFLIGHT_GET.delete(path)
+    })
+    INFLIGHT_GET.set(path, p)
+    return p
   }
-  if (st !== STATUS_OK) {
-    throw new ApiError(st, body.msg || `请求失败（st=${st}）`, res.status)
-  }
-  // 信封端点返回 data；legacy 裸响应（如 /api/config，st 内嵌且无 data 键）返回整个响应体。
-  return (body.data !== undefined ? body.data : body) as T
+  return run()
 }
 
 function jsonInit(method: string, body?: unknown): RequestInit {
@@ -99,12 +160,14 @@ function qs(params: Record<string, string | number | undefined | null>): string 
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>(path),
+  get: <T>(path: string, opts?: { signal?: AbortSignal }) =>
+    request<T>(path, opts?.signal ? { signal: opts.signal } : {}),
   post: <T>(path: string, body?: unknown) => request<T>(path, jsonInit('POST', body)),
   put: <T>(path: string, body?: unknown) => request<T>(path, jsonInit('PUT', body)),
   del: <T>(path: string, body?: unknown) => request<T>(path, jsonInit('DELETE', body)),
   postForm: <T>(path: string, form: FormData) =>
     request<T>(path, { method: 'POST', body: form }),
+  clearCache: clearApiCache,
   qs,
   url: (path: string) => API_BASE + path,
 }

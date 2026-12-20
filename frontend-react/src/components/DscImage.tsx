@@ -229,6 +229,8 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
 
   const holderRef = useRef<HTMLDivElement | null>(null)
   const canvasContainerRef = useRef<HTMLDivElement | null>(null)
+  const canvasElRef = useRef<HTMLCanvasElement | null>(null)
+  canvasElRef.current = canvasEl
   const loadTokenRef = useRef(0)
   const retriesRef = useRef(0)
   const releaseRef = useRef<(() => void) | null>(null)
@@ -376,6 +378,12 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
       image.onload = null
       image.onerror = null
     }
+    const abortLoad = () => {
+      cleanup()
+      if (!image.complete) {
+        image.src = ''
+      }
+    }
 
     const retryOrFail = () => {
       if (retriesRef.current < 3) {
@@ -423,7 +431,7 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
       retryOrFail()
     }
     image.src = url
-    return cleanup
+    return abortLoad
   }, [phase, imgKey, src, serverSrc, needDescramble, servedByServer, cutImage])
 
   // 组件卸载或换页时使进行中的任务失效，并释放持有的画布。
@@ -433,6 +441,16 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
       if (releaseRef.current) {
         dropCanvas(releaseRef.current)
         releaseRef.current = null
+      }
+      const el = canvasElRef.current
+      if (el) {
+        setTimeout(() => {
+          if (!el.isConnected) {
+            discardedCanvases.delete(el)
+            el.width = 0
+            el.height = 0
+          }
+        }, 0)
       }
     }
   }, [])
@@ -566,7 +584,7 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
           <BrokenImageIcon sx={{ fontSize: 42, mb: 1 }} />
           <Typography variant="body2">图片加载失败，点击重试</Typography>
         </Box>
-      ) : (
+      ) : phase === 'loading' ? (
         <Box sx={{ py: 8, textAlign: 'center' }}>
           <CircularProgress size={28} thickness={4} />
           {needDescramble && !servedByServer && (
@@ -575,7 +593,7 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
             </Typography>
           )}
         </Box>
-      )}
+      ) : null}
     </Box>
   )
 }
