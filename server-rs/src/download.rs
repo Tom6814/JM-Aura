@@ -269,7 +269,6 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
         return;
     }
     let src = s(t.get("source"));
-    let _aid = s(t.get("album_id"));
     let title = s(t.get("album_title"));
     let identity = s(t.get("identity"));
     let lossless = t.get("lossless").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -306,7 +305,6 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
                 let bid = crate::api::Identity {
                     user: u.to_string(),
                     site_user: u.to_string(),
-                    guest: false,
                 };
                 crate::api::bika_token(&st, &bid).await
             } else {
@@ -532,7 +530,6 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
     if t.get("status").and_then(|v| v.as_str()) != Some("queued") {
         return;
     }
-    let _nid = s(t.get("novel_id"));
     let title = s(t.get("novel_title"));
     let author = s(t.get("author"));
     let lang: String = if s(t.get("lang")) == "cn" {

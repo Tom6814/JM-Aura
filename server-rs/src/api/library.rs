@@ -1,9 +1,9 @@
 use super::*;
 
-pub(super) fn aura_file(user: &str) -> String {
+fn aura_file(user: &str) -> String {
     format!("aura/{}.json", crate::state::safe_user(user))
 }
-pub(super) fn aura_prepare(st: &AppState, user: &str) -> String {
+fn aura_prepare(st: &AppState, user: &str) -> String {
     let file = aura_file(user);
     if !st.store.path(&file).exists() {
         if let Some(v) = st
@@ -18,7 +18,7 @@ pub(super) fn aura_prepare(st: &AppState, user: &str) -> String {
     }
     file
 }
-pub(super) fn aura_user_doc(st: &AppState, user: &str) -> Value {
+fn aura_user_doc(st: &AppState, user: &str) -> Value {
     let file = aura_prepare(st, user);
     st.store.doc(&file)
 }
@@ -295,7 +295,6 @@ pub async fn v2_novel_chapter(
     }
 }
 
-
 pub(super) async fn jm_post_data(
     st: &AppState,
     id: &Identity,
@@ -383,7 +382,7 @@ pub(super) fn adapt_favorites(v: &Value) -> Value {
     };
     json!({"content":content,"total":total,"pages":pages,"folders":folders})
 }
-pub(super) fn jm_favorite_ids(st: &AppState, identity: &str) -> Vec<String> {
+fn jm_favorite_ids(st: &AppState, identity: &str) -> Vec<String> {
     let mut out = arr(Some(&jm_store_field(st, identity, "favorite_ids")))
         .iter()
         .map(|x| s(Some(x)))
@@ -401,7 +400,7 @@ pub(super) fn jm_favorite_ids(st: &AppState, identity: &str) -> Vec<String> {
     out.dedup();
     out
 }
-pub(super) fn write_jm_favorite_ids(st: &AppState, identity: &str, ids: Vec<String>) {
+fn write_jm_favorite_ids(st: &AppState, identity: &str, ids: Vec<String>) {
     st.store
         .update("jm.json", json!({"v":1,"users":{}}), false, |d| {
             if !d.is_object() {
@@ -420,7 +419,7 @@ pub(super) fn write_jm_favorite_ids(st: &AppState, identity: &str, ids: Vec<Stri
             b.insert("favorite_ids".into(), json!(ids));
         });
 }
-pub(super) fn add_jm_favorite_ids(st: &AppState, identity: &str, add: &[String]) {
+fn add_jm_favorite_ids(st: &AppState, identity: &str, add: &[String]) {
     if add.is_empty() {
         return;
     }
@@ -530,7 +529,7 @@ pub async fn legacy_favorites(
         Err(e) => fail(1002, &e),
     }
 }
-pub(super) fn fav_state(raw: &Value, desired: Option<bool>, cur: bool) -> bool {
+fn fav_state(raw: &Value, desired: Option<bool>, cur: bool) -> bool {
     if let Some(x) = raw
         .get("type")
         .or(raw.get("action"))
@@ -553,7 +552,7 @@ pub(super) fn fav_state(raw: &Value, desired: Option<bool>, cur: bool) -> bool {
 pub(super) fn local_fav(st: &AppState, user: &str, cid: &str) -> bool {
     !cid.is_empty() && jm_favorite_ids(st, user).iter().any(|x| x == cid)
 }
-pub(super) fn set_local_fav(st: &AppState, user: &str, cid: &str, on: bool) {
+fn set_local_fav(st: &AppState, user: &str, cid: &str, on: bool) {
     st.store.update("jm_favorites.json", json!({}), false, |d| {
         let root = d.as_object_mut().unwrap();
         if !root.contains_key(user) {
@@ -667,7 +666,7 @@ pub async fn legacy_favorite_folder(
         Err(e) => fail(1002, &e),
     }
 }
-pub(super) fn bika_comment_node(item: &Value) -> Value {
+fn bika_comment_node(item: &Value) -> Value {
     let user = item.get("_user").cloned().unwrap_or(json!({}));
     let avatar = user.get("avatar").cloned().unwrap_or(json!({}));
     let rawav = bika_img_kind(
@@ -1086,4 +1085,3 @@ pub async fn v2_novel_send_comment(
         Err(e) => fail(1002, &e),
     }
 }
-

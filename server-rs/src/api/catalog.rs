@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn parsev(b: &Bytes) -> Result<Value, String> {
     serde_json::from_slice(b).map_err(|e| e.to_string())
 }
-pub(super) fn v2sum(item: &Value, withcat: bool) -> Option<Value> {
+fn v2sum(item: &Value, withcat: bool) -> Option<Value> {
     let mut x = comic_summary(item)?;
     let mut m = item.clone();
     if let Some(o) = m.as_object_mut() {
@@ -71,7 +71,7 @@ pub(super) async fn jm_data(
     };
     parsev(&b)
 }
-pub(super) fn collect_cover_urls(v: &Value, out: &mut Vec<String>) {
+fn collect_cover_urls(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::Object(m) => {
             for k in ["image", "cover_url"] {
@@ -93,7 +93,7 @@ pub(super) fn collect_cover_urls(v: &Value, out: &mut Vec<String>) {
         _ => {}
     }
 }
-pub(super) fn prewarm_covers(st: AppState, v: &Value) {
+fn prewarm_covers(st: AppState, v: &Value) {
     let mut urls = vec![];
     collect_cover_urls(v, &mut urls);
     if urls.is_empty() {
@@ -125,7 +125,7 @@ pub(super) fn prewarm_covers(st: AppState, v: &Value) {
         .await;
     });
 }
-pub(super) fn fillcovers(mut v: Value) -> Value {
+fn fillcovers(mut v: Value) -> Value {
     fn walk(v: &mut Value) {
         match v {
             Value::Object(m) => {
@@ -607,7 +607,12 @@ pub async fn v2_random(
     pool.truncate(10);
     env(json!(filter_summaries(&st, &id, &src, pool)))
 }
-pub(super) async fn v2_comic_data(st: &AppState, id: &Identity, src: &str, cid: &str) -> Json<Value> {
+pub(super) async fn v2_comic_data(
+    st: &AppState,
+    id: &Identity,
+    src: &str,
+    cid: &str,
+) -> Json<Value> {
     if src == "bika" {
         return bika_comic_detail(&st, &id, &cid).await;
     }
@@ -658,7 +663,7 @@ pub(super) async fn v2_comic_data(st: &AppState, id: &Identity, src: &str, cid: 
         Err(e) => fail(1002, &e),
     }
 }
-pub(super) fn envelope_title(x: &Json<Value>) -> String {
+fn envelope_title(x: &Json<Value>) -> String {
     x.0.pointer("/data/title")
         .and_then(|v| v.as_str())
         .or_else(|| x.0.pointer("/data/name").and_then(|v| v.as_str()))
@@ -695,16 +700,16 @@ pub async fn v2_comic(
         .title_work(&src, "comic", &cid, &envelope_title(&x));
     x.into_response()
 }
-pub(super) struct ChapterViewEntry {
+struct ChapterViewEntry {
     exp: i64,
     scramble: String,
     domain: String,
 }
-pub(super) static CHAPTER_VIEW: once_cell::sync::Lazy<dashmap::DashMap<String, ChapterViewEntry>> =
+static CHAPTER_VIEW: once_cell::sync::Lazy<dashmap::DashMap<String, ChapterViewEntry>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
-pub(super) static CHAPTER_VIEW_FLIGHTS: once_cell::sync::Lazy<dashmap::DashMap<String, ()>> =
+static CHAPTER_VIEW_FLIGHTS: once_cell::sync::Lazy<dashmap::DashMap<String, ()>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
-pub(super) fn parse_chapter_view(html: &str) -> (String, String) {
+fn parse_chapter_view(html: &str) -> (String, String) {
     static RE_SC: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(?i)scramble[_\s-]?id\s*[:=]\s*(\d+)").unwrap()
     });
@@ -741,7 +746,7 @@ pub(super) fn parse_chapter_view(html: &str) -> (String, String) {
     }
     (sc, dom)
 }
-pub(super) fn chapter_view_cached(photo: &str) -> Option<(String, String)> {
+fn chapter_view_cached(photo: &str) -> Option<(String, String)> {
     let x = CHAPTER_VIEW.get(photo)?;
     if x.exp <= now() {
         drop(x);
@@ -750,7 +755,7 @@ pub(super) fn chapter_view_cached(photo: &str) -> Option<(String, String)> {
     }
     Some((x.scramble.clone(), x.domain.clone()))
 }
-pub(super) fn chapter_view_prefetch(st: &AppState, user: &str, photo: &str) {
+fn chapter_view_prefetch(st: &AppState, user: &str, photo: &str) {
     if chapter_view_cached(photo).is_some()
         || CHAPTER_VIEW_FLIGHTS.insert(photo.to_string(), ()).is_some()
     {
@@ -781,7 +786,7 @@ pub(super) fn chapter_view_prefetch(st: &AppState, user: &str, photo: &str) {
         CHAPTER_VIEW_FLIGHTS.remove(&photo);
     });
 }
-pub(super) fn chapter_names(v: &Value) -> Vec<String> {
+fn chapter_names(v: &Value) -> Vec<String> {
     arr(v.get("images"))
         .iter()
         .map(|x| {
@@ -795,7 +800,12 @@ pub(super) fn chapter_names(v: &Value) -> Vec<String> {
         .filter(|x| !x.is_empty())
         .collect()
 }
-pub(super) async fn v2_chapter_data(st: &AppState, id: &Identity, src: &str, cid: &str) -> Json<Value> {
+pub(super) async fn v2_chapter_data(
+    st: &AppState,
+    id: &Identity,
+    src: &str,
+    cid: &str,
+) -> Json<Value> {
     if src == "bika" {
         return bika_chapter_detail(&st, &id, &cid).await;
     }
@@ -862,7 +872,7 @@ pub(super) async fn v2_chapter_data(st: &AppState, id: &Identity, src: &str, cid
     }
 }
 
-pub(super) fn chapter_work_id(src: &str, cid: &str) -> String {
+fn chapter_work_id(src: &str, cid: &str) -> String {
     if src == "bika" {
         cid.split(':').next().unwrap_or(cid).to_string()
     } else {
@@ -913,7 +923,7 @@ pub async fn v2_chapter(
     x.into_response()
 }
 
-pub(super) static DAILY_CACHE: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
+static DAILY_CACHE: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
 pub async fn v2_daily(
     State(st): State<AppState>,

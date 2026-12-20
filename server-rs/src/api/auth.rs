@@ -21,7 +21,7 @@ pub(super) fn site_users_map_mut(d: &mut Value) -> &mut serde_json::Map<String, 
     d.get_mut("users").and_then(|x| x.as_object_mut()).unwrap()
 }
 
-pub(super) fn yaml_scalar(v: &str) -> String {
+fn yaml_scalar(v: &str) -> String {
     let mut x = v.trim().to_string();
     if let Some(pos) = x.find(" #") {
         x.truncate(pos);
@@ -331,7 +331,6 @@ pub async fn credentials_del(State(st): State<AppState>, id: Extension<Identity>
     env(json!({"status":"success"}))
 }
 
-
 pub async fn config_post(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
@@ -556,7 +555,6 @@ pub async fn v2_checkin(
     }
 }
 
-
 pub(super) fn jm_profile_store(st: &AppState, identity: &str, raw: &Value) {
     let mut uid = s(raw.get("uid").or(raw.get("user_id")).or(raw.get("id")));
     if uid.is_empty() {
@@ -589,7 +587,7 @@ pub(super) fn jm_profile_store(st: &AppState, identity: &str, raw: &Value) {
             }
         });
 }
-pub(super) fn jm_legacy_identity(st: &AppState, identity: &str) -> String {
+fn jm_legacy_identity(st: &AppState, identity: &str) -> String {
     if identity.contains("#jm#") || identity.starts_with("g:") {
         return String::new();
     }
@@ -614,10 +612,10 @@ pub(super) fn jm_store_field(st: &AppState, identity: &str, field: &str) -> Valu
     Value::Null
 }
 
-pub(super) fn jm_user_id(st: &AppState, identity: &str) -> String {
+fn jm_user_id(st: &AppState, identity: &str) -> String {
     s(Some(&jm_store_field(st, identity, "user_id")))
 }
-pub(super) fn jm_profile_raw(st: &AppState, identity: &str) -> Value {
+fn jm_profile_raw(st: &AppState, identity: &str) -> Value {
     let v = jm_store_field(st, identity, "profile");
     if v.is_object() {
         v
@@ -625,7 +623,7 @@ pub(super) fn jm_profile_raw(st: &AppState, identity: &str) -> Value {
         json!({})
     }
 }
-pub(super) fn find_daily_id(v: &Value) -> String {
+fn find_daily_id(v: &Value) -> String {
     for k in ["daily_id", "id"] {
         let x = s(v.get(k));
         if !x.is_empty() {
@@ -645,9 +643,9 @@ pub(super) fn find_daily_id(v: &Value) -> String {
     String::new()
 }
 
-pub(super) static BIKA_REG_TASKS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
+static BIKA_REG_TASKS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
-pub(super) fn bika_birthday() -> String {
+fn bika_birthday() -> String {
     use chrono::Datelike;
     let d = chrono::Utc::now().date_naive();
     let year = d.year() - 20;
@@ -656,7 +654,7 @@ pub(super) fn bika_birthday() -> String {
         .map(|x| x.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "2000-01-01".into())
 }
-pub(super) fn rand_alnum(n: usize) -> String {
+fn rand_alnum(n: usize) -> String {
     const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut b = vec![0u8; n];
     rand::rng().fill_bytes(&mut b);
@@ -664,7 +662,7 @@ pub(super) fn rand_alnum(n: usize) -> String {
         .map(|x| A[(*x as usize) % A.len()] as char)
         .collect()
 }
-pub(super) fn bika_reg_fields() -> (String, String, String, Value) {
+fn bika_reg_fields() -> (String, String, String, Value) {
     let base = rand_alnum(7);
     let day = chrono::Utc::now().format("%Y%m%d").to_string();
     let email = format!("{base}{day}u");
@@ -673,7 +671,7 @@ pub(super) fn bika_reg_fields() -> (String, String, String, Value) {
     let body = json!({"name":name,"email":email,"password":password,"question1":rand_alnum(6),"answer1":rand_alnum(9),"question2":rand_alnum(6),"answer2":rand_alnum(9),"question3":rand_alnum(7),"answer3":rand_alnum(8),"birthday":bika_birthday(),"gender":"bot"});
     (email, name, password, body)
 }
-pub(super) fn bika_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+fn bika_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
     if let Some(mut x) = BIKA_REG_TASKS.get_mut(id) {
         if let Some(m) = x.as_object_mut() {
             f(m);
@@ -681,7 +679,7 @@ pub(super) fn bika_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<Stri
         }
     }
 }
-pub(super) async fn bika_register_run(st: AppState, id: String, owner: String) {
+async fn bika_register_run(st: AppState, id: String, owner: String) {
     let mut last = "哔咔注册失败（上游可能限流），请稍后重试".to_string();
     for attempt in 1..=4 {
         if attempt > 1 {
@@ -808,4 +806,3 @@ pub async fn v2_password(State(_): State<AppState>, Path(_src): Path<String>) ->
 pub async fn v2_avatar(State(_): State<AppState>, Path(_src): Path<String>) -> Json<Value> {
     fail(1002, "Not supported")
 }
-

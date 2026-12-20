@@ -35,7 +35,7 @@ pub fn bika_img_kind(file_server: &str, pathv: &str, kind: &str) -> String {
 pub fn bika_img(file_server: &str, pathv: &str, cover: bool) -> String {
     bika_img_kind(file_server, pathv, if cover { "cover" } else { "else" })
 }
-pub(super) fn bika_sum_mode(x: &Value, favorite: bool) -> Option<Value> {
+fn bika_sum_mode(x: &Value, favorite: bool) -> Option<Value> {
     let m = x.as_object()?;
     let id = s(m.get("_id").or(m.get("id")));
     if id.is_empty() {
@@ -63,7 +63,7 @@ pub(super) fn bika_sum_fav(x: &Value) -> Option<Value> {
     bika_sum_mode(x, true)
 }
 
-pub(super) static BIKA_PUBLIC_TOKEN: once_cell::sync::Lazy<dashmap::DashMap<String, String>> =
+static BIKA_PUBLIC_TOKEN: once_cell::sync::Lazy<dashmap::DashMap<String, String>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
 pub(crate) fn bika_cred_login(st: &AppState, site: &str) -> (String, String, String) {
     let doc = st.store.doc("bika_credentials.json");
@@ -119,7 +119,7 @@ pub(super) fn bika_cred_set(st: &AppState, site: &str, email: &str, password: &s
         },
     );
 }
-pub(super) fn bika_cred_set_token(st: &AppState, site: &str, email: &str, token: &str) {
+fn bika_cred_set_token(st: &AppState, site: &str, email: &str, token: &str) {
     let (_, pw, _) = bika_cred_login(st, site);
     bika_cred_set(st, site, email, &pw, token);
 }
@@ -151,7 +151,7 @@ pub(crate) fn bika_migrate_legacy(st: &AppState, site: &str) {
     }
 }
 
-pub(super) fn bika_token_expiring(token: &str) -> bool {
+fn bika_token_expiring(token: &str) -> bool {
     let Some(payload) = token.split('.').nth(1) else {
         return false;
     };
@@ -184,7 +184,7 @@ pub(super) async fn bika_user_token(st: &AppState, id: &Identity) -> String {
     }
     String::new()
 }
-pub(super) fn bika_public_saved_token(st: &AppState, email: &str) -> String {
+fn bika_public_saved_token(st: &AppState, email: &str) -> String {
     let v = st.store.doc("bika_public_token.json");
     let saved_email = s(v.get("email"));
     let token = s(v.get("token"));
@@ -195,7 +195,7 @@ pub(super) fn bika_public_saved_token(st: &AppState, email: &str) -> String {
     }
 }
 
-pub(super) fn bika_public_save_token(st: &AppState, email: &str, token: &str) {
+fn bika_public_save_token(st: &AppState, email: &str, token: &str) {
     st.store
         .update("bika_public_token.json", json!({"v":1}), true, |v| {
             *v = json!({
@@ -330,14 +330,14 @@ pub(crate) async fn bika_pages_cached(
     Ok(v)
 }
 
-pub(super) fn bika_strip_favorite(v: &mut Value) {
+fn bika_strip_favorite(v: &mut Value) {
     if let Some(c) = v.get_mut("comic").and_then(|x| x.as_object_mut()) {
         c.insert("isFavourite".into(), json!(false));
     } else if let Some(c) = v.as_object_mut() {
         c.insert("isFavourite".into(), json!(false));
     }
 }
-pub(super) async fn bika_comic_info_public_cached(
+async fn bika_comic_info_public_cached(
     st: &AppState,
     tok: &str,
     cid: &str,
@@ -486,4 +486,3 @@ pub(super) async fn bika_chapter_detail(st: &AppState, id: &Identity, key: &str)
         json!({"source":"bika","chapter_id":key,"title":title,"images":images,"raw":{"scramble_id":"0","album_id":cid,"photo_id":order.to_string(),"index":order}}),
     )
 }
-

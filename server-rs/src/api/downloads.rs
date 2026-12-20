@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn dl_max_queued() -> usize {
+fn dl_max_queued() -> usize {
     std::env::var("JM_AURA_DL_MAX_QUEUED")
         .ok()
         .and_then(|x| x.parse().ok())
@@ -178,10 +178,8 @@ pub async fn dl_file(
         "zip" => "application/zip",
         _ => "application/octet-stream",
     };
-    r.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type),
-    );
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     r.headers_mut().insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&len.to_string()).unwrap(),
@@ -248,7 +246,7 @@ pub async fn cache_cleanup(
     });
     let min_keep = if is_admin { 0 } else { 1 };
     let keep = qi(&q, "keep_days", 7).max(min_keep);
-    let cutoff = now() - keep * 86400;
+    let cutoff = now().saturating_sub(keep.saturating_mul(86400));
     let dir = (*st.dl.dir).clone();
     let removed = tokio::task::spawn_blocking(move || {
         let mut removed = 0;
@@ -277,8 +275,7 @@ pub async fn cache_cleanup(
     env(json!({"removed_dirs":removed,"removed_work":removed,"keep_days":keep})).into_response()
 }
 
-
-pub(super) fn novel_public(t: &Value, src: &str) -> Value {
+fn novel_public(t: &Value, src: &str) -> Value {
     let mut x = t.clone();
     if let Some(m) = x.as_object_mut() {
         m.remove("owner");
@@ -409,4 +406,3 @@ pub async fn novel_export_file(
 ) -> Response {
     dl_file(State(st), Extension(id), Path((_src, tid))).await
 }
-

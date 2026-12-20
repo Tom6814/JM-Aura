@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn afdian_credentials() -> (String, String) {
+fn afdian_credentials() -> (String, String) {
     (
         std::env::var("JM_AURA_AFDIAN_USER_ID")
             .unwrap_or_default()
@@ -12,16 +12,16 @@ pub(super) fn afdian_credentials() -> (String, String) {
             .to_string(),
     )
 }
-pub(super) fn afdian_sign(token: &str, params: &str, ts: i64, user_id: &str) -> String {
+fn afdian_sign(token: &str, params: &str, ts: i64, user_id: &str) -> String {
     hex::encode(md5::compute(format!("{token}params{params}ts{ts}user_id{user_id}")).0)
 }
-pub(super) static AFDIAN_HTTP: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
+static AFDIAN_HTTP: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
         .unwrap()
 });
-pub(super) async fn afdian_query(
+async fn afdian_query(
     api: &str,
     user_id: &str,
     token: &str,
@@ -53,12 +53,12 @@ pub(super) async fn afdian_query(
     }
     Ok(v.get("data").cloned().unwrap_or(json!({})))
 }
-pub(super) fn afdian_order_matches(data: &Value, order: &str) -> Option<Value> {
+fn afdian_order_matches(data: &Value, order: &str) -> Option<Value> {
     arr(data.get("list"))
         .into_iter()
         .find(|x| s(x.get("out_trade_no")) == order)
 }
-pub(super) async fn afdian_fetch_order(
+async fn afdian_fetch_order(
     user_id: &str,
     token: &str,
     order: &str,
@@ -100,7 +100,7 @@ pub(crate) fn afdian_migrate_legacy(st: &AppState) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| afdian_migrate_legacy_inner(st));
 }
-pub(super) fn afdian_migrate_legacy_inner(st: &AppState) {
+fn afdian_migrate_legacy_inner(st: &AppState) {
     let legacy = st.store.doc("afdian.json");
     if !legacy.is_object() {
         return;
@@ -144,7 +144,7 @@ pub(super) fn afdian_migrate_legacy_inner(st: &AppState) {
         },
     );
 }
-pub(super) fn afdian_binding_of(st: &AppState, user: &str) -> Option<(String, i64, String)> {
+fn afdian_binding_of(st: &AppState, user: &str) -> Option<(String, i64, String)> {
     afdian_migrate_legacy(st);
     let doc = st.store.doc("afdian_bindings.json");
     let orders_doc = doc.get("orders").cloned().unwrap_or(json!({}));
@@ -155,13 +155,13 @@ pub(super) fn afdian_binding_of(st: &AppState, user: &str) -> Option<(String, i6
     }
     None
 }
-pub(super) fn afdian_order_owner(st: &AppState, order: &str) -> String {
+fn afdian_order_owner(st: &AppState, order: &str) -> String {
     afdian_migrate_legacy(st);
     s(st.store
         .doc("afdian_bindings.json")
         .pointer(&format!("/orders/{order}/u")))
 }
-pub(super) fn afdian_bind(st: &AppState, user: &str, order: &str, amount: &str) {
+fn afdian_bind(st: &AppState, user: &str, order: &str, amount: &str) {
     st.store.update(
         "afdian_bindings.json",
         json!({"v":1,"orders":{}}),
@@ -230,7 +230,7 @@ pub async fn afdian_binding_get(
     }
     env(out)
 }
-pub(super) static AFDIAN_BIND_ATTEMPTS: once_cell::sync::Lazy<dashmap::DashMap<String, i64>> =
+static AFDIAN_BIND_ATTEMPTS: once_cell::sync::Lazy<dashmap::DashMap<String, i64>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
 pub async fn afdian_binding_post(
     State(st): State<AppState>,
@@ -277,7 +277,7 @@ pub async fn afdian_binding_post(
     afdian_bind(&st, &id.site_user, &order, &amount);
     env(json!({"donor":true,"order_no":order,"bound_at":now(),"amount":amount}))
 }
-pub(super) static AFDIAN_SPONSOR_CACHE: once_cell::sync::Lazy<dashmap::DashMap<i64, (i64, Value)>> =
+static AFDIAN_SPONSOR_CACHE: once_cell::sync::Lazy<dashmap::DashMap<i64, (i64, Value)>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
 pub async fn afdian_sponsors(
     State(_): State<AppState>,

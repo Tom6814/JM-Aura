@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn env_flag(key: &str) -> bool {
+fn env_flag(key: &str) -> bool {
     matches!(
         std::env::var(key)
             .unwrap_or_default()
@@ -16,10 +16,10 @@ pub(super) fn mcp_require_auth() -> bool {
 pub(super) fn mcp_sponsor_only() -> bool {
     env_flag("JM_AURA_MCP_SPONSOR_ONLY")
 }
-pub(super) fn mcp_write_enabled() -> bool {
+fn mcp_write_enabled() -> bool {
     env_flag("JM_AURA_MCP_WRITE")
 }
-pub(super) fn mcp_tools() -> Value {
+fn mcp_tools() -> Value {
     let all = json!([
      {"name":"search_comics","label":"搜索漫画","auth_required":false,"write":false},{"name":"get_comic","label":"漫画详情","auth_required":false,"write":false},{"name":"get_chapter_pages","label":"章节页表","auth_required":false,"write":false},{"name":"get_chapter_page_image","label":"取章节图","auth_required":false,"write":false},{"name":"get_comments","label":"评论区","auth_required":false,"write":false},{"name":"get_leaderboard","label":"排行榜","auth_required":false,"write":false},{"name":"get_random","label":"随机漫画","auth_required":false,"write":false},{"name":"get_my_favorites","label":"我的收藏","auth_required":true,"write":false},{"name":"get_my_history","label":"阅读历史","auth_required":true,"write":false},{"name":"search_novels","label":"搜索小说","auth_required":false,"write":false},{"name":"get_novel","label":"小说详情","auth_required":false,"write":false},{"name":"get_novel_chapter","label":"读小说章","auth_required":false,"write":false},{"name":"get_my_novel_favorites","label":"小说收藏","auth_required":true,"write":false},{"name":"get_novel_comments","label":"小说评论","auth_required":false,"write":false},{"name":"get_novel_list","label":"小说列表","auth_required":false,"write":false},{"name":"get_random_novels","label":"随机小说","auth_required":false,"write":false},{"name":"post_novel_comment","label":"发小说评论","auth_required":true,"write":true},{"name":"post_comment","label":"发评论","auth_required":true,"write":true}
     ]);
@@ -33,26 +33,26 @@ pub(super) fn mcp_tools() -> Value {
         )
         .collect::<Vec<_>>())
 }
-pub(super) fn mcp_schema(props: Value, required: Vec<&str>) -> Value {
+fn mcp_schema(props: Value, required: Vec<&str>) -> Value {
     json!({"type":"object","properties":props,"required":required})
 }
-pub(super) fn mcp_list_schema() -> Value {
+fn mcp_list_schema() -> Value {
     let arr=mcp_tools().as_array().cloned().unwrap_or_default().into_iter().map(|t|{let n=s(t.get("name"));let schema=match n.as_str(){"search_comics"=>mcp_schema(json!({"query":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["query"]),"get_comic"=>mcp_schema(json!({"comic_id":{"type":"string"},"source":{"type":"string"}}),vec!["comic_id"]),"get_chapter_pages"=>mcp_schema(json!({"chapter_id":{"type":"string"},"source":{"type":"string"}}),vec!["chapter_id"]),"get_chapter_page_image"=>mcp_schema(json!({"chapter_id":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["chapter_id","page"]),"get_comments"=>mcp_schema(json!({"comic_id":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["comic_id"]),"get_leaderboard"=>mcp_schema(json!({"category":{"type":"string"},"sort":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec![]),"get_random"=>mcp_schema(json!({"source":{"type":"string"}}),vec![]),"get_my_favorites"=>mcp_schema(json!({"page":{"type":"integer"},"source":{"type":"string"}}),vec![]),"get_my_history"=>mcp_schema(json!({"limit":{"type":"integer"}}),vec![]),"search_novels"=>mcp_schema(json!({"query":{"type":"string"},"page":{"type":"integer"}}),vec!["query"]),"get_novel"=>mcp_schema(json!({"novel_id":{"type":"string"}}),vec!["novel_id"]),"get_novel_chapter"=>mcp_schema(json!({"chapter_id":{"type":"string"},"lang":{"type":"string"}}),vec!["chapter_id"]),"get_my_novel_favorites"=>mcp_schema(json!({"page":{"type":"integer"}}),vec![]),"get_novel_comments"=>mcp_schema(json!({"novel_id":{"type":"string"},"page":{"type":"integer"}}),vec!["novel_id"]),"get_novel_list"=>mcp_schema(json!({"page":{"type":"integer"}}),vec![]),"get_random_novels"=>mcp_schema(json!({}),vec![]),_=>mcp_schema(json!({"content":{"type":"string"},"comic_id":{"type":"string"},"novel_id":{"type":"string"}}),vec!["content"])};json!({"name":n,"description":s(t.get("label")),"inputSchema":schema})}).collect::<Vec<_>>();
     json!(arr)
 }
-pub(super) fn mcp_text(v: Value) -> Value {
+fn mcp_text(v: Value) -> Value {
     json!({"content":[{"type":"text","text":serde_json::to_string(&v).unwrap_or_else(|_|"{}".into())}]})
 }
-pub(super) fn mcp_err(msg: &str) -> Value {
+fn mcp_err(msg: &str) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":msg}]})
 }
-pub(super) fn rpc_result(id: Value, result: Value) -> Value {
+fn rpc_result(id: Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
-pub(super) fn rpc_error(id: Value, code: i64, msg: &str) -> Value {
+fn rpc_error(id: Value, code: i64, msg: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
 }
-pub(super) fn sniff_image(b: &[u8], fallback: &str) -> String {
+fn sniff_image(b: &[u8], fallback: &str) -> String {
     if b.starts_with(&[0xff, 0xd8, 0xff]) {
         "image/jpeg".into()
     } else if b.starts_with(b"\x89PNG") {
@@ -67,7 +67,7 @@ pub(super) fn sniff_image(b: &[u8], fallback: &str) -> String {
         fallback.into()
     }
 }
-pub(super) async fn mcp_page_image(
+async fn mcp_page_image(
     st: &AppState,
     id: &Identity,
     src: &str,
@@ -169,7 +169,7 @@ pub(super) async fn mcp_page_image(
     ct = sniff_image(&data, &ct);
     Ok((data, ct))
 }
-pub(super) fn mcp_audit(st: &AppState, line: &str) {
+fn mcp_audit(st: &AppState, line: &str) {
     static MU: once_cell::sync::Lazy<std::sync::Mutex<()>> =
         once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
     let _g = MU.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,7 +198,7 @@ pub(super) fn mcp_audit(st: &AppState, line: &str) {
         let _ = writeln!(f, "{ts} {line}");
     }
 }
-pub(super) fn mcp_comment_rate_allow(user: &str) -> bool {
+fn mcp_comment_rate_allow(user: &str) -> bool {
     static MCP_COMMENT_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
         once_cell::sync::Lazy::new(dashmap::DashMap::new);
     if MCP_COMMENT_RATE.len() >= 4096 {
@@ -213,7 +213,7 @@ pub(super) fn mcp_comment_rate_allow(user: &str) -> bool {
     hits.push(now());
     true
 }
-pub(super) async fn mcp_exec(
+async fn mcp_exec(
     st: &AppState,
     id: &Identity,
     name: &str,
@@ -741,4 +741,3 @@ pub async fn mcp_info(State(_): State<AppState>, req: Request<Body>) -> Json<Val
         json!({"enabled":!matches!(std::env::var("JM_AURA_MCP_ENABLE").unwrap_or_default().trim().to_ascii_lowercase().as_str(),"0"|"false"|"off"|"no"),"write_enabled":std::env::var("JM_AURA_MCP_WRITE").map(|x|matches!(x.as_str(),"1"|"true"|"on"|"yes")).unwrap_or(false),"endpoint":format!("{base}/api/mcp"),"protocol":"2025-06-18","server":{"name":"jm-aura","version":"3.0.0"},"tools":mcp_tools(),"limits":[{"label":"全部请求","value":"120 次/分钟/IP"},{"label":"取图","value":"30 次/分钟/IP"},{"label":"发评论","value":"3 条/10 分钟/账号"}],"sponsor_only":mcp_sponsor_only(),"sponsor_hint":"MCP 仅对爱发电赞助者开放：用本站账号连接，并在「设置」里绑定爱发电赞助订单号。","oauth":{"enabled":true,"require_auth":mcp_require_auth(),"authorize":format!("{base}/api/mcp/oauth/authorize"),"token_endpoint":format!("{base}/api/mcp/oauth/token"),"metadata":format!("{base}/.well-known/oauth-authorization-server")}}),
     )
 }
-

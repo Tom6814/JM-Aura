@@ -4,7 +4,7 @@ pub async fn fetch_jm_image(st: &AppState, url: &str) -> Result<Arc<(Bytes, Stri
     let mut urls = vec![url.to_string()];
     if let Ok(u) = url::Url::parse(url) {
         if let Some(host) = u.host_str() {
-            if host.starts_with("cdn-msp") {
+            if is_allowed_jm_image_domain(host) {
                 for d in IMAGE_DOMAINS {
                     if *d != host {
                         let mut x = u.clone();
@@ -25,30 +25,18 @@ pub async fn fetch_jm_image(st: &AppState, url: &str) -> Result<Arc<(Bytes, Stri
     }
     Err(last)
 }
-pub(super) fn img_error_resp(status: StatusCode, msg: &str) -> Response {
+fn img_error_resp(status: StatusCode, msg: &str) -> Response {
     let mut r = (status, Json(errst(1002, msg))).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 pub fn is_allowed_jm_image_domain(d: &str) -> bool {
-    if IMAGE_DOMAINS.contains(&d) {
-        return true;
-    }
-    let dl = d.to_ascii_lowercase();
-    if dl.len() < 8 || dl.len() > 128 || dl.contains("..") {
-        return false;
-    }
-    if !dl
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
-        return false;
-    }
-    dl.starts_with("cdn-msp")
-        && (dl.contains(".jmapiproxy") || dl.contains(".jmapinode") || dl.contains(".18comic"))
+    IMAGE_DOMAINS
+        .iter()
+        .any(|host| host.eq_ignore_ascii_case(d))
 }
-pub(super) fn is_allowed_image_content_type(ct: &str) -> bool {
+fn is_allowed_image_content_type(ct: &str) -> bool {
     let c = ct.trim().to_ascii_lowercase();
     c.starts_with("image/") || c == "application/octet-stream" || c == "binary/octet-stream"
 }
@@ -66,7 +54,10 @@ pub async fn image_proxy(
         Err(e) => return img_error_resp(StatusCode::BAD_GATEWAY, &e),
     };
     if !is_allowed_image_content_type(&raw.1) {
-        return img_error_resp(StatusCode::UNSUPPORTED_MEDIA_TYPE, "upstream response is not an image");
+        return img_error_resp(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "upstream response is not an image",
+        );
     }
     if w >= 32 {
         let small_enough = crate::img::dimensions(&raw.0)
@@ -155,4 +146,3 @@ pub async fn chapter_image(
         "public, max-age=31536000, immutable, stale-while-revalidate=86400, stale-if-error=86400",
     )
 }
-

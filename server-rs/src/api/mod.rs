@@ -71,8 +71,6 @@ pub struct AppState {
 pub struct Identity {
     pub user: String,
     pub site_user: String,
-    #[allow(dead_code)]
-    pub guest: bool,
 }
 pub fn qv(q: &HashMap<String, String>, k: &str, def: &str) -> String {
     q.get(k).cloned().unwrap_or_else(|| def.into())
@@ -103,12 +101,32 @@ static JSON_RESP_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Arc<Pack
             })
             .build()
     });
+fn encoding_quality(h: &HeaderMap, coding: &str) -> f32 {
+    let mut wildcard = 0.0;
+    for value in h.get_all(header::ACCEPT_ENCODING) {
+        for item in value.to_str().unwrap_or("").split(',') {
+            let mut fields = item.split(';').map(str::trim);
+            let name = fields.next().unwrap_or("");
+            let q = fields
+                .find_map(|field| {
+                    let (key, value) = field.split_once('=')?;
+                    key.trim()
+                        .eq_ignore_ascii_case("q")
+                        .then(|| value.trim().parse::<f32>().unwrap_or(0.0))
+                })
+                .unwrap_or(1.0);
+            if name.eq_ignore_ascii_case(coding) {
+                return q;
+            }
+            if name == "*" {
+                wildcard = q;
+            }
+        }
+    }
+    wildcard
+}
 pub(crate) fn packed_lookup(key: &str, h: &HeaderMap) -> Option<Response> {
-    let accepts_gzip = h
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|x| x.to_str().ok())
-        .map(|x| x.split(',').any(|v| v.trim().starts_with("gzip")))
-        .unwrap_or(false);
+    let accepts_gzip = encoding_quality(h, "gzip") > 0.0;
     let p = JSON_RESP_CACHE.get(key)?;
     if p.exp <= now() {
         return None;
@@ -142,11 +160,7 @@ fn packed_raw_json(key: String, ttl: u64, h: &HeaderMap, data: Value) -> Respons
     packed_value(key, ttl, h, data, false)
 }
 fn packed_value(key: String, ttl: u64, h: &HeaderMap, data: Value, wrap: bool) -> Response {
-    let accepts_gzip = h
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|x| x.to_str().ok())
-        .map(|x| x.split(',').any(|v| v.trim().starts_with("gzip")))
-        .unwrap_or(false);
+    let accepts_gzip = encoding_quality(h, "gzip") > 0.0;
     PACKED_MISS.fetch_add(1, Ordering::Relaxed);
     let body_value = if wrap { ok(data) } else { data };
     let plain = Bytes::from(serde_json::to_vec(&body_value).unwrap_or_else(|_| b"null".to_vec()));
@@ -260,12 +274,7 @@ pub async fn identity_mw(
             .and_then(|x| x.to_str().ok())
         {
             if let Some(tok) = auth.strip_prefix("Bearer ") {
-                if let Some(rec) = OAUTH_TOKENS.get(tok) {
-                    site = s(rec.get("user"));
-                }
-                if site.is_empty() {
-                    site = session_user(&st.store, tok);
-                }
+                site = session_user(&st.store, tok);
             }
             if site.is_empty() {
                 if let Some(b64) = auth.strip_prefix("Basic ") {
@@ -344,11 +353,7 @@ pub async fn identity_mw(
     }
     if user != "anon" {
         let t = now();
-        let should_update = st
-            .online
-            .get(&user)
-            .map(|v| t - *v >= 15)
-            .unwrap_or(true);
+        let should_update = st.online.get(&user).map(|v| t - *v >= 15).unwrap_or(true);
         if should_update {
             st.online.insert(user.clone(), t);
         }
@@ -356,7 +361,6 @@ pub async fn identity_mw(
     let id = Identity {
         user: user.clone(),
         site_user: site,
-        guest: user.starts_with("g:") || user == "anon",
     };
     req.extensions_mut().insert(id);
     let started = std::time::Instant::now();
@@ -419,9 +423,7 @@ fn mime(path: &str) -> &'static str {
 }
 pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
     let raw_path = req.uri().path();
-    if raw_path == "/api"
-        || raw_path.starts_with("/api/")
-        || raw_path.starts_with("/.well-known/")
+    if raw_path == "/api" || raw_path.starts_with("/api/") || raw_path.starts_with("/.well-known/")
     {
         return (
             StatusCode::NOT_FOUND,
@@ -436,57 +438,34 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
     if p.contains("..") {
         p = "index.html".into()
     }
-    let ae = req
-        .headers()
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|x| x.to_str().ok())
-        .unwrap_or("");
-    let want_br = ae.contains("br");
-    let want_gz = ae.contains("gzip");
-    let missing_file = WEBDIST.get_file(&p).is_none() && p.contains('.');
-    let mut enc = "";
-    let mut isindex = p == "index.html";
-    let f = if !missing_file {
-        if let Some(file) = (want_br)
-            .then(|| WEBDIST.get_file(format!("{p}.br")))
-            .flatten()
-        {
-            enc = "br";
-            Some(file)
-        } else if let Some(file) = (want_gz)
-            .then(|| WEBDIST.get_file(format!("{p}.gz")))
-            .flatten()
-        {
-            enc = "gzip";
-            Some(file)
-        } else if let Some(file) = WEBDIST.get_file(&p) {
-            Some(file)
-        } else {
-            isindex = true;
-            if want_br {
-                if let Some(file) = WEBDIST.get_file("index.html.br") {
-                    enc = "br";
-                    Some(file)
-                } else {
-                    WEBDIST.get_file("index.html")
-                }
-            } else if want_gz {
-                if let Some(file) = WEBDIST.get_file("index.html.gz") {
-                    enc = "gzip";
-                    Some(file)
-                } else {
-                    WEBDIST.get_file("index.html")
-                }
-            } else {
-                WEBDIST.get_file("index.html")
-            }
+    let file = WEBDIST.get_file(&p).or_else(|| {
+        if p.contains('.') || p.starts_with("assets/") {
+            return None;
         }
-    } else {
-        None
-    };
-    let Some(f) = f else {
+        p = "index.html".into();
+        WEBDIST.get_file(&p)
+    });
+    let Some(mut f) = file else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
+    let isindex = p == "index.html";
+    let mut enc = "";
+    let mut choices = [
+        (encoding_quality(req.headers(), "br"), "br", "br"),
+        (encoding_quality(req.headers(), "gzip"), "gzip", "gz"),
+    ];
+    if choices[1].0 > choices[0].0 {
+        choices.swap(0, 1);
+    }
+    for (q, coding, suffix) in choices {
+        if q > 0.0 {
+            if let Some(compressed) = WEBDIST.get_file(format!("{p}.{suffix}")) {
+                enc = coding;
+                f = compressed;
+                break;
+            }
+        }
+    }
     let mut r = Response::new(Body::from(Bytes::from_static(f.contents())));
     let h = r.headers_mut();
     h.insert(
@@ -508,12 +487,9 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
         }),
     );
     if !enc.is_empty() {
-        h.insert(
-            header::CONTENT_ENCODING,
-            HeaderValue::from_static(enc),
-        );
-        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
     }
+    h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     // 后台现在复用主站 SPA，因此整个静态入口都按同源应用处理：
     // 脚本只允许本站构建产物；MUI/Emotion 需要 inline style，但脚本不放行 inline。
     // 不设置 form-action，以免拦截 OAuth 授权回调跳转。
@@ -535,10 +511,29 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
     r
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oauth_codes_are_one_time_and_per_store() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let issuer = Store::with_dir(dir.clone());
+        let code = issuer.issue_oauth_code(json!({"user":"test"}));
+        assert!(Store::with_dir(dir).take_oauth_code(&code).is_none());
+        assert_eq!(issuer.take_oauth_code(&code), Some(json!({"user":"test"})));
+        assert!(issuer.take_oauth_code(&code).is_none());
+    }
+
+    #[test]
+    fn encoding_preferences_respect_explicit_exclusions() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0, GZip;q=0.8, *;q=0.2"),
+        );
+        assert_eq!(encoding_quality(&h, "br"), 0.0);
+        assert_eq!(encoding_quality(&h, "gzip"), 0.8);
+    }
     #[test]
     fn favorite_adaptation_normalizes_folders_and_content() {
         let raw = json!({

@@ -13,7 +13,7 @@ pub(super) fn filter_rule(st: &Store, user: &str, src: &str) -> Value {
     }
     json!({"words":[],"presets":{"ntr":false},"auto":[]})
 }
-pub(super) fn filter_view(rule: Value) -> Value {
+fn filter_view(rule: Value) -> Value {
     let mut out = rule;
     if let Some(m) = out.as_object_mut() {
         m.insert(
@@ -108,7 +108,6 @@ pub async fn filter_block(
     env(filter_view(filter_rule(&st.store, &id.user, &src)))
 }
 
-
 const NTR_BASE_WORDS: &[&str] = &[
     "ntr",
     "有牛",
@@ -195,7 +194,7 @@ const NTR_BASE_WORDS: &[&str] = &[
     "精神操作",
 ];
 
-pub(super) fn ntr_expanded_words() -> &'static Vec<String> {
+fn ntr_expanded_words() -> &'static Vec<String> {
     static EXPANDED: once_cell::sync::Lazy<Vec<String>> = once_cell::sync::Lazy::new(|| {
         let mut out = Vec::new();
         for word in NTR_BASE_WORDS {
@@ -210,7 +209,7 @@ pub(super) fn ntr_expanded_words() -> &'static Vec<String> {
     });
     &EXPANDED
 }
-pub(super) fn mask_words(rule: &Value) -> Vec<String> {
+fn mask_words(rule: &Value) -> Vec<String> {
     let mut w = arr(rule.get("words"))
         .iter()
         .flat_map(|x| crate::s2t::word_variants(&s(Some(x))))
@@ -228,7 +227,7 @@ pub(super) fn mask_words(rule: &Value) -> Vec<String> {
     w.dedup();
     w
 }
-pub(super) fn mask_compact(input: &str) -> String {
+fn mask_compact(input: &str) -> String {
     input
         .chars()
         .filter(|c| {
@@ -240,7 +239,7 @@ pub(super) fn mask_compact(input: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-pub(super) fn hit_mask(rule: &Value, parts: &[String]) -> Option<String> {
+fn hit_mask(rule: &Value, parts: &[String]) -> Option<String> {
     let id = parts.first().cloned().unwrap_or_default().to_lowercase();
     if arr(rule.get("auto"))
         .iter()
@@ -287,7 +286,7 @@ pub(super) fn sanitize_comment_text(input: &str) -> String {
     let x = GAP.replace_all(&x, "\n\n");
     x.trim().to_string()
 }
-pub(super) fn decode_comment_base64(input: &str) -> String {
+fn decode_comment_base64(input: &str) -> String {
     static B64: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[A-Za-z0-9+/]+={0,2}$").unwrap());
     let t = input.trim();
@@ -310,7 +309,7 @@ pub(super) fn decode_comment_base64(input: &str) -> String {
         text
     }
 }
-pub(super) fn sanitize_comment_node(v: &Value, in_reply: bool) -> Value {
+fn sanitize_comment_node(v: &Value, in_reply: bool) -> Value {
     match v {
         Value::Object(m) => {
             let mut out = serde_json::Map::new();
@@ -344,7 +343,12 @@ pub(super) fn sanitize_comment_node(v: &Value, in_reply: bool) -> Value {
 pub(super) fn sanitize_comments(v: Value) -> Value {
     sanitize_comment_node(&v, false)
 }
-pub(super) fn filter_summaries(st: &AppState, id: &Identity, src: &str, items: Vec<Value>) -> Vec<Value> {
+pub(super) fn filter_summaries(
+    st: &AppState,
+    id: &Identity,
+    src: &str,
+    items: Vec<Value>,
+) -> Vec<Value> {
     let rule = filter_rule(&st.store, &id.user, src);
     if !rule_active(&rule) {
         return items;
@@ -370,7 +374,7 @@ pub(super) fn filter_summaries(st: &AppState, id: &Identity, src: &str, items: V
         })
         .collect()
 }
-pub(super) fn collect_comment_texts(v: &Value, out: &mut Vec<String>) {
+fn collect_comment_texts(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::Object(m) => {
             if let Some(x) = m.get("content").and_then(|x| x.as_str()) {
@@ -391,7 +395,7 @@ pub(super) fn collect_comment_texts(v: &Value, out: &mut Vec<String>) {
         _ => {}
     }
 }
-pub(super) fn hit_mask_text(rule: &Value, text: &str) -> Option<String> {
+fn hit_mask_text(rule: &Value, text: &str) -> Option<String> {
     let text = text.to_lowercase();
     for w in mask_words(rule) {
         if !w.is_empty() && text.contains(&w) {
@@ -400,7 +404,7 @@ pub(super) fn hit_mask_text(rule: &Value, text: &str) -> Option<String> {
     }
     None
 }
-pub(super) async fn comment_texts_for_comic(
+async fn comment_texts_for_comic(
     st: &AppState,
     id: &Identity,
     src: &str,
@@ -457,7 +461,7 @@ pub(super) async fn comment_texts_for_comic(
     COMMENT_TEXT_CACHE.insert(cache_key, Arc::new(out.clone()));
     out
 }
-pub(super) fn filter_add_auto(st: &Store, user: &str, src: &str, comic_id: &str) {
+fn filter_add_auto(st: &Store, user: &str, src: &str, comic_id: &str) {
     if comic_id.trim().is_empty() {
         return;
     }
@@ -489,7 +493,12 @@ pub(super) fn filter_add_auto(st: &Store, user: &str, src: &str, comic_id: &str)
         }
     });
 }
-pub(super) async fn mark_detail(st: &AppState, id: &Identity, src: &str, mut detail: Value) -> Value {
+pub(super) async fn mark_detail(
+    st: &AppState,
+    id: &Identity,
+    src: &str,
+    mut detail: Value,
+) -> Value {
     let rule = filter_rule(&st.store, &id.user, src);
     if !rule_active(&rule) {
         return detail;
@@ -582,4 +591,3 @@ pub(super) fn mask_legacy_value(v: Value, rule: &Value) -> Value {
         x => x,
     }
 }
-

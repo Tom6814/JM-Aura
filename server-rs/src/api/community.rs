@@ -1,9 +1,9 @@
 use super::*;
 
-pub(super) fn rec_doc_posts(d: &Value) -> Vec<Value> {
+fn rec_doc_posts(d: &Value) -> Vec<Value> {
     arr(d.get("posts"))
 }
-pub(super) fn rec_stats(p: &Value, me: &str) -> (i64, i64, bool) {
+fn rec_stats(p: &Value, me: &str) -> (i64, i64, bool) {
     let comments = arr(p.get("comments"));
     let (like_count, liked) = match p.get("likes") {
         Some(Value::Object(m)) => (m.len(), !me.is_empty() && m.contains_key(me)),
@@ -15,7 +15,7 @@ pub(super) fn rec_stats(p: &Value, me: &str) -> (i64, i64, bool) {
     };
     (like_count as i64, comments.len() as i64, liked)
 }
-pub(super) fn jm_display_name(st: &AppState, author: &str) -> String {
+fn jm_display_name(st: &AppState, author: &str) -> String {
     let users = st.store.doc("jm.json");
     let Some(map) = users.get("users").and_then(|x| x.as_object()) else {
         return author.to_string();
@@ -44,12 +44,12 @@ pub(super) fn jm_display_name(st: &AppState, author: &str) -> String {
         name
     }
 }
-pub(super) fn rec_comment_public(st: &AppState, c: &Value, me: &str, admin: bool) -> Value {
+fn rec_comment_public(st: &AppState, c: &Value, me: &str, admin: bool) -> Value {
     let author = s(c.get("author"));
     json!({"id":s(c.get("id")),"body":s(c.get("body")),"author":author,"author_name":jm_display_name(st,&author),"created_at":i(c.get("created_at")),"can_delete":admin||(!me.is_empty()&&me==author)})
 }
 
-pub(super) fn rec_public(st: &AppState, p: &Value, me: &str, admin: bool) -> Value {
+fn rec_public(st: &AppState, p: &Value, me: &str, admin: bool) -> Value {
     let (lc, cc, liked) = rec_stats(p, me);
     let author = s(p.get("author"));
     let source = if s(p.get("source")) == "bika" {
@@ -73,9 +73,9 @@ pub(super) fn rec_public(st: &AppState, p: &Value, me: &str, admin: bool) -> Val
     }
     json!({"id":s(p.get("id")),"comic_id":cid,"comic_title":s(p.get("comic_title")),"kind":kind,"source":source,"body":s(p.get("body")),"author":author.clone(),"author_name":jm_display_name(st,&author),"created_at":i(p.get("created_at")),"cover_url":cover,"images":p.get("images").cloned().unwrap_or(json!([])),"like_count":lc,"comment_count":cc,"liked_by_me":liked,"can_delete":admin||(!me.is_empty()&&me==author)})
 }
-pub(super) static COMMUNITY_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+static COMMUNITY_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
-pub(super) fn community_rate_allow(key: &str, limit: usize) -> bool {
+fn community_rate_allow(key: &str, limit: usize) -> bool {
     let cutoff = now() - 60;
     let mut e = COMMUNITY_RATE.entry(key.into()).or_default();
     e.retain(|x| *x > cutoff);
@@ -86,7 +86,7 @@ pub(super) fn community_rate_allow(key: &str, limit: usize) -> bool {
     true
 }
 
-pub(super) fn rec_admin(st: &AppState, u: &str) -> bool {
+fn rec_admin(st: &AppState, u: &str) -> bool {
     if u.trim().is_empty() {
         return false;
     }
@@ -121,7 +121,7 @@ pub async fn recommend_list(
         json!({"items":items,"total":total,"page":page,"page_size":size,"has_more":end<total,"is_moderator":admin}),
     )
 }
-pub(super) fn valid_recommend_id(source: &str, id: &str) -> bool {
+fn valid_recommend_id(source: &str, id: &str) -> bool {
     let id = id.trim();
     if source == "bika" {
         return (6..=32).contains(&id.len()) && id.chars().all(|c| c.is_ascii_hexdigit());
@@ -411,4 +411,3 @@ pub async fn recommend_comment_delete(
         fail(1002, "Permission denied")
     }
 }
-

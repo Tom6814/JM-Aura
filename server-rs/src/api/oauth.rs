@@ -1,9 +1,5 @@
 use super::*;
 
-pub(super) static OAUTH_CODES: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
-    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
-pub(super) static OAUTH_TOKENS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
-    once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
 pub async fn oauth_metadata(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
     let base = public_base(req.headers());
     Json(
@@ -60,7 +56,7 @@ pub async fn oauth_authorize(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
-pub(super) fn redirect_allowed(u: &str, same_host: &str) -> bool {
+fn redirect_allowed(u: &str, same_host: &str) -> bool {
     let Ok(x) = url::Url::parse(u) else {
         return false;
     };
@@ -148,8 +144,14 @@ pub async fn oauth_confirm(
         )
             .into_response();
     }
-    let code = random_b64(32);
-    OAUTH_CODES.insert(code.clone(),json!({"user":id.site_user,"challenge":s(body.get("code_challenge")),"method":if s(body.get("code_challenge_method")).eq_ignore_ascii_case("s256"){"S256".to_string()}else{"plain".to_string()},"redirect":red,"client_id":s(body.get("client_id")),"exp":now()+600}));
+    let code = st.store.issue_oauth_code(json!({
+        "user": id.site_user,
+        "challenge": s(body.get("code_challenge")),
+        "method": if s(body.get("code_challenge_method")).eq_ignore_ascii_case("s256") { "S256" } else { "plain" },
+        "redirect": red,
+        "client_id": s(body.get("client_id")),
+        "exp": now()+600
+    }));
     let sep = if red.contains('?') { "&" } else { "?" };
     let mut target = format!("{red}{sep}code={code}");
     let state = s(body.get("state"));
@@ -162,7 +164,7 @@ pub async fn oauth_confirm(
     target.push_str(&url::form_urlencoded::byte_serialize(base.as_bytes()).collect::<String>());
     Json(json!({"redirect":target})).into_response()
 }
-pub(super) fn oauth_token_error(status: StatusCode, code: &str, desc: &str) -> Response {
+fn oauth_token_error(status: StatusCode, code: &str, desc: &str) -> Response {
     let mut resp = (status, Json(json!({"error":code,"error_description":desc}))).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -263,7 +265,7 @@ pub async fn oauth_token(
             if code.is_empty() {
                 return oauth_token_error(StatusCode::BAD_REQUEST, "invalid_request", "缺少 code");
             }
-            let Some((_, rec)) = OAUTH_CODES.remove(&code) else {
+            let Some(rec) = st.store.take_oauth_code(&code) else {
                 return oauth_token_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
@@ -372,4 +374,3 @@ pub async fn oauth_token(
         ),
     }
 }
-

@@ -203,7 +203,6 @@ impl Img {
     pub async fn fetch(&self, url: &str) -> Result<Arc<(Bytes, String)>, String> {
         self.fetch_inner(url, true).await
     }
-    #[allow(dead_code)]
     pub async fn fetch_strict_tls(&self, url: &str) -> Result<Arc<(Bytes, String)>, String> {
         self.fetch_inner(url, false).await
     }
