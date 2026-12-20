@@ -22,7 +22,8 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct Bika {
     http: Arc<Client>,
     bases: Arc<Vec<String>>,
-    cache: Cache<String, Value>,
+    // Axum clones AppState for every route; share Moka's channel handles too.
+    cache: Arc<Cache<String, Value>>,
 }
 fn ts() -> i64 {
     SystemTime::now()
@@ -116,10 +117,12 @@ impl Bika {
                     .unwrap(),
             ),
             bases: Arc::new(bases),
-            cache: Cache::builder()
-                .max_capacity(256)
-                .time_to_live(Duration::from_secs(60))
-                .build(),
+            cache: Arc::new(
+                Cache::builder()
+                    .max_capacity(256)
+                    .time_to_live(Duration::from_secs(60))
+                    .build(),
+            ),
         }
     }
     pub async fn request(
