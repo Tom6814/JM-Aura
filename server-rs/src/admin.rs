@@ -56,8 +56,15 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+fn admin_token_min_len() -> usize {
+    std::env::var("JM_AURA_ADMIN_TOKEN_MIN_LEN")
+        .ok()
+        .and_then(|x| x.trim().parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(12, 128)
+}
 fn admin_enabled() -> bool {
-    admin_token().len() >= 24
+    admin_token().len() >= admin_token_min_len()
 }
 fn ct_eq(a: &str, b: &str) -> bool {
     use sha2::Digest;

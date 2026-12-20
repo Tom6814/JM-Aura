@@ -212,8 +212,9 @@ cp -a /path/to/data /path/to/data.backup
 | `JM_AURA_ANNOUNCEMENT` | 首次启动时的公告种子；之后以 `/sliverwhale` 内容板块为准，`\n` 会转换为换行 | 空 |
 | `JM_AURA_ABOUT` | 首次启动时的关于页正文种子；之后以内容板块为准 | 空 |
 | `JM_AURA_OFFICIAL_COPY` | 首次启动时的官语种子；若没有 `JM_AURA_ABOUT` 也会作为关于正文种子 | 空 |
-| `JM_AURA_ADMIN_TOKEN` | 内容运营后台高强度令牌；至少 24 字符，留空则关闭后台 | 空 |
+| `JM_AURA_ADMIN_TOKEN` | 内容运营后台高强度令牌；默认至少 24 字符，留空则关闭后台 | 空 |
 | `JM_AURA_ADMIN_TOKEN_FILE` | 从文件读取管理令牌，优先避免 Docker env 泄露；文件建议 `chmod 600` | 空 |
+| `JM_AURA_ADMIN_TOKEN_MIN_LEN` | 管理令牌最低长度；仅在明确接受较低强度时调整，范围 12–128 | `24` |
 | `JM_AURA_RECOMMEND_ADMIN` | 社区兜底管理员用户名 | `Tom6814` |
 | `JM_AURA_AFDIAN_USER_ID` | 爱发电开放接口 user_id | 空，赞助功能降级 |
 | `JM_AURA_AFDIAN_TOKEN` | 爱发电开放接口 token | 空，赞助功能降级 |
@@ -304,7 +305,7 @@ cp -a /path/to/data /path/to/data.backup
 
 安全设计按“路径一定会被扫到”处理，而不是依赖路径保密：
 
-- 必须配置至少 24 字符的 `JM_AURA_ADMIN_TOKEN`，或使用 `JM_AURA_ADMIN_TOKEN_FILE`；
+- 默认必须配置至少 24 字符的 `JM_AURA_ADMIN_TOKEN`，或使用 `JM_AURA_ADMIN_TOKEN_FILE`；确有自定义需要可用 `JM_AURA_ADMIN_TOKEN_MIN_LEN` 调整，但不建议降低；
 - 未授权的管理 API 一律返回 404，不区分“不存在”和“无权限”；
 - 登录失败按 IP 限速，成功登录使用 HttpOnly + SameSite=Strict 会话 Cookie；
 - HTTPS 反代正确传递 `X-Forwarded-Proto` 时 Cookie 自动带 `Secure`；
