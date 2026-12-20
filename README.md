@@ -250,6 +250,7 @@ cp -a /path/to/data /path/to/data.backup
 | `site_sessions.json` | 站点会话 |
 | `credentials.json` | JM 多账号凭据 |
 | `bika_credentials.json` | 哔咔账号凭据 |
+| `bika_public_token.json` | 哔咔公共只读账号当前 token，避免重启后重新触发上游登录限速 |
 | `cookies/` | 按用户隔离的上游 Cookie |
 | `aura_library.json` | 阅读历史、备注、阅读器设置 |
 | `recommendations.json` | 社区帖子、点赞、评论 |

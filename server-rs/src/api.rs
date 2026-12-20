@@ -1853,6 +1853,29 @@ async fn bika_user_token(st: &AppState, id: &Identity) -> String {
     }
     String::new()
 }
+fn bika_public_saved_token(st: &AppState, email: &str) -> String {
+    let v = st.store.doc("bika_public_token.json");
+    let saved_email = s(v.get("email"));
+    let token = s(v.get("token"));
+    if saved_email == email && !token.is_empty() && !bika_token_expiring(&token) {
+        token
+    } else {
+        String::new()
+    }
+}
+
+fn bika_public_save_token(st: &AppState, email: &str, token: &str) {
+    st.store
+        .update("bika_public_token.json", json!({"v":1}), true, |v| {
+            *v = json!({
+                "v": 1,
+                "email": email,
+                "token": token,
+                "updated_at": now(),
+            });
+        });
+}
+
 pub(crate) async fn bika_token(st: &AppState, id: &Identity) -> String {
     let user_token = bika_user_token(st, id).await;
     if !user_token.is_empty() {
@@ -1871,8 +1894,14 @@ pub(crate) async fn bika_token(st: &AppState, id: &Identity) -> String {
             return crate::bika::pack_token(&t, &email, &pw);
         }
     }
+    let saved = bika_public_saved_token(st, &email);
+    if !saved.is_empty() {
+        BIKA_PUBLIC_TOKEN.insert("token".into(), saved.clone());
+        return crate::bika::pack_token(&saved, &email, &pw);
+    }
     if let Ok(t) = st.bika.sign_in(&email, &pw).await {
         BIKA_PUBLIC_TOKEN.insert("token".into(), t.clone());
+        bika_public_save_token(st, &email, &t);
         return crate::bika::pack_token(&t, &email, &pw);
     }
     String::new()
