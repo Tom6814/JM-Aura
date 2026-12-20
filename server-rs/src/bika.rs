@@ -293,6 +293,7 @@ impl Bika {
         }
         Err(last)
     }
+    #[allow(dead_code)]
     pub async fn bytes(&self, url: &str) -> Result<(Bytes, String), String> {
         let r = self
             .http

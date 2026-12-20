@@ -337,6 +337,7 @@ pub fn site_user<'a>(users: &'a Value, u: &str) -> Option<&'a Value> {
         .and_then(|x| x.get(u))
         .or_else(|| users.get(u))
 }
+#[allow(dead_code)]
 pub fn verify_pw(users: &Value, u: &str, pw: &str) -> bool {
     let Some(info) = site_user(users, u) else {
         return false;

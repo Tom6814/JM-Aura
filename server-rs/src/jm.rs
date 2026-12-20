@@ -71,7 +71,6 @@ struct CacheEntry {
     fresh_until: i64,
     stale_until: i64,
 }
-pub type JmResult<T> = Result<T, String>;
 static JM_HIT: AtomicU64 = AtomicU64::new(0);
 static JM_SWR: AtomicU64 = AtomicU64::new(0);
 static JM_MISS: AtomicU64 = AtomicU64::new(0);

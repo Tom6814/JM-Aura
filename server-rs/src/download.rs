@@ -4,7 +4,6 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     ffi::CString,
     fs,
     io::Write,
@@ -263,14 +262,14 @@ pub fn public(t: &Value, src: &str) -> Value {
 }
 pub async fn run_comic_task(st: AppState, task_id: String) {
     let _permit = st.dl.sem.clone().acquire_owned().await.unwrap();
-    let Some(mut t) = st.dl.tasks.get(&task_id).map(|x| x.clone()) else {
+    let Some(t) = st.dl.tasks.get(&task_id).map(|x| x.clone()) else {
         return;
     };
     if t.get("status").and_then(|v| v.as_str()) != Some("queued") {
         return;
     }
     let src = s(t.get("source"));
-    let aid = s(t.get("album_id"));
+    let _aid = s(t.get("album_id"));
     let title = s(t.get("album_title"));
     let identity = s(t.get("identity"));
     let lossless = t.get("lossless").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -533,7 +532,7 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
     if t.get("status").and_then(|v| v.as_str()) != Some("queued") {
         return;
     }
-    let nid = s(t.get("novel_id"));
+    let _nid = s(t.get("novel_id"));
     let title = s(t.get("novel_title"));
     let author = s(t.get("author"));
     let lang: String = if s(t.get("lang")) == "cn" {
