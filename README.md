@@ -206,7 +206,7 @@ cp -a /path/to/data /path/to/data.backup
 |---|---|---|
 | `JM_AURA_HOST` | 监听地址 | `0.0.0.0` |
 | `JM_AURA_PORT` / `PORT` | 监听端口 | `8000` |
-| `JM_AURA_DATA_DIR` | 运行态数据目录 | `config`（Docker 中为 `/data`） |
+| `JM_AURA_DATA_DIR` | 运行态数据目录 | 自动兼容 `backend/config`，否则 `config`（Docker 中为 `/data`） |
 | `JM_AURA_PUBLIC_BASE` | 外网公开基础 URL，用于 OAuth/MCP 元数据，例如 `https://example.com` | 按请求 Host/proto 推断 |
 | `JM_AURA_CONFIG_PATH` | 旧版 `op.yml` 路径（仅用于首次兼容导入） | 自动探测 |
 | `JM_AURA_ANNOUNCEMENT` | 首次启动时的公告种子；之后以 `/sliverwhale` 内容板块为准，`\n` 会转换为换行 | 空 |

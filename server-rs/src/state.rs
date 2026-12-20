@@ -12,6 +12,21 @@ use std::{
     time::Duration,
 };
 
+pub fn data_dir() -> PathBuf {
+    if let Some(v) = std::env::var("JM_AURA_DATA_DIR")
+        .ok()
+        .filter(|x| !x.trim().is_empty())
+    {
+        return PathBuf::from(v);
+    }
+    // 与旧 Go 版一致：传统部署常把运行态放在 backend/config。
+    // 迁移时不能因为二进制工作目录不同而误建一套空白 config。
+    if Path::new("backend/config").is_dir() {
+        return PathBuf::from("backend/config");
+    }
+    PathBuf::from("config")
+}
+
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Inner>,
@@ -24,11 +39,7 @@ struct Inner {
 }
 impl Store {
     pub fn new() -> Self {
-        let dir = std::env::var("JM_AURA_DATA_DIR")
-            .ok()
-            .filter(|x| !x.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("config"));
+        let dir = data_dir();
         let st = Store {
             inner: Arc::new(Inner {
                 dir,

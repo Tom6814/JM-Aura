@@ -108,13 +108,7 @@ impl Dl {
             .ok()
             .filter(|x| !x.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let data = std::env::var("JM_AURA_DATA_DIR")
-                    .ok()
-                    .filter(|x| !x.trim().is_empty())
-                    .unwrap_or_else(|| "config".into());
-                PathBuf::from(data).join("downloads").join("tasks")
-            });
+            .unwrap_or_else(|| crate::state::data_dir().join("downloads").join("tasks"));
         let _ = fs::create_dir_all(&dir);
         let conc = std::env::var("JM_AURA_DL_CONCURRENCY")
             .ok()
