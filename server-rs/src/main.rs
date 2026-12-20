@@ -23,7 +23,12 @@ use tower_http::compression::CompressionLayer;
 async fn main() {
     // Immediately purge transient burst allocations so high-concurrency peaks do not
     // become permanent RSS on small production hosts. 15 = mi_option_purge_delay.
-    unsafe { libmimalloc_sys::mi_option_set(15, 0) };
+    let purge_delay = std::env::var("MIMALLOC_PURGE_DELAY")
+        .ok()
+        .and_then(|x| x.parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(0, 60_000);
+    unsafe { libmimalloc_sys::mi_option_set(15, purge_delay) };
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -204,18 +209,47 @@ async fn main() {
         .fallback(spa)
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(st.clone(), identity_mw))
-        .with_state(st);
+        .with_state(st.clone());
     let port = std::env::var("JM_AURA_PORT")
         .ok()
         .or(std::env::var("PORT").ok())
-        .unwrap_or("8000".into());
-    let addr = format!("0.0.0.0:{port}");
+        .unwrap_or("8000".into())
+        .parse::<u16>()
+        .unwrap_or(8000);
+    let raw_host = std::env::var("JM_AURA_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let ip = raw_host.trim().parse::<std::net::IpAddr>().unwrap_or_else(|_| {
+        tracing::warn!(host = %raw_host, "JM_AURA_HOST is not an IP literal, falling back to 0.0.0.0");
+        std::net::IpAddr::from([0, 0, 0, 0])
+    });
+    let addr = std::net::SocketAddr::new(ip, port);
     tracing::info!(%addr,"jmaura-rs listening");
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .unwrap();
+    st.store.flush_dirty();
+    st.dl.persist(&st.store);
+}
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

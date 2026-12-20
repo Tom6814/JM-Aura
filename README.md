@@ -1,93 +1,98 @@
 <div align="center">
-  <img src="https://blog.2z2.org/upload/jm-aura5.png" alt="JM-Aura" width="230" height="230" />
+  <img src="https://blog.2z2.org/upload/jm-aura5.png" alt="JM-Aura" width="220" height="220" />
 
   <h1><i>JM-Aura</i></h1>
-  <p><i>一个简洁、优雅的 JMComic 漫画阅读/下载 Web 应用 · Go 重构版 · 单二进制部署</i></p>
+  <p><i>高并发 JMComic / 哔咔漫画阅读、社区与下载 Web 应用 · Rust 全量重写版 · 单二进制部署</i></p>
 
-  [![GitHub](https://img.shields.io/badge/-GitHub-181717?logo=github)](https://github.com/Tom6814)
-  [![GitHub license](https://img.shields.io/github/license/Tom6814/JM-Aura)](https://github.com/Tom6814/JM-Aura/blob/master/LICENSE)
-  [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+  [![GitHub](https://img.shields.io/badge/-GitHub-181717?logo=github)](https://github.com/Tom6814/JM-Aura)
+  [![License](https://img.shields.io/github/license/Tom6814/JM-Aura)](https://github.com/Tom6814/JM-Aura/blob/main/LICENSE)
+  [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
   [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white)](https://react.dev/)
 </div>
 
 ---
 
-# 这是什么？
+## 这是什么？
 
-**JM-Aura** 是一个面向 **JMComic** 的本地/自建 Web 应用：
-你只需要启动一个后端进程，然后用浏览器打开 `<服务器IP>:8000`（默认），就能完成 **搜索、浏览、收藏、历史、阅读、批量下载与打包 JMComic 漫画** 等操作。
+**JM-Aura** 是一个可自建的漫画 Web 应用。启动一个后端进程后，浏览器访问 `<服务器IP>:8000` 即可使用：
 
-项目已从早期的 Python (FastAPI + Vue3 CDN) 全面重构为 **Go + React 19** 单二进制架构：
+- JMComic / 哔咔搜索、分类、排行、详情、章节阅读；
+- 收藏、历史、继续阅读、评论、签到、多账号；
+- 社区说说、作品推荐、点赞、评论、外链图片；
+- 漫画 ZIP 下载、小说 TXT 导出、下载任务进度跟踪；
+- 爱发电赞助绑定与无损 PNG 下载解锁；
+- MCP / OAuth 接口，供支持的 AI 客户端搜索和读取内容。
 
-- **后端**：Go 1.25，GORM 数据库，`go:embed` 将前端构建产物直接嵌入二进制，部署只需一个可执行文件。
-- **前端**：React 19 + MUI 7（Material Design 3），Vite 7 构建，TypeScript 编写。
-- **运行态存储**：GORM 数据库（下载任务记录）+ 若干 JSON 文件（Cookie、凭据、影子账号、Aura 历史等）。
+本仓库当前后端已由 Go 全面重写为 **Rust + axum + Tokio**。前端仍是原来的 **React 19 + MUI 7** 单页应用，界面与交互保持一致；前端构建产物被嵌入 Rust 二进制，部署仍然只有一个可执行文件或一个 Docker 镜像。
 
-> 整体架构图：
-> ```
-> ┌─────────────────────────────────────────────┐
-> │              单二进制 jmaura                 │
-> │  ┌───────────────┐   ┌───────────────────┐  │
-> │  │  Go HTTP 服务  │   │ embed.FS 前端产物  │  │
-> │  │  (net/http)    │──▶│ (webdist/*)       │  │
-> │  │  /api/* 路由   │   │ SPA + history 路由 │  │
-> │  └───────┬───────┘   └───────────────────┘  │
-> │          │                                  │
-> │   ┌──────▼──────┐   ┌──────────────────┐   │
-> │   │  GORM 数据库 │   │  JSON 文件存储    │   │
-> │   │ (下载任务)   │   │ (Cookie/凭据/...) │   │
-> │   └─────────────┘   └──────────────────┘   │
-> │          │                                  │
-> │   ┌──────▼──────────────────────────────┐  │
-> │   │  JM Client (域名容错 + AES解密 +    │  │
-> │   │  图片反 scrambling)                  │  │
-> │   └─────────────────────────────────────┘  │
-> └─────────────────────────────────────────────┘
-> ```
+---
 
-## 它能干嘛？实现了 JMComic 的哪些功能？
+## 核心架构
 
-- **浏览与搜索**：按关键词搜索标题/作者/标签；按分类、排行、最新、随机浏览。
-- **沉浸阅读**：长条漫垂直滚动；阅读器模式自动隐藏顶/底栏，减少干扰。分块乱序图默认由**浏览器本机还原**（服务端零解码开销），仅在本机还原失败时才回退到服务端还原。
-- **继续阅读**：记住上次阅读到的章节与页码；登录后会优先从影子账号历史中恢复，不只依赖本地缓存。
-- **收藏与历史**：收藏页、历史页独立入口；收藏完全托管于 JM 云端（服务端收藏夹），本地仅作状态缓存；本地历史与影子账号历史并存。
-- **下载与打包**：支持选择章节下载（默认 JPEG，可选无损 PNG）；后台异步任务队列，实时进度展示；完成后可直接下载 ZIP；图片自动反 scrambling 还原。**下载为登录用户专属**，任务按串行队列执行（避免占满 CPU），排队中会显示前方任务数；单个账号同时排队的任务数有上限（默认 10，`JM_AURA_DL_MAX_QUEUED` 可调），到达上限只提示等待、任务完成后即可继续提交，不设永久拒绝。**无损 PNG 为爱发电赞助者专享**：在设置页绑定赞助订单号后解锁（一单一账号、绑定一次长期有效）。
-- **多账号管理**：每个影子账号可绑定多个 JM 账号，自由切换当前激活账号。
-- **网络与线路**：内置多域名容错机制，自动 failover；图片代理服务；域名可从 TOS 动态刷新。
-- **账号体系**：JM 登录/注册内置到设置页；登录成功后自动创建本地影子账号并保存会话（PBKDF2 加密，7 天有效期）。
-- **社区板块**：原「阅读笔记」升级为社区，帖子是**说说式无标题**内容，可点赞、可评论、可引用外链图片（不支持上传，最多 9 张）。填了作品 ID 的帖子保持原来的「漫画推荐」用法：卡片上显示作品条，点击回到详情页。点赞数 / 评论数 / 我是否点过赞都由服务端一次算好返回，前端只渲染与分页。
-- **备注**：为漫画添加标签和笔记。
-
-## 技术栈
-
-| 层        | 技术                                                         |
-| --------- | ------------------------------------------------------------ |
-| 后端      | Go 1.25 · `net/http` (Go 1.22+ 路由语法) · GORM             |
-| 数据库    | SQLite (pure-Go `glebarez/sqlite`) / MySQL / PostgreSQL     |
-| 前端      | React 19 · MUI 7 (Material Design 3) · react-router-dom 7   |
-| 构建工具  | Vite 7 · TypeScript 5.8                                      |
-| 部署      | 单二进制 · Docker 多阶段构建 (Alpine 3.20 运行时)            |
-| 加密      | AES-ECB (JM 响应解密) · PBKDF2 (影子账号密码, 200,000 轮)   |
-
-## 响应式导航
-
-前端采用 Material Design 3 的三档断点自适应导航：
-
-```
- 窗口宽度        导航形态            说明
- ─────────────────────────────────────────────
- < md (约900px)  底部导航栏         适合手机竖屏
- md ~ lg         导航 Rail (竖条)   适合平板
- ≥ lg            侧边 Drawer        适合桌面，展开完整菜单
+```text
+┌────────────────────────────────────────────────────┐
+│                  单二进制 jmaura-rs                 │
+│                                                    │
+│  React SPA (include_dir 嵌入，br/gzip 预压缩)       │
+│  axum HTTP API (/api/*)                            │
+│      │                                             │
+│      ├─ 热响应缓存：最终 JSON + gzip Bytes 零拷贝    │
+│      ├─ 上游缓存：JM/Bika API，single-flight 合并    │
+│      ├─ 图片缓存：原图 + 反置乱/缩放后对象缓存        │
+│      ├─ 下载器：有界并发流水线，ZIP Stored 打包       │
+│      └─ 状态层：内存权威 + JSON 分片 + 原子批量落盘   │
+│                                                    │
+│  外部上游：JMComic API/图床、哔咔 API/图床、爱发电   │
+└────────────────────────────────────────────────────┘
 ```
 
-阅读器模式下 AppBar 自动隐藏，退出阅读器后恢复。
+### 存储设计
 
-## 🚀 快速部署
+当前版本**不使用 SQLite / MySQL / PostgreSQL**，也没有 GORM。业务状态大多是小型键值数据，因此采用更适合本项目的存储方式：
 
-### 方式一：Docker（推荐）
+1. 进程内存是权威状态，热路径读取不碰磁盘；
+2. 每类状态一个 JSON 分片，Cookie 按用户继续拆分到 `cookies/<user>.json`；
+3. 写入先更新内存，再标记 dirty，后台每 2 秒批量落盘；
+4. 落盘使用「临时文件 + atomic rename」，避免半截 JSON；
+5. 下载任务单独持久化到 `download_tasks.json`，重启后可恢复状态。
 
-最简单的部署方式，一条命令搞定：
+这套设计避免旧版每次请求都全局加锁、读取磁盘并全量解析 JSON 的瓶颈。它不是通用关系数据库替代品，但对本项目的键值型状态更快、更轻。
+
+---
+
+## 性能目标与实测
+
+生产目标是：**2 核、约 3GB 可用运行内存、200–300 人在线时，浏览和阅读仍然保持快**。
+
+同一测试机、同一 mock 上游、300 并发压测下，最终 Rust 版与原 Go 版的方向性结果：
+
+| 指标 | 原 Go 版 | Rust 版 |
+|---|---:|---:|
+| 总吞吐 | 5,793 RPS | 40,642 RPS，约 7x |
+| 错误数 | 86 | 0 |
+| 峰值 RSS | 约 120 MB | 约 39 MB |
+| 压测 CPU 使用 | 约 4.95 核 | 约 1.83 核 |
+| Bika 详情 p95 | 约 7.47 s | 约 15 ms |
+
+真实上游预览中，JM 搜索首次请求约 189ms，缓存命中后约 0.7–1.5ms。以上数字受网络、上游状态、缓存命中率和机器影响，不是固定承诺；它们说明的是架构方向：**热内容一次计算，多次共享**。
+
+主要优化点：
+
+- 热接口缓存最终响应字节和 gzip 字节，命中后不再重复 JSON 序列化/压缩；
+- 相同上游请求 single-flight 合并，避免几百人同时打开同一作品时打爆上游；
+- JM API 域名按实测延迟/失败率排序，首选故障后并行抢跑备选，并可从 TOS 域名服务动态刷新线路；
+- 静态资源嵌入二进制，使用预压缩 `.br` / `.gz` 和 immutable 缓存头；
+- 图片原图、反置乱图、缩略图对象缓存；同一图片并发只计算一次；
+- 浏览器优先本地还原分块乱序图，服务端只在失败或下载时承担解码；
+- 图片抓取和转码分别设置并发上限，避免下载/转码挤占在线浏览；
+- ZIP 使用 `Stored` 模式打包，不再对已经压缩过的 JPEG/PNG/WebP 做无效二次压缩；
+- mimalloc + release LTO/fat + codegen-units=1，并立即归还突发内存峰值。
+
+---
+
+## 快速部署
+
+### Docker（推荐）
 
 ```bash
 docker build -t jm-aura .
@@ -100,10 +105,9 @@ docker run -d \
   jm-aura
 ```
 
-浏览器访问 `http://<服务器IP>:8000` 即可。
+访问：`http://<服务器IP>:8000`
 
-<details>
-<summary>docker-compose 示例</summary>
+`docker-compose.yml` 示例：
 
 ```yaml
 services:
@@ -119,341 +123,295 @@ volumes:
   jm-aura-data:
 ```
 
-</details>
+Docker 镜像流程：Node 22 构建前端 → Rust 构建 release 后端 → Debian slim 非 root 运行。数据固定写入 `/data`。
 
-> Docker 镜像特性：
-> - 三阶段构建（Node 22 构建前端 → Go 1.25 构建后端 → Alpine 3.20 运行时）
-> - 非 root 用户（uid 10001）运行，仅含 `ca-certificates` + `tzdata`
-> - 数据目录固定为 `/data`，挂载 volume 即可持久化
-> - 静态编译（`CGO_ENABLED=0`），可跨平台部署
+### 源码构建
 
-### 方式二：从源码构建
+要求：
 
-#### 前提条件
-
-- Go 1.25+
-- Node.js 22+ (npm)
-
-#### 构建步骤
+- Rust stable（建议使用仓库 `Cargo.lock` 对应版本可编译的最新 stable）
+- Node.js 22+
+- npm
 
 ```bash
-# 1. 构建前端（产物直接输出到 server/internal/app/webdist）
+# 1. 构建前端，产物输出到 server/internal/app/webdist
 cd frontend-react
 npm ci
 npm run build
 cd ..
 
-# 2. 构建后端（前端产物会被 go:embed 嵌入二进制）
-cd server
-go build -trimpath -ldflags="-s -w" -o jmaura .
+# 2. 构建 Rust 后端，前端产物会嵌入二进制
+cd server-rs
+cargo build --release
 
 # 3. 运行
-./jmaura
+JM_AURA_HOST=0.0.0.0 JM_AURA_PORT=8000 ./target/release/jmaura-rs
 ```
 
-浏览器访问 `http://localhost:8000`。
-
-### 方式三：本地开发（热更新）
-
-开两个终端，前端走 Vite 热更新、后端走 `go run`，Vite 会把 `/api` 请求代理到后端：
+### 本地开发
 
 ```bash
 # 终端 1：后端
-cd server
-go run .
+cd server-rs
+cargo run
 
-# 终端 2：前端（http://localhost:5173）
+# 终端 2：前端热更新，Vite 代理 /api 到 8000
 cd frontend-react
 npm run dev
 ```
 
-开发时访问 `http://localhost:5173`（非 8000），Vite 会自动代理 API 请求到 `127.0.0.1:8000`。
+访问 `http://localhost:5173`。
 
-## 🍽️ 食用方法
+---
 
-### 登录 / 线路
+## 从旧 Go 版迁移
 
-1. 打开页面后进入 **设置（Settings）**。
-2. 设置页内可直接进行 **JM 登录 / JM 注册**。
-3. 登录成功后，系统会自动创建一个本地影子账号，用来保存：
-   - 会话（7 天有效）
-   - 设置偏好
-   - Aura 历史
-   - 继续阅读页码
-   - JM 凭据（支持多账号）
-4. 如遇到图片加载异常，JM Client 内置多域名容错与自动 failover，会自动尝试切换线路。
+### 会自动兼容的数据
 
-### 继续阅读
+把旧版数据目录继续挂载/复制到新版本的数据目录即可，通常就是 Docker volume `/data` 或旧部署的 `config/`：
 
-- 未登录时：只记录到当前设备本地缓存。
-- 已登录影子账号时：继续阅读会优先从影子账号历史恢复——上次阅读章节、上次阅读页码。
-- 阅读器已优化长章节恢复：恢复到目标页时不会先完整渲染前面所有页，优先渲染目标页附近窗口。
+- `site_users.json`：影子账号与 PBKDF2 密码；
+- `site_sessions.json`：站点会话；
+- `credentials.json`：JM 多账号凭据；
+- `bika_credentials.json`：哔咔账号凭据；
+- `cookies/<user>.json`：JM 登录 Cookie；
+- `aura_library.json`：历史、备注、阅读器设置；
+- `recommendations.json`：社区帖子、点赞、评论、外链图片；
+- `filters.json`：屏蔽规则；
+- `afdian_bindings.json`：爱发电订单绑定；
+- `jm.json`：昵称、收藏等状态缓存。
 
-### 多账号管理
+无需手工迁移这些文件；Rust 会直接读取。首次成功登录时还会尝试兼容更早 Python 时代的 `op.yml` 用户名/密码和扁平 `cookies.json`：可用数据会导入新分片，`op.yml` 中的明文账号密码行会被移除。
 
-- 每个影子账号可绑定多个 JM 账号凭据。
-- 在设置页可查看账号列表、切换激活账号、移除账号。
-- 激活账号的 Cookie 会自动持久化，下次免登录。
+### 不迁移的数据
 
-## ⚙️ 配置与文件
+旧 Go 版的 `jmaura.db` 只保存下载任务快照，不包含恢复任务所需的完整章节明细，因此新版本不会读取它。升级后下载任务列表会从空开始；已经生成在 `downloads/` 里的 ZIP 文件不会被删除。账号、历史、设置、社区、赞助绑定等核心用户数据不受影响。
 
-### 环境变量
-
-| 变量名                         | 说明                                       | 默认值                     |
-| ------------------------------ | ------------------------------------------ | -------------------------- |
-| `JM_AURA_HOST`                 | 监听地址                                   | `0.0.0.0`                  |
-| `JM_AURA_PORT`                 | 监听端口（也读取 `PORT`）                  | `8000`                     |
-| `DATABASE_URL`                 | 数据库连接串（可选，不设则用纯 Go SQLite） | 空 → `DataDir/jmaura.db`   |
-| `JM_AURA_DATA_DIR`             | 运行态数据根目录                           | `backend/config` → `config` |
-| `JM_AURA_CONFIG_PATH`          | `op.yml` 配置文件路径                      | `config/op.yml`            |
-| `JM_AURA_CREDENTIALS_PATH`     | JM 凭据文件路径                            | `DataDir/credentials.json` |
-| `JM_AURA_COOKIE_PATH`          | Cookie 存储路径                            | `DataDir/cookies/`         |
-| `JM_AURA_SITE_USERS_PATH`      | 影子账号用户文件                           | `DataDir/site_users.json`  |
-| `JM_AURA_SITE_SESSIONS_PATH`   | 影子账号会话文件                           | `DataDir/site_sessions.json` |
-| `JM_AURA_SITE_PROFILE_PATH`    | 设置页资料文件                             | `DataDir/site_profiles.json` |
-| `JM_AURA_AURA_LIBRARY_PATH`    | Aura 历史/备注文件                         | `DataDir/aura_library.json` |
-| `JM_AURA_JM_STORE_PATH`        | JM 状态缓存文件                            | `DataDir/jm.json`          |
-| `JM_AURA_AFDIAN_USER_ID`       | 爱发电开发者 user_id（赞助名单 / 订单校验） | 空（功能优雅降级）          |
-| `JM_AURA_AFDIAN_TOKEN`         | 爱发电开发者 API Token（仅参与签名）        | 空（功能优雅降级）          |
-| `JM_AURA_AFDIAN_BINDINGS_PATH` | 爱发电赞助绑定文件                         | `DataDir/afdian_bindings.json` |
-| `JM_AURA_DL_CONCURRENCY`       | 下载/导出同时执行的任务数（2 核机器建议保持 1；上限 4） | `1`                     |
-| `JM_AURA_DL_MAX_QUEUED`        | 单账号同时排队的下载/导出任务上限（防误刷，非永久拒绝） | `10`                    |
-| `JM_AURA_API_CACHE`            | 上游只读接口响应缓存总开关（`off`/`0`/`false` 关闭） | 开                       |
-| `JM_AURA_API_CACHE_BYTES`      | 上游响应缓存体量上限（字节）               | `67108864`（64 MiB）      |
-| `JM_AURA_API_CACHE_TTL_SCALE`  | 缓存 TTL 整体缩放倍数；`0` 等于关掉缓存    | `1`                      |
-| `JM_AURA_API_DOMAIN_TIMEOUT`   | 单个上游域名一次尝试的超时（需带单位，如 `6s`） | `8s`                 |
-
-### 上游缓存与吞吐
-
-JM 的 API 本身偏慢（实测 `/search` 冷启动约 2.5s、`/album` 在 1.2s~6.2s 之间抖动、
-`/chapter` 约 0.9s），而同一本热门作品会被几十上百人同时打开。服务端因此做了三件事：
-
-1. **只读接口响应缓存 + single-flight**：`/categories`、`/album`、`/chapter`、`/search`
-   等 GET 接口的响应按 `method + path + query + 凭证指纹` 缓存，命中直接返回；
-   未命中时同一瞬间的相同请求会合并成一次上游调用（游客不带 cookie，共享同一个
-   缓存桶，因此命中率最高；登录用户之间则按用户隔离）。
-2. **传输层调优**：显式开启 HTTP/2（Go 只要看到自定义 `DialContext`/`TLSClientConfig`
-   就会保守地关掉 h2）、把每域名空闲连接数提到 48，并在启动时预热各上游域名。
-3. **章节图抓取加固**：任意候选图床的网络错误/超时/非 200 都会继续尝试下一个域名
-   （以前首个域名连不上就直接裂图），同一张图的并发请求会合并成一次上游抓取，
-   并给整条链路加了整体超时。
-
-可用 `GET /api/v2/cache/stats` 观察实际效果：
+### 建议升级步骤
 
 ```bash
-curl -s localhost:8000/api/v2/cache/stats | jq .data.upstream_api
-# { "enabled": true, "entries": 128, "hits": 5231, "misses": 431,
-#   "upstream_calls": 402, "coalesced": 29, "hit_rate": 0.9239, ... }
+# 1. 备份数据目录
+cp -a /path/to/data /path/to/data.backup
+
+# 2. 构建或拉取新镜像
+# 3. 用同一个数据 volume 启动新版本
+# 4. 先登录一个账号，检查历史/社区/赞助绑定/下载 ZIP 文件
 ```
 
-`upstream_calls` 是真实打到上游的 API 次数（`misses` 只表示缓存没命中），
-用它除以总请求数即可看出上游压力下降了多少。
+---
 
-### DATABASE_URL 连接串示例
+## 环境变量
 
-`DATABASE_URL` **可选**——不设置时自动使用纯 Go SQLite（零依赖、零配置）。如需切换：
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `JM_AURA_HOST` | 监听地址 | `0.0.0.0` |
+| `JM_AURA_PORT` / `PORT` | 监听端口 | `8000` |
+| `JM_AURA_DATA_DIR` | 运行态数据目录 | `config`（Docker 中为 `/data`） |
+| `JM_AURA_PUBLIC_BASE` | 外网公开基础 URL，用于 OAuth/MCP 元数据，例如 `https://example.com` | 按请求 Host/proto 推断 |
+| `JM_AURA_CONFIG_PATH` | 旧版 `op.yml` 路径（仅用于首次兼容导入） | 自动探测 |
+| `JM_AURA_ANNOUNCEMENT` | 全站公告；`\n` 会转换为换行 | 空 |
+| `JM_AURA_RECOMMEND_ADMIN` | 社区兜底管理员用户名 | `Tom6814` |
+| `JM_AURA_AFDIAN_USER_ID` | 爱发电开放接口 user_id | 空，赞助功能降级 |
+| `JM_AURA_AFDIAN_TOKEN` | 爱发电开放接口 token | 空，赞助功能降级 |
+| `BIKA_ACCOUNT` | 哔咔公共只读账号 | 空 |
+| `BIKA_PASSWORD` | 哔咔公共只读账号密码 | 空 |
+| `BIKA_API_BASES` | 哔咔 API 域名覆盖，逗号分隔 | 内置域名 |
+| `JM_AURA_DL_CONCURRENCY` | 同时执行的下载/导出任务数，1–4 | `1` |
+| `JM_AURA_DL_MAX_QUEUED` | 单账号排队任务上限，1–100 | `10` |
+| `JM_AURA_DL_DIR` | 下载产物目录覆盖 | `DATA_DIR/downloads` |
+| `JM_AURA_DL_MAX_BYTES` | 下载目录磁盘占用硬上限（字节） | 自动按磁盘比例计算 |
+| `JM_AURA_DL_MAX_PERCENT` | 未设字节上限时使用磁盘百分比，1–90 | `30` |
+| `JM_IMAGE_CACHE_MB` | 图片原图缓存上限（MB）；处理后缓存约为其 1/3 | `256` |
+| `JM_IMAGE_FETCH_CONCURRENCY` | 图片网络抓取并发上限 | `16` |
+| `JM_IMAGE_TRANSFORM_CONCURRENCY` | 图片解码/缩放/反置乱并发上限 | `2` |
+| `JM_AURA_MCP_ENABLE` | 设为 `0/false/off/no` 可关闭 MCP | 开启 |
+| `JM_AURA_MCP_WRITE` | 开启 MCP 写操作工具 | 关闭 |
+| `JM_AURA_MCP_REQUIRE_AUTH` | MCP 必须登录本站账号 | 关闭 |
+| `JM_AURA_MCP_SPONSOR_ONLY` | MCP 仅允许已绑定爱发电订单的账号 | 关闭 |
+| `JM_AURA_MCP_OAUTH_REDIRECT_HOSTS` | 额外 OAuth redirect host 白名单，逗号分隔 | 空 |
+| `JM_AURA_LIST_RAW` | 调试用：列表接口尽量透传上游原始结构 | 关闭 |
+| `MIMALLOC_PURGE_DELAY` | mimalloc 延迟归还内存毫秒数；`0` 表示突发内存立即归还 | `0` |
 
-```bash
-# SQLite（纯 Go 驱动，无需 CGO）
-DATABASE_URL=sqlite:///path/to/jmaura.db
+> 旧 README 中的 `DATABASE_URL`、逐文件 `JM_AURA_*_PATH` 不再适用：当前版本不使用 SQL 数据库，运行态文件统一由 `JM_AURA_DATA_DIR` 管理。
 
-# MySQL / MariaDB
-DATABASE_URL=mysql://用户名:密码@127.0.0.1:3306/jm_aura?charset=utf8mb4
-DATABASE_URL=mariadb://用户名:密码@127.0.0.1:3306/jm_aura
+---
 
-# PostgreSQL
-DATABASE_URL=postgres://用户名:密码@127.0.0.1:5432/jm_aura
-DATABASE_URL=postgresql://用户名:密码@127.0.0.1:5432/jm_aura
-```
+## 数据目录
 
-> 程序启动时会自动执行 `AutoMigrate` 建表，不需要手动跑 migration。
+以下文件可能包含敏感信息，不要公开分享：
 
-### 运行态文件说明
+| 文件/目录 | 内容 |
+|---|---|
+| `site_users.json` | 影子账号、PBKDF2 哈希、管理员标记 |
+| `site_sessions.json` | 站点会话 |
+| `credentials.json` | JM 多账号凭据 |
+| `bika_credentials.json` | 哔咔账号凭据 |
+| `cookies/` | 按用户隔离的上游 Cookie |
+| `aura_library.json` | 阅读历史、备注、阅读器设置 |
+| `recommendations.json` | 社区帖子、点赞、评论 |
+| `filters.json` | 用户屏蔽规则 |
+| `afdian_bindings.json` | 爱发电订单号绑定 |
+| `jm.json` | 用户资料、收藏状态等缓存 |
+| `download_tasks.json` | 当前下载/导出任务快照 |
+| `downloads/` | ZIP/TXT 产物与任务临时文件 |
 
-以下文件由程序运行时自动生成，可能包含敏感信息，**请不要上传或分享**：
+生产环境请定期备份数据目录，尤其要备份账号、社区、历史和赞助绑定文件。
 
-| 文件                        | 内容                                   |
-| --------------------------- | -------------------------------------- |
-| `op.yml`                    | 运行时线路/配置（可选，自动生成）       |
-| `cookies/<user>.json`       | 登录 Cookie（按用户隔离，游客不持久化） |
-| `credentials.json`          | JM 凭据（多账号）                       |
-| `site_users.json`           | 影子账号用户信息（PBKDF2 加密）         |
-| `site_sessions.json`        | 影子账号会话                            |
-| `site_profiles.json`        | 设置页资料与偏好                        |
-| `aura_library.json`         | Aura 历史 / 备注                        |
-| `recommendations.json`      | 社区帖子（说说正文、外链图片、点赞、评论；旧「阅读笔记」数据直接沿用，无需迁移） |
-| `jm.json`                   | JM 状态缓存（用户ID、资料、收藏）       |
-| `jmaura.db`                 | SQLite 数据库（下载任务记录）           |
-| `downloads/`                | 下载产物目录（ZIP 文件）                |
-| `downloads/tasks/`          | 下载任务临时图片缓存                    |
+---
 
-> 生产环境请把数据目录加入备份范围。
+## 功能说明
 
-### 数据目录解析逻辑
+### 阅读与图片
 
-程序按以下优先级确定数据目录：
+- 分块乱序图默认由浏览器本地还原，服务端不重复消耗 CPU；
+- 本地还原失败时回退服务端反置乱；
+- 图片代理支持宽度缩放，缩放结果缓存；
+- iOS 阅读器限制同时持有的画布数量，避免 WebKit 位图上限导致黑页；
+- 登录用户的阅读器设置保存在服务端，换设备可恢复。
 
-1. `JM_AURA_DATA_DIR` 环境变量（最高优先级，Docker 中固定为 `/data`）
-2. `backend/config` 目录（兼容旧版路径）
-3. `config` 目录（兜底）
+### 下载与导出
 
-所有 JSON 文件和数据库默认都放在数据目录下。
+- 漫画按章节选择下载，默认 JPEG q75 打包；
+- 赞助用户可选择无损 PNG，体积通常数倍于默认模式；
+- 单章内图片使用有界流水线并发；
+- 下载任务串行/低并发执行，避免挤占在线浏览；
+- ZIP 使用 Stored 模式，减少无效压缩 CPU；
+- 下载目录会自动清理最旧文件，避免打满磁盘。
 
-## 💬 社区板块
+### 爱发电赞助
 
-原「阅读笔记」已升级为**社区**（导航名「社区」，路由 `/community`，旧地址 `/recommend` 继续可用）。
+设置页 → 爱发电赞助 → 输入订单号并绑定：
 
-- **帖子是说说式的**：没有标题，正文支持换行；`comic_id` 选填——留空就是纯说说，填了就是原来的「推荐作品」，卡片上带作品条并保留回详情页的入口。
-- **图片只认外链**：不支持上传，服务端不接收、不落盘、不代理任何图片文件，只保存 http/https 链接（每条帖子最多 9 张，去重）。站内图片代理会按宽度重编码，对社区外链反而增加开销，所以帖子图片直接用原始链接渲染。
-- **互动**：点赞、评论。点赞 / 评论 / 发帖都需要登录（影子账号），删帖与删评论由作者本人或管理员（`JM_AURA_RECOMMEND_ADMIN`）执行，能否删除由服务端在响应里算好。
-- **性能约定**：点赞数、评论数、我是否点赞、评论作者昵称、可否删除全部在服务端一次算好；前端不做聚合、不做轮询，点赞只做一次乐观更新并由返回值校正，评论区**展开时才请求**并分页加载。
-- **数据兼容**：点赞 / 评论 / 图片都写在 `recommendations.json` 里（schema 超集），旧帖没有这些字段时按空处理，因此历史数据**不需要任何迁移**。
+- 订单号必须纯数字，8–64 位；
+- 服务端调用爱发电开放接口验证支付成功订单；
+- 一个订单只能绑定一个账号；一个账号只保留一条有效绑定；
+- 绑定成功后解锁无损 PNG 下载；
+- 同一账号绑定请求有 20 秒冷却，赞助名单缓存 10 分钟；
+- 未配置 `JM_AURA_AFDIAN_USER_ID` / `JM_AURA_AFDIAN_TOKEN` 时，页面会显示功能未配置，不影响其他功能。
 
-## 🏗️ 项目结构
+### 社区
 
-```
+- 说说式帖子，正文可换行，作品 ID 选填；
+- 支持外链图片，最多 9 张，不上传、不落盘、不代理图片字节；
+- 登录用户可发帖、点赞、评论；
+- 作者或管理员可删除帖子/评论；
+- 管理员来源：`site_users.json` 中的 `is_admin`，或兜底 `JM_AURA_RECOMMEND_ADMIN`；
+- JM 作品 ID 必须为不超过 12 位数字；哔咔作品 ID 必须为 6–32 位十六进制。
+
+### 哔咔（Bika）
+
+- 支持搜索、分类、排行、详情、章节、评论、收藏、点赞、签到、注册和下载；
+- 可配置公共只读账号，游客也能读取公开内容；
+- 登录用户自己的收藏、评论、签到等私有操作始终使用用户自己的哔咔凭据；
+- 公共详情缓存会剥离私有收藏状态，避免把公共账号状态泄漏给用户；
+- 章节列表和章节图片页有共享缓存与 single-flight 合并。
+
+### MCP / OAuth
+
+MCP 端点：`POST /api/mcp`
+
+- 元信息：`GET /api/mcp/info`
+- OAuth 元数据：`GET /.well-known/oauth-authorization-server`
+- Protected resource 元数据：`GET /.well-known/oauth-protected-resource/api/mcp`
+- 支持授权码 + PKCE，也支持特殊 `client_credentials` 模式：Client ID 填本站账号，Client Secret 填本站密码；
+- 默认只读；`JM_AURA_MCP_WRITE=1` 后才暴露写操作；
+- 可用 `JM_AURA_MCP_REQUIRE_AUTH=1` 强制登录；
+- 可用 `JM_AURA_MCP_SPONSOR_ONLY=1` 将 MCP 限定给爱发电赞助绑定用户；
+- MCP 全局限流 120 次/分钟/IP，取图 30 次/分钟/IP，评论 3 条/10 分钟/账号。
+
+---
+
+## 项目结构
+
+```text
 JM-Aura/
-├── server/                     # Go 后端
-│   ├── main.go                 # 入口：读取环境变量，启动 HTTP 服务
-│   ├── go.mod / go.sum
-│   └── internal/
-│       ├── app/                # HTTP 路由、处理器、中间件
-│       │   ├── router.go       # 路由注册 + SPA 嵌入 (go:embed)
-│       │   ├── common.go       # 状态码、gzip、限流、op.yml 解析
-│       │   ├── content.go      # 漫画内容相关处理器
-│       │   ├── v2.go           # v2 多源 API 实现
-│       │   ├── dl.go           # 下载任务管理器 + 图片反 scrambling
-│       │   ├── site.go         # 影子账号登录/注册
-│       │   ├── aura.go         # Aura 历史/备注
-│       │   ├── community.go    # 社区：点赞 / 评论处理器
-│       │   ├── account.go      # JM 账号管理
-│       │   ├── proxy.go        # 图片代理
-│       │   ├── register.go     # JM 注册
-│       │   ├── adapt.go        # 适配层
-│       │   └── webdist/        # 前端构建产物（embed 目标）
-│       ├── db/                 # GORM 数据库层
-│       ├── jm/                 # JM API 客户端（域名容错、AES解密、图片URL）
-│       └── store/              # JSON 文件存储层
-│           ├── store.go        # 数据目录解析 + JSON 读写
-│           ├── siteauth.go     # 影子账号（PBKDF2、会话）
-│           ├── credentials.go  # JM 凭据（多账号）
-│           ├── cookies.go      # Cookie 持久化
-│           ├── jmstore.go      # JM 状态缓存
-│           ├── auralib.go      # Aura 历史/备注
-│           ├── recommend.go    # 社区帖子（说说 + 可选关联作品）
-│           ├── community.go    # 社区互动：图片链接、点赞、评论
-│           └── profiles.go     # 设置页资料
-├── frontend-react/             # React 前端
-│   ├── package.json
-│   ├── vite.config.ts          # 构建产物 → server/internal/app/webdist
+├── server-rs/                  # Rust 后端
+│   ├── Cargo.toml / Cargo.lock
 │   └── src/
-│       ├── App.tsx             # 路由 + MD3 响应式导航
-│       ├── api.ts              # API 客户端（envelope 处理）
-│       ├── pages/              # 13 个页面组件
-│       └── ...                 # 主题、鉴权、工具函数
+│       ├── main.rs             # axum 路由与启动
+│       ├── api.rs              # API、账号、社区、MCP/OAuth、爱发电
+│       ├── jm.rs               # JM 上游客户端与缓存
+│       ├── bika.rs             # 哔咔上游客户端与签名
+│       ├── img.rs              # 图片抓取、反置乱、缩放与对象缓存
+│       ├── download.rs         # 下载/导出任务、ZIP/TXT、磁盘清理
+│       ├── state.rs            # 内存状态 + JSON 分片原子持久化
+│       ├── s2t.rs              # 简繁转换表，用于屏蔽规则匹配
+│       └── util.rs
+├── frontend-react/             # React 19 + MUI 7 前端
+│   └── src/
+├── server/internal/app/webdist # 前端构建输出，被 Rust 嵌入
 ├── Dockerfile                  # 三阶段构建
 └── README.md
 ```
 
-## 🔌 API 概览
+---
 
-后端接口统一使用 `{st, msg, data}` 信封格式（`st=1001` 表示成功）：
+## 反向代理与 HTTPS
 
-- **站点/辅助 API** (`/api/*`)：影子账号登录、公告、赞助、图片代理、阅读历史等。
-- **v2 多源 API** (`/api/v2/{source}/*`)：内容读取与下载的统一入口，抽象出 source 维度（当前支持 `jm`、`bika`）。
+单二进制默认提供明文 HTTP。生产环境建议用 Caddy / Nginx / Cloudflare 终止 TLS：
 
-<details>
-<summary>主要端点一览</summary>
+- HTTPS；
+- HTTP/2 或 HTTP/3；
+- 外层压缩与缓存；
+- 正确透传 `X-Forwarded-For` / `X-Forwarded-Proto`。
 
-| 方法   | 路径                                   | 功能                     |
-| ------ | -------------------------------------- | ------------------------ |
-| POST   | `/api/site/login`                      | 影子账号登录             |
-| POST   | `/api/site/logout`                     | 影子账号登出             |
-| GET    | `/api/site/me`                         | 获取当前用户             |
-| GET    | `/api/favorites`                       | 收藏列表                 |
-| GET    | `/api/image-proxy`                     | 图片代理（按需缩略）     |
-| GET    | `/api/chapter_image/{photo_id}/{image_name}` | 章节图（不带 `scramble` 时原样转发，带 `scramble` 时服务端反置乱） |
-| GET    | `/api/v2/{source}/comic/{comic_id}`    | v2 漫画详情（含 `is_favorite`） |
-| POST   | `/api/v2/{source}/comic/{comic_id}/favorite` | v2 收藏切换（幂等，可传 `desired_state`） |
-| POST   | `/api/v2/{source}/auth/login`          | v2 登录                  |
-| POST   | `/api/v2/{source}/download/tasks`      | 创建下载任务（`lossless` 仅赞助者可用） |
-| GET    | `/api/afdian/sponsors`                 | 爱发电赞助者名单         |
-| GET    | `/api/afdian/binding`                  | 查询当前账号赞助绑定状态 |
-| POST   | `/api/afdian/binding`                  | 校验订单号并绑定（解锁无损下载） |
-| GET    | `/api/recommend`                       | 社区帖子列表（说说式，按时间倒序分页；含点赞数/评论数/我是否点赞/可否删除） |
-| POST   | `/api/recommend`                       | 发帖（`comic_id` 选填，填了即「推荐作品」；`images` 为外链图片，最多 9 张） |
-| DELETE | `/api/recommend/{id}`                  | 删帖（作者本人或管理员） |
-| POST   | `/api/recommend/{id}/like`             | 点赞 / 取消点赞（登录用户，返回 `liked` + `like_count`） |
-| GET    | `/api/recommend/{id}/comments`         | 评论列表（公开，倒序分页） |
-| POST   | `/api/recommend/{id}/comments`         | 发表评论（登录用户）     |
-| DELETE | `/api/recommend/comments/{id}`         | 删除评论（作者本人或管理员） |
-| GET    | `/api/v2/cache/stats`                  | 上游响应缓存/章节图缓存统计（命中率、上游调用数、占用） |
-| POST   | `/api/v2/cache/cleanup`                | 清理下载缓存目录         |
-| ...    | ...                                    | 完整列表见 router.go     |
+漫画阅读会并发加载大量图片，外层 HTTP/2/3 对真实用户体验很重要。
 
-</details>
+---
 
-## 🛠️ 常见问题
+## 运维检查
 
-**Q: 页面能打开，但图片不显示/加载慢？**
-先多刷新几次，确保服务器能正常访问外网。JM Client 内置多域名容错，会自动 failover；必要时可重启服务触发域名刷新。
+常用检查：
 
-**Q: iPhone 上读到后面几页，画面像几张图叠在一起/发黑看不了？**
-这是 iOS 对 canvas 位图**总量**有硬上限、被顶爆后 WebKit 静默清空旧画布的表现，不是网络问题。
-阅读器只让「保留范围内」的页面持有位图：视线带（下方约 1.2 屏预载）**加上视口上方最近 N 页**
-（N = 阅读器设置里的「保留上几页」，默认 2，可调 1~4），范围外立即交回内存、滚回来时重解码；
-并且**绝不回收保留范围内的画布**——载入与释放共用同一个判定，所以不会出现「释放→立刻重解码→再释放」的抖动。
-N 越大越不容易看到翻回去时重新解码的黑页，代价是同时持有更多画布（按 10MB/页估算，N=2 时约 3~4 张）。
+```bash
+# 进程是否存活
+curl -I http://127.0.0.1:8000/
 
-**Q: 往上翻回上一页，那页变成全黑，要等一下才显示？**
-页面容器是黑底，画布被释放后就只剩黑色占位，所以「黑」= 位图被交回内存了。
-根因是保留范围太小：早期版本只按固定像素（约 1.2 屏）判断，而一页漫画在手机上有两三屏高，
-往下滑一屏就会把上一页丢掉。现在保留范围按**页高**折算（上方向 N 页），
-并把「保留上几页」做成阅读器设置项；登录用户的该设置会随账号存到服务端
-（`/api/aura/reader/settings`，落 `aura_library.json` 的 `users.<用户名>.reader_settings`），换设备也在。
+# 缓存统计
+curl -s http://127.0.0.1:8000/api/v2/cache/stats | jq
 
-**Q: iPhone 用「添加到主屏幕」打开后，顶部账号栏被状态栏挡住、点不到？**
-系统状态栏会浮在页面上方，顶栏必须自己让出顶部安全区。当前版本已修（`pt: env(safe-area-inset-top)`）；
-若仍是旧版本，请更新后重新「添加到主屏幕」。
+# 在线人数
+curl -s http://127.0.0.1:8000/api/site/online | jq
+```
 
-**Q: 首页每一行只有几张推荐，看不到更多？**
-上游 `/promote` 只给每个分区固定的一批（漫画 30 条），且**不接受任何分页参数**——所以「同一行翻页」
-只对少数分区可行。现在：
+内存占用可通过环境变量进一步收紧：
 
-- **分类分区**（韓漫更新 / 其他更新，`type=category_id`）：滑到行尾会自动续接，
-  走 `/api/v2/{source}/leaderboard?category=<分类号>&sort=mr&page=N`（即上游 `/categories/filter`，80 条/页），
-  已加载的条目按 id 去重；
-- **小说分区**：`/promote?page=N` 每次多 6 条，同样自动续接；
-- **其余分区**（連載更新 / C108&推薦本本 / 禁漫去碼&全彩化 / 禁漫漢化組 / 禁漫書庫）：
-  上游确实没有更多内容，就停在已有条目上，**不再放「更多」卡片**（跳走反而更打断阅读）。
+```bash
+JM_IMAGE_CACHE_MB=128
+JM_IMAGE_FETCH_CONCURRENCY=8
+JM_IMAGE_TRANSFORM_CONCURRENCY=1
+JM_AURA_DL_CONCURRENCY=1
+```
 
-续接是**预取**式的：行尾有哨兵元素，距右端还有 800px 就开始取，所以一直往右滑都有内容。
-整行上限 120 条，避免无限变长。
+更低的图片缓存会降低重复命中率；2 核/3GB 机器通常可以使用默认值。
 
-**Q: 怎么确认上游缓存真的在起作用？**
-`curl -s localhost:8000/api/v2/cache/stats | jq .data.upstream_api`，看 `hit_rate` 与
-`upstream_calls`。如果 `hit_rate` 长期很低，先确认请求里带的 cookie 是否稳定
-（每个游客都带一份不同的 cookie 会让缓存按用户分裂）。
+---
 
-**Q: 评论发不出去？**
-上游有风控，请避免过短/重复内容，稍等再发。
+## 常见问题
 
-**Q: 下载面板里的「无损模式」是灰的、或提示「赞助专享」？**
-无损 PNG 为爱发电赞助者专享。在「设置」→「爱发电赞助」填入爱发电订单号（爱发电「我的」→「订单」可复制）并点「验证并绑定」，通过后立即解锁。一个订单号只能绑定一个账号，绑定一次长期有效；未配置 `JM_AURA_AFDIAN_USER_ID` / `JM_AURA_AFDIAN_TOKEN` 时该功能不可用。为避免有人反复提交把校验放大成对爱发电的批量查询，同一账号的绑定请求设有 20 秒冷却。
+**Q: 首次打开某个作品仍然慢？**
+首次请求必须等待真实上游网络响应，Rust 不能消除物理网络延迟。后续用户命中共享缓存后才显著变快。
+
+**Q: 为什么下载仍然需要时间？**
+下载必须逐张抓取并还原图片，再写入 ZIP。服务端已经做有界流水线、对象缓存和低 CPU 打包，但上游速度和图片数量仍是主要因素。为了不影响在线用户，不建议把下载并发调得太高。
+
+**Q: 不配数据库可以吗？**
+可以。当前版本本来就不需要 SQL 数据库。
+
+**Q: 旧版下载任务怎么没了？**
+旧 Go 版数据库中的任务快照缺少完整章节明细，无法安全恢复为新任务；新版本不迁移这些记录，但不会删除已有 ZIP 文件。
+
+**Q: 无损下载按钮不可用？**
+需要管理员配置爱发电凭证，并由用户在设置页绑定支付成功的爱发电订单号。
+
+**Q: 图片裂图或慢？**
+先确认服务器能访问上游图床。内置多域名容错和缓存会自动重试；若处于反向代理后，也请检查代理超时时间。
 
 **Q: 如何更新？**
-Docker 部署：重新 `docker build` 并重启容器即可，数据卷不受影响。
-源码部署：拉取最新代码，重新构建前端 + 后端，替换二进制后重启。
+重新构建镜像或二进制，用同一个数据目录启动即可。升级前建议备份数据目录。
 
-**Q: 不配数据库能用吗？**
-可以。不设 `DATABASE_URL` 时自动使用纯 Go SQLite（`jmaura.db`），零依赖零配置。数据库仅用于持久化下载任务记录，其余运行态数据（Cookie、凭据、影子账号、Aura 历史等）保存在 JSON 文件中。
+---
 
-**Q: 下载的 ZIP 在哪里？**
-下载产物默认在数据目录下的 `downloads/` 子目录，临时图片缓存在 `downloads/tasks/`。可在设置页执行缓存清理。
-
-**Q: 支持多用户吗？**
-支持。每个浏览器首次访问会自动获得一个游客 ID（`jm_aura_gid`）；登录后升级为影子账号（`jm_aura_sid`，7 天有效），各用户数据相互隔离。
-
-## ⚠️ 免责声明
+## 免责声明
 
 本项目仅供学习交流使用。使用者应遵守当地法律法规及目标网站使用条款；开发者不对使用本项目产生的任何后果负责。

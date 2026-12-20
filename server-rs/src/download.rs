@@ -135,7 +135,10 @@ impl Dl {
             .unwrap_or_default()
         {
             let mut x = v;
-            if x.get("status").and_then(|v| v.as_str()) == Some("running") {
+            if matches!(
+                x.get("status").and_then(|v| v.as_str()),
+                Some("running") | Some("downloading") | Some("zipping")
+            ) {
                 x.as_object_mut()
                     .unwrap()
                     .insert("status".into(), json!("failed"));
@@ -222,7 +225,7 @@ impl Dl {
         self.update(id, |m| {
             if matches!(
                 m.get("status").and_then(|v| v.as_str()),
-                Some("queued") | Some("running")
+                Some("queued") | Some("running") | Some("downloading") | Some("zipping")
             ) {
                 m.insert("status".into(), json!("cancelled"));
                 m.insert("message".into(), json!("已取消"));
@@ -279,7 +282,7 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
     let lossless = t.get("lossless").and_then(|v| v.as_bool()).unwrap_or(false);
     let chapters = arr(t.get("chapters"));
     st.dl.update(&task_id, |m| {
-        m.insert("status".into(), json!("running"));
+        m.insert("status".into(), json!("downloading"));
         m.insert("stage".into(), json!("preparing"));
         m.insert("message".into(), json!("正在展开章节"));
     });
@@ -292,7 +295,7 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
             x.get("status")
                 .and_then(|v| v.as_str())
                 .map(|x| x.to_string())
-        }) != Some("running".into())
+        }) != Some("downloading".into())
         {
             return;
         }
@@ -554,7 +557,7 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
     let identity = s(t.get("identity"));
     let ck = st.store.read_cookies(&identity);
     st.dl.update(&task_id, |m| {
-        m.insert("status".into(), json!("running"));
+        m.insert("status".into(), json!("downloading"));
         m.insert("stage".into(), json!("downloading"));
         m.insert("total_chapters".into(), json!(total));
         m.insert("message".into(), json!("正在下载章节"));
@@ -564,6 +567,15 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
     let mut done = 0usize;
     let mut failed = 0usize;
     for ch in chapters {
+        if st.dl.tasks.get(&task_id).and_then(|x| {
+            x.get("status")
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+        }) == Some("cancelled".into())
+        {
+            st.dl.persist(&st.store);
+            return;
+        }
         let cid = s(ch.get("id"));
         let ct = s(ch.get("title"));
         match st
@@ -606,6 +618,15 @@ pub async fn run_novel_task(st: AppState, task_id: String) {
         if (done + failed) % 5 == 0 {
             st.dl.persist(&st.store)
         }
+    }
+    if st.dl.tasks.get(&task_id).and_then(|x| {
+        x.get("status")
+            .and_then(|v| v.as_str())
+            .map(|x| x.to_string())
+    }) == Some("cancelled".into())
+    {
+        st.dl.persist(&st.store);
+        return;
     }
     if texts.is_empty() {
         st.dl.update(&task_id, |m| {

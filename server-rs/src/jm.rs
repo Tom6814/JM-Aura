@@ -4,6 +4,7 @@ use aes::Aes256;
 use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
 use dashmap::DashMap;
+use futures::stream::{FuturesUnordered, StreamExt};
 use moka::future::Cache;
 use reqwest::{header, Client, Method};
 use serde_json::Value;
@@ -11,7 +12,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -24,6 +25,13 @@ pub const API_DOMAINS: &[&str] = &[
     "www.cdngwc.net",
     "www.cdngwc.club",
 ];
+pub const DOMAIN_SERVER_LIST: &[&str] = &[
+    "https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt",
+    "https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt",
+    "https://rup4a04-c03.tos-cn-beijing.bytepluses.com.cn/newsvr-2025.txt",
+];
+const DOMAIN_SERVER_SECRET: &str = "diosfjckwpqpdfjkvnqQjsik";
+const BUSINESS_ERR: &str = "jm-upstream-business:";
 pub const IMAGE_DOMAINS: &[&str] = &[
     "cdn-msp.jmapiproxy1.cc",
     "cdn-msp.jmapiproxy2.cc",
@@ -42,6 +50,7 @@ struct JmInner {
     cache: Cache<String, Arc<CacheEntry>>,
     flights: DashMap<String, Arc<Mutex<()>>>,
     stats: DashMap<String, (u64, u32)>,
+    api_domains: RwLock<Vec<String>>,
 }
 #[derive(Clone)]
 struct CacheEntry {
@@ -61,14 +70,10 @@ fn ts() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
-fn decrypt_b64(data_b64: &str, ts: i64) -> Result<Vec<u8>, String> {
-    let mut raw = general_purpose::STANDARD
-        .decode(data_b64)
-        .map_err(|e| e.to_string())?;
+fn decrypt_aes_ecb_pkcs7(mut raw: Vec<u8>, key: &str) -> Result<Vec<u8>, String> {
     if raw.is_empty() || raw.len() % 16 != 0 {
         return Err("invalid ciphertext length".into());
     }
-    let key = md5hex(&(ts.to_string() + "185Hcomic3PAPP7R"));
     let cipher = Aes256::new_from_slice(key.as_bytes()).map_err(|e| e.to_string())?;
     for b in raw.chunks_exact_mut(16) {
         cipher.decrypt_block(GenericArray::from_mut_slice(b))
@@ -83,6 +88,46 @@ fn decrypt_b64(data_b64: &str, ts: i64) -> Result<Vec<u8>, String> {
     }
     raw.truncate(raw.len() - pad);
     Ok(raw)
+}
+fn decrypt_b64(data_b64: &str, ts: i64) -> Result<Vec<u8>, String> {
+    let raw = general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|e| e.to_string())?;
+    let key = md5hex(&(ts.to_string() + "185Hcomic3PAPP7R"));
+    decrypt_aes_ecb_pkcs7(raw, &key)
+}
+fn decode_domain_server_text(text: &str) -> Result<Vec<String>, String> {
+    let cleaned: String = text
+        .trim()
+        .chars()
+        .skip_while(|c| (*c as u32) > 127)
+        .collect();
+    let raw = general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|e| e.to_string())?;
+    let key = md5hex(DOMAIN_SERVER_SECRET);
+    let plain = decrypt_aes_ecb_pkcs7(raw, &key)?;
+    let v: Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    let out = v
+        .get("Server")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|x| {
+            crate::util::s(Some(x))
+                .trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .to_string()
+        })
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>();
+    if out.is_empty() {
+        Err("empty domain server list".into())
+    } else {
+        Ok(out)
+    }
 }
 fn ttl(path: &str) -> (i64, i64) {
     let d = match path {
@@ -154,6 +199,7 @@ impl Jm {
                     .build(),
                 flights: DashMap::new(),
                 stats: DashMap::new(),
+                api_domains: RwLock::new(API_DOMAINS.iter().map(|x| x.to_string()).collect()),
             }),
         }
     }
@@ -217,11 +263,12 @@ impl Jm {
         let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
         let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
         if code != 200 {
-            return Err(v
-                .get("errorMsg")
-                .and_then(|x| x.as_str())
-                .unwrap_or("upstream error")
-                .to_string());
+            return Err(format!(
+                "{BUSINESS_ERR}{}",
+                v.get("errorMsg")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("upstream error")
+            ));
         }
         let data = v.get("data").cloned().unwrap_or(Value::Null);
         let out = if let Some(enc) = data.as_str() {
@@ -234,6 +281,104 @@ impl Jm {
             .insert(domain.to_string(), (begin.elapsed().as_millis() as u64, 0));
         Ok((out, headers))
     }
+    fn note_fail(&self, domain: &str) {
+        let mut e = self
+            .inner
+            .stats
+            .entry(domain.to_string())
+            .or_insert((9999, 0));
+        e.0 = 9999;
+        e.1 = (e.1 + 1).min(8);
+    }
+    fn domain_score(&self, domain: &str) -> u64 {
+        let Some((latency, failures)) = self.inner.stats.get(domain).map(|x| *x) else {
+            return 700;
+        };
+        let base = if latency == 0 { 700 } else { latency };
+        base + failures as u64 * 2000
+    }
+    fn ordered_api_domains(&self) -> Vec<String> {
+        let mut out = self
+            .inner
+            .api_domains
+            .read()
+            .map(|x| x.clone())
+            .unwrap_or_else(|_| API_DOMAINS.iter().map(|x| x.to_string()).collect());
+        out.sort_by_key(|x| self.domain_score(x));
+        out
+    }
+    fn reset_api_domains(&self) {
+        if let Ok(mut x) = self.inner.api_domains.write() {
+            *x = API_DOMAINS.iter().map(|x| x.to_string()).collect();
+        }
+    }
+    async fn refresh_domains_from_tos(&self) -> Option<Vec<String>> {
+        for u in DOMAIN_SERVER_LIST {
+            let Ok(resp) = self
+                .inner
+                .http
+                .get(*u)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(text) = resp.text().await else {
+                continue;
+            };
+            let Ok(domains) = decode_domain_server_text(&text) else {
+                continue;
+            };
+            if let Ok(mut cur) = self.inner.api_domains.write() {
+                *cur = domains.clone();
+            }
+            return Some(domains);
+        }
+        None
+    }
+    async fn race_domains(
+        &self,
+        domains: Vec<String>,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        form: &[(String, String)],
+        cookies: &HashMap<String, String>,
+    ) -> Result<(Bytes, reqwest::header::HeaderMap), String> {
+        let mut futs = FuturesUnordered::new();
+        for d in domains {
+            let me = self.clone();
+            let (m, p, q, f, c) = (
+                method.clone(),
+                path.to_string(),
+                query.to_vec(),
+                form.to_vec(),
+                cookies.clone(),
+            );
+            futs.push(async move {
+                let r = me.one(&d, m, &p, &q, &f, &c).await;
+                (d, r)
+            });
+        }
+        let mut last = "raced domains failed".to_string();
+        while let Some((d, r)) = futs.next().await {
+            match r {
+                Ok(x) => return Ok(x),
+                Err(e) => {
+                    if e.starts_with(BUSINESS_ERR) {
+                        return Err(e);
+                    }
+                    self.note_fail(&d);
+                    last = format!("{d}: {e}");
+                }
+            }
+        }
+        Err(last)
+    }
     async fn upstream(
         &self,
         method: Method,
@@ -243,18 +388,50 @@ impl Jm {
         cookies: &HashMap<String, String>,
     ) -> Result<(Bytes, reqwest::header::HeaderMap), String> {
         let mut last = String::from("all domains failed");
-        for d in API_DOMAINS {
+        let mut domains = self.ordered_api_domains();
+        for round in 0..2 {
+            if domains.is_empty() {
+                break;
+            }
+            let first = domains[0].clone();
             match self
-                .one(d, method.clone(), path, query, form, cookies)
+                .one(&first, method.clone(), path, query, form, cookies)
                 .await
             {
                 Ok(x) => return Ok(x),
                 Err(e) => {
-                    last = format!("{d}: {e}");
-                    self.inner.stats.insert(d.to_string(), (9999, 1));
+                    if e.starts_with(BUSINESS_ERR) {
+                        return Err(e.trim_start_matches(BUSINESS_ERR).to_string());
+                    }
+                    self.note_fail(&first);
+                    last = format!("{first}: {e}");
+                }
+            }
+            let rest = domains.iter().skip(1).take(2).cloned().collect::<Vec<_>>();
+            if !rest.is_empty() {
+                match self
+                    .race_domains(rest, method.clone(), path, query, form, cookies)
+                    .await
+                {
+                    Ok(x) => return Ok(x),
+                    Err(e) => {
+                        if e.starts_with(BUSINESS_ERR) {
+                            return Err(e.trim_start_matches(BUSINESS_ERR).to_string());
+                        }
+                        last = e;
+                    }
+                }
+            }
+            if round == 0 {
+                if let Some(refreshed) = self.refresh_domains_from_tos().await {
+                    domains = refreshed;
+                    domains.sort_by_key(|x| self.domain_score(x));
+                } else {
+                    break;
                 }
             }
         }
+        self.reset_api_domains();
         Err(last)
     }
     pub async fn call(
@@ -368,7 +545,7 @@ impl Jm {
             .extend_pairs(q)
             .finish();
         let mut last = "chapter_view_template failed".to_string();
-        for d in API_DOMAINS {
+        for d in self.ordered_api_domains() {
             let t = ts();
             let token = md5hex(&(t.to_string() + "18comicAPPContent"));
             let tokenparam = format!("{t},2.0.30");
@@ -442,5 +619,24 @@ impl Jm {
             cookies.insert("AVS".into(), s.into());
         }
         Ok((v, cookies))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decodes_tos_domain_server_payload() {
+        let text = "X+bnzYIcwF6C7Rd3T7njPFBvkT4H81EH0c3oUaI+VfY/xrJrbyXX15mkjAS40zqWOl/veJpMfpo30gU8Jw+GyZdefWqj1sPEggG0hWo9ZzphaCAD4gcjiQ64Sj8jSDXMUG+RPgfzUQfRzehRoj5V9j/GsmtvJdfXmaSMBLjTOpY6X+94mkx+mjfSBTwnD4bJl159aqPWw8SCAbSFaj1nOuFOOHvn5SpItImdhUqqPcROFSZZNmyYxKo/7jsWXih4cqQkFJ51CCQ2d2n0c5HmQbnHiWVbocBIrFlJXESb3baxEzIPMTjF/wUMn+yhaGhE28TZfAuel4Qh4D2fOFNEmI2Yw2TzqLIMBOWgjTz2HFsOW/ZBhCU1QTr+X1OryKDED/He2x+gdMJUSjMJsBkG5LmvK1n4lt0S8mAe05jAmT0w9QWEIlXFwvO5gPn8jcJs";
+        let domains = decode_domain_server_text(text).unwrap();
+        assert_eq!(
+            domains,
+            vec![
+                "www.cdnutc.club",
+                "www.cdnutc.cc",
+                "www.cdngwc.net",
+                "www.cdngwc.club"
+            ]
+        );
     }
 }

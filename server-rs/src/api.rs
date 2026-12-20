@@ -24,6 +24,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -168,6 +169,50 @@ fn parse_cookies(h: &HeaderMap) -> HashMap<String, String> {
     }
     out
 }
+static BASIC_AUTH_CACHE: once_cell::sync::Lazy<dashmap::DashMap<String, (bool, String, i64)>> =
+    once_cell::sync::Lazy::new(dashmap::DashMap::new);
+static BASIC_AUTH_ATTEMPTS: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+    once_cell::sync::Lazy::new(dashmap::DashMap::new);
+fn basic_cache_key(user: &str, pass: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(
+        format!("jm-aura-basic\0{user}\0{pass}").as_bytes(),
+    ))
+}
+fn basic_fail_exceeded(key: &str) -> bool {
+    let cutoff = now() - 300;
+    if let Some(mut hits) = BASIC_AUTH_ATTEMPTS.get_mut(&format!("fail:{key}")) {
+        hits.retain(|x| *x > cutoff);
+        return hits.len() >= 10;
+    }
+    false
+}
+fn basic_fail_record(key: &str) {
+    if BASIC_AUTH_ATTEMPTS.len() >= 4096 {
+        BASIC_AUTH_ATTEMPTS.clear();
+    }
+    let cutoff = now() - 300;
+    let mut hits = BASIC_AUTH_ATTEMPTS
+        .entry(format!("fail:{key}"))
+        .or_default();
+    hits.retain(|x| *x > cutoff);
+    hits.push(now());
+}
+fn request_ip_key(headers: &HeaderMap, req: &Request<Body>) -> String {
+    if let Some(x) = headers
+        .get("x-forwarded-for")
+        .and_then(|x| x.to_str().ok())
+        .and_then(|x| x.split(',').next())
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        return x.to_string();
+    }
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|x| x.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
 pub async fn identity_mw(
     State(st): State<AppState>,
     mut req: Request<Body>,
@@ -178,6 +223,7 @@ pub async fn identity_mw(
     if let Some(sid) = c.get("jm_aura_sid") {
         site = session_user(&st.store, sid);
     }
+    let auth_supplied = req.headers().contains_key(header::AUTHORIZATION);
     if site.is_empty() {
         if let Some(auth) = req
             .headers()
@@ -198,8 +244,32 @@ pub async fn identity_mw(
                         if let Ok(txt) = String::from_utf8(raw) {
                             if let Some((u, p)) = txt.split_once(':') {
                                 let nu = norm_user(u);
-                                if verify_pw(&st.store.doc("site_users.json"), &nu, p) {
-                                    site = nu;
+                                if !nu.is_empty() {
+                                    let key = basic_cache_key(&nu, p);
+                                    let cached_ok = BASIC_AUTH_CACHE
+                                        .get(&key)
+                                        .filter(|ent| ent.2 > now())
+                                        .map(|ent| ent.0)
+                                        .unwrap_or(false);
+                                    let mut ok = cached_ok;
+                                    if !ok {
+                                        let ipkey = request_ip_key(req.headers(), &req);
+                                        if !basic_fail_exceeded(&ipkey) {
+                                            ok = mcp_verify_aura_account(&st, &nu, p).await;
+                                            if ok {
+                                                if BASIC_AUTH_CACHE.len() >= 128 {
+                                                    BASIC_AUTH_CACHE.clear();
+                                                }
+                                                BASIC_AUTH_CACHE
+                                                    .insert(key, (true, nu.clone(), now() + 600));
+                                            } else {
+                                                basic_fail_record(&ipkey);
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        site = nu;
+                                    }
                                 }
                             }
                         }
@@ -207,6 +277,20 @@ pub async fn identity_mw(
                 }
             }
         }
+    }
+    if site.is_empty() && auth_supplied && req.uri().path().starts_with("/api/mcp") {
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"认证失败","data":{"http_status":401}}})),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(r#"Bearer realm="jm-aura""#),
+        );
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
     }
     let mut user = site.clone();
     let mut newgid = None;
@@ -378,6 +462,101 @@ fn site_users_map_mut(d: &mut Value) -> &mut serde_json::Map<String, Value> {
     d.get_mut("users").and_then(|x| x.as_object_mut()).unwrap()
 }
 
+fn yaml_scalar(v: &str) -> String {
+    let mut x = v.trim().to_string();
+    if let Some(pos) = x.find(" #") {
+        x.truncate(pos);
+    }
+    x = x.trim().trim_matches('"').trim_matches('\'').to_string();
+    x
+}
+fn migrate_op_yml_credentials(st: &AppState, site_user_name: &str) {
+    if site_user_name.is_empty() || !cred_get(st, site_user_name).0.is_empty() {
+        return;
+    }
+    let mut candidates = vec![];
+    if let Ok(p) = std::env::var("JM_AURA_CONFIG_PATH") {
+        if !p.trim().is_empty() {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    candidates.push(PathBuf::from("config/op.yml"));
+    candidates.push(PathBuf::from("../config/op.yml"));
+    candidates.push(st.store.path("op.yml"));
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return;
+    };
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut user = String::new();
+    let mut pass = String::new();
+    let mut out_lines = vec![];
+    for line in txt.lines() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if indent == 0 {
+            if let Some(v) = trimmed.strip_prefix("username:") {
+                user = yaml_scalar(v);
+                continue;
+            }
+            if let Some(v) = trimmed.strip_prefix("password:") {
+                pass = yaml_scalar(v);
+                continue;
+            }
+        }
+        out_lines.push(line);
+    }
+    if !user.is_empty() && !pass.is_empty() {
+        cred_set(st, site_user_name, &user, &pass);
+        let mut rewritten = out_lines.join("\n");
+        if txt.ends_with('\n') {
+            rewritten.push('\n');
+        }
+        let tmp = path.with_extension("yml.tmp");
+        if std::fs::write(&tmp, rewritten).is_ok() {
+            let _ = std::fs::rename(tmp, &path);
+        }
+    }
+}
+fn migrate_legacy_cookies(st: &AppState, user: &str) {
+    if user.is_empty() || !st.store.read_cookies(user).is_empty() {
+        return;
+    }
+    let candidates = [
+        PathBuf::from("config/cookies.json"),
+        PathBuf::from("../config/cookies.json"),
+        st.store.path("cookies.json"),
+    ];
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return;
+    };
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+        return;
+    };
+    let mut cookies = HashMap::new();
+    for (k, x) in obj(&v) {
+        let val = match x {
+            Value::String(s) => s,
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        if !k.trim().is_empty() && !val.is_empty() {
+            cookies.insert(k, val);
+        }
+    }
+    if !cookies.is_empty() {
+        st.store.write_cookies(user, &cookies);
+    }
+}
+fn run_post_auth_migrations(st: &AppState, user: &str) {
+    migrate_op_yml_credentials(st, user);
+    migrate_legacy_cookies(st, user);
+}
 pub async fn site_login(
     State(st): State<AppState>,
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -445,8 +624,10 @@ pub async fn site_login(
                     json!({"salt_b64":general_purpose::STANDARD.encode(&sb),"hash_b64":general_purpose::STANDARD.encode(h),"is_admin":old_admin,"created_at":now()}),
                 );
             });
+            migrate_op_yml_credentials(&st, &u);
             cred_set(&st, &u, &u, pw);
             st.store.write_cookies(&u, &captured);
+            migrate_legacy_cookies(&st, &u);
             jm_profile_store(&st, &u, &_raw);
             let sid = create_session(&st.store, &u);
             let is_admin = site_user(&st.store.doc("site_users.json"), &u)
@@ -501,6 +682,14 @@ pub async fn site_logout(State(st): State<AppState>, req: Request<Body>) -> Resp
 pub async fn site_online(State(st): State<AppState>) -> Json<Value> {
     env(json!({"online":st.online.len()}))
 }
+fn announcement_text() -> String {
+    std::env::var("JM_AURA_ANNOUNCEMENT")
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+        .replace("\\n", "\n")
+        .trim()
+        .to_string()
+}
 pub async fn config_get(State(st): State<AppState>, id: Extension<Identity>) -> Json<Value> {
     let id = id.0;
     let u = if id.site_user.is_empty() {
@@ -509,12 +698,7 @@ pub async fn config_get(State(st): State<AppState>, id: Extension<Identity>) -> 
         crate::api::cred_user(&st, &id.site_user)
     };
     let logged = !u.is_empty() && !st.store.read_cookies(&id.user).is_empty();
-    let txt = std::env::var("JM_AURA_ANNOUNCEMENT")
-        .unwrap_or_default()
-        .replace(
-            "\n", "
-",
-        );
+    let txt = announcement_text();
     Json(
         json!({"st":1001,"msg":"ok","username":u.clone(),"is_logged_in":logged,"announcement":txt.clone(),"data":{"username":u,"is_logged_in":logged,"announcement":txt}}),
     )
@@ -801,7 +985,7 @@ pub async fn v2_caps(
         );
     }
     env(
-        json!({"source":"jm","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":true,"like":true,"comment":true,"comment_like":true,"novel":true,"novel_export":true,"download":true,"checkin":true},"logged_in":!cred_user(&st,&id.site_user).is_empty(),"register_url":"https://18comic.ink/signup"}),
+        json!({"source":"jm","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":true,"like":true,"comment":true,"comment_like":true,"novel":true,"novel_export":true,"download":true,"checkin":true,"register":false,"daily":false},"logged_in":!cred_user(&st,&id.site_user).is_empty(),"register_url":"https://18comic.ink/signup","public_account":false}),
     )
 }
 pub async fn v2_categories(
@@ -2179,6 +2363,7 @@ pub async fn reader_settings_put(
         let b = d.as_object_mut().unwrap();
         let old = b.get("reader_settings").cloned().unwrap_or(json!({}));
         let mut m = old.as_object().cloned().unwrap_or_default();
+        let mut changed = false;
         for (k, lo, hi) in [
             ("width", 20, 100),
             ("gap", 0, 50),
@@ -2188,10 +2373,17 @@ pub async fn reader_settings_put(
         ] {
             if let Some(x) = body.get(k) {
                 m.insert(k.into(), json!(i(Some(x)).clamp(lo, hi)));
+                changed = true;
             }
         }
-        m.insert("updated_at".into(), json!(now() * 1000));
-        b.insert("reader_settings".into(), Value::Object(m));
+        if changed {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            m.insert("updated_at".into(), json!(ms));
+            b.insert("reader_settings".into(), Value::Object(m));
+        }
     });
     let v = aura_user_doc(&st, &id.site_user)
         .get("reader_settings")
@@ -2578,6 +2770,124 @@ async fn jm_post_data(
     };
     parsev(&b)
 }
+fn adapt_favorites(v: &Value) -> Value {
+    if !v.is_object() {
+        return json!({"content":[],"total":0,"pages":1,"folders":[]});
+    }
+    let content_src = if truthy(v.get("content").unwrap_or(&Value::Null)) {
+        arr(v.get("content"))
+    } else {
+        arr(v.get("list"))
+    };
+    let mut content = vec![];
+    for item in content_src {
+        let Some(m) = item.as_object() else {
+            continue;
+        };
+        let aid = s(m.get("id").or(m.get("album_id")));
+        if aid.is_empty() {
+            continue;
+        }
+        let mut image = s(m.get("image"));
+        if image.is_empty() {
+            image = cover_url(&aid);
+        }
+        let mut category = cat_title(m.get("category"));
+        if category.is_empty() {
+            category = "Favorite".into();
+        }
+        content.push(json!({"album_id":aid,"title":s(m.get("name").or(m.get("title"))),"author":author(m.get("author")),"image":image,"category":category}));
+    }
+    let folder_src = if truthy(v.get("folder_list").unwrap_or(&Value::Null)) {
+        arr(v.get("folder_list"))
+    } else {
+        arr(v.get("folders"))
+    };
+    let folders = folder_src
+        .iter()
+        .filter_map(|f| {
+            let m = f.as_object()?;
+            let mut id = s(m.get("FID").or(m.get("id")));
+            if id.is_empty() {
+                id = "0".into();
+            }
+            Some(json!({"id":id,"name":s(m.get("name"))}))
+        })
+        .collect::<Vec<_>>();
+    let total = if truthy(v.get("total").unwrap_or(&Value::Null)) {
+        i(v.get("total"))
+    } else {
+        0
+    };
+    let mut page_size = content.len() as i64;
+    if truthy(v.get("count").unwrap_or(&Value::Null)) {
+        page_size = i(v.get("count"));
+    }
+    let pages_raw = if truthy(v.get("page_count").unwrap_or(&Value::Null)) {
+        i(v.get("page_count"))
+    } else {
+        i(v.get("pages"))
+    };
+    let pages = if pages_raw > 0 {
+        pages_raw
+    } else if total > 0 && page_size > 0 {
+        (total + page_size - 1) / page_size
+    } else {
+        1
+    };
+    json!({"content":content,"total":total,"pages":pages,"folders":folders})
+}
+fn jm_favorite_ids(st: &AppState, identity: &str) -> Vec<String> {
+    let mut out = arr(Some(&jm_store_field(st, identity, "favorite_ids")))
+        .iter()
+        .map(|x| s(Some(x)))
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>();
+    if let Some(m) = st
+        .store
+        .doc("jm_favorites.json")
+        .get(identity)
+        .and_then(|x| x.as_object())
+    {
+        out.extend(m.keys().cloned());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+fn write_jm_favorite_ids(st: &AppState, identity: &str, ids: Vec<String>) {
+    st.store
+        .update("jm.json", json!({"v":1,"users":{}}), false, |d| {
+            if !d.is_object() {
+                *d = json!({"v":1,"users":{}});
+            }
+            let root = d.as_object_mut().unwrap();
+            root.insert("v".into(), json!(1));
+            if !root.contains_key("users") {
+                root.insert("users".into(), json!({}));
+            }
+            let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+            if !users.contains_key(identity) {
+                users.insert(identity.into(), json!({}));
+            }
+            let b = users.get_mut(identity).unwrap().as_object_mut().unwrap();
+            b.insert("favorite_ids".into(), json!(ids));
+        });
+}
+fn add_jm_favorite_ids(st: &AppState, identity: &str, add: &[String]) {
+    if add.is_empty() {
+        return;
+    }
+    let mut ids = jm_favorite_ids(st, identity);
+    for x in add {
+        if !x.is_empty() && !ids.contains(x) {
+            ids.push(x.clone());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    write_jm_favorite_ids(st, identity, ids);
+}
 pub async fn v2_favorites(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
@@ -2628,6 +2938,13 @@ pub async fn v2_favorites(
     .await
     {
         Ok(v) => {
+            let v = adapt_favorites(&v);
+            let ids = arr(v.get("content"))
+                .iter()
+                .map(|x| s(x.get("album_id")))
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>();
+            add_jm_favorite_ids(&st, &id.user, &ids);
             let items = v2list(&v, false);
             env(
                 json!({"items":items,"folders":v.get("folders").cloned().unwrap_or(json!([])),"pages":v.get("pages").cloned().unwrap_or(json!(1))}),
@@ -2654,7 +2971,16 @@ pub async fn legacy_favorites(
     )
     .await
     {
-        Ok(v) => env(v),
+        Ok(v) => {
+            let v = adapt_favorites(&v);
+            let ids = arr(v.get("content"))
+                .iter()
+                .map(|x| s(x.get("album_id")))
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>();
+            add_jm_favorite_ids(&st, &id.user, &ids);
+            env(v)
+        }
         Err(e) => fail(1002, &e),
     }
 }
@@ -2679,11 +3005,7 @@ fn fav_state(raw: &Value, desired: Option<bool>, cur: bool) -> bool {
     desired.unwrap_or(!cur)
 }
 fn local_fav(st: &AppState, user: &str, cid: &str) -> bool {
-    st.store
-        .doc("jm_favorites.json")
-        .get(user)
-        .and_then(|x| x.get(cid))
-        .is_some()
+    !cid.is_empty() && jm_favorite_ids(st, user).iter().any(|x| x == cid)
 }
 fn set_local_fav(st: &AppState, user: &str, cid: &str, on: bool) {
     st.store.update("jm_favorites.json", json!({}), false, |d| {
@@ -2698,6 +3020,17 @@ fn set_local_fav(st: &AppState, user: &str, cid: &str, on: bool) {
             m.remove(cid);
         }
     });
+    let mut ids = jm_favorite_ids(st, user);
+    if on {
+        if !ids.iter().any(|x| x == cid) {
+            ids.push(cid.to_string());
+        }
+    } else {
+        ids.retain(|x| x != cid);
+    }
+    ids.sort();
+    ids.dedup();
+    write_jm_favorite_ids(st, user, ids);
 }
 pub async fn v2_toggle_favorite(
     State(st): State<AppState>,
@@ -2775,6 +3108,12 @@ pub async fn legacy_favorite_folder(
         let v = s(body.get(k));
         if !v.is_empty() {
             form.push((k.into(), v))
+        }
+    }
+    if !form.iter().any(|(k, _)| k == "aid") {
+        let aid = s(body.get("album_id"));
+        if !aid.is_empty() {
+            form.push(("aid".into(), aid));
         }
     }
     match jm_post_data(&st, &id, "/favorite_folder", form).await {
@@ -3002,6 +3341,73 @@ pub async fn v2_like_comic(
     fail(1002, "JM comic like not supported in current API")
 }
 
+fn adapt_novel_favorites(v: &Value) -> Value {
+    if !v.is_object() {
+        return json!({"content":[],"total":0,"pages":1,"folders":[]});
+    }
+    let content_src = if truthy(v.get("content").unwrap_or(&Value::Null)) {
+        arr(v.get("content"))
+    } else {
+        arr(v.get("list"))
+    };
+    let mut content = vec![];
+    for item in content_src {
+        let Some(m) = item.as_object() else {
+            continue;
+        };
+        let nid = s(m.get("id").or(m.get("novel_id")));
+        if nid.is_empty() {
+            continue;
+        }
+        let mut image = s(m.get("image"));
+        if image.is_empty() {
+            image = novel_cover_url(&nid);
+        }
+        let mut category = cat_title(m.get("category"));
+        if category.is_empty() {
+            category = "Novel Favorite".into();
+        }
+        content.push(json!({"novel_id":nid,"title":s(m.get("name").or(m.get("title"))),"author":author(m.get("author")),"image":image,"category":category}));
+    }
+    let folder_src = if truthy(v.get("folder_list").unwrap_or(&Value::Null)) {
+        arr(v.get("folder_list"))
+    } else {
+        arr(v.get("folders"))
+    };
+    let folders = folder_src
+        .iter()
+        .filter_map(|f| {
+            let m = f.as_object()?;
+            let mut id = s(m.get("FID").or(m.get("id")));
+            if id.is_empty() {
+                id = "0".into();
+            }
+            Some(json!({"id":id,"name":s(m.get("name"))}))
+        })
+        .collect::<Vec<_>>();
+    let total = if truthy(v.get("total").unwrap_or(&Value::Null)) {
+        i(v.get("total"))
+    } else {
+        0
+    };
+    let mut page_size = content.len() as i64;
+    if truthy(v.get("count").unwrap_or(&Value::Null)) {
+        page_size = i(v.get("count"));
+    }
+    let pages_raw = if truthy(v.get("page_count").unwrap_or(&Value::Null)) {
+        i(v.get("page_count"))
+    } else {
+        i(v.get("pages"))
+    };
+    let pages = if pages_raw > 0 {
+        pages_raw
+    } else if total > 0 && page_size > 0 {
+        (total + page_size - 1) / page_size
+    } else {
+        1
+    };
+    json!({"content":content,"total":total,"pages":pages,"folders":folders})
+}
 pub async fn v2_novel_favorites(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
@@ -3024,9 +3430,12 @@ pub async fn v2_novel_favorites(
     )
     .await
     {
-        Ok(v) => env(
-            json!({"list":novel_list_out(&v),"total":i(v.get("total")),"pages":v.get("pages").cloned().unwrap_or(json!(1)),"folders":v.get("folders").cloned().unwrap_or(json!([]))}),
-        ),
+        Ok(v) => {
+            let v = adapt_novel_favorites(&v);
+            env(
+                json!({"list":novel_list_out(&v),"total":i(v.get("total")),"pages":v.get("pages").cloned().unwrap_or(json!(1)),"folders":v.get("folders").cloned().unwrap_or(json!([]))}),
+            )
+        }
         Err(e) => fail(1002, &e),
     }
 }
@@ -3240,6 +3649,13 @@ pub async fn filter_block(
     env(filter_view(filter_rule(&st.store, &id.user, &src)))
 }
 
+fn dl_max_queued() -> usize {
+    std::env::var("JM_AURA_DL_MAX_QUEUED")
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(10)
+        .clamp(1, 100)
+}
 pub async fn dl_create(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
@@ -3253,10 +3669,11 @@ pub async fn dl_create(
     if comic.is_empty() {
         return fail(1002, "Missing comic_id");
     }
-    if st.dl.queued_count(&id.site_user) >= 10 {
+    let max_queued = dl_max_queued();
+    if st.dl.queued_count(&id.site_user) >= max_queued {
         return fail(
             1006,
-            "排队中的下载任务已达上限（10 个），请等待现有任务完成后再试",
+            &format!("排队中的下载任务已达上限（{max_queued} 个），请等待现有任务完成后再试"),
         );
     }
     let mut chapters = arr(body.get("chapters"))
@@ -3447,13 +3864,16 @@ fn rec_doc_posts(d: &Value) -> Vec<Value> {
     arr(d.get("posts"))
 }
 fn rec_stats(p: &Value, me: &str) -> (i64, i64, bool) {
-    let likes = arr(p.get("likes"));
     let comments = arr(p.get("comments"));
-    (
-        likes.len() as i64,
-        comments.len() as i64,
-        likes.iter().any(|x| s(Some(x)) == me),
-    )
+    let (like_count, liked) = match p.get("likes") {
+        Some(Value::Object(m)) => (m.len(), !me.is_empty() && m.contains_key(me)),
+        Some(Value::Array(a)) => (
+            a.len(),
+            !me.is_empty() && a.iter().any(|x| s(Some(x)) == me),
+        ),
+        _ => (0, false),
+    };
+    (like_count as i64, comments.len() as i64, liked)
 }
 fn jm_display_name(st: &AppState, author: &str) -> String {
     let users = st.store.doc("jm.json");
@@ -3504,7 +3924,7 @@ fn rec_public(st: &AppState, p: &Value, me: &str, admin: bool) -> Value {
     };
     let cid = s(p.get("comic_id"));
     let mut cover = s(p.get("cover_url"));
-    if cover.is_empty() && !cid.is_empty() {
+    if cover.is_empty() && !cid.is_empty() && source != "bika" {
         cover = if kind == "novel" {
             novel_cover_url(&cid)
         } else {
@@ -3526,10 +3946,18 @@ fn community_rate_allow(key: &str, limit: usize) -> bool {
     true
 }
 
-fn rec_admin(u: &str) -> bool {
-    u.eq_ignore_ascii_case(
-        &std::env::var("JM_AURA_RECOMMEND_ADMIN").unwrap_or_else(|_| "Tom6814".into()),
-    )
+fn rec_admin(st: &AppState, u: &str) -> bool {
+    if u.trim().is_empty() {
+        return false;
+    }
+    let site_admin = site_user(&st.store.doc("site_users.json"), u)
+        .and_then(|x| x.get("is_admin"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    site_admin
+        || u.eq_ignore_ascii_case(
+            &std::env::var("JM_AURA_RECOMMEND_ADMIN").unwrap_or_else(|_| "Tom6814".into()),
+        )
 }
 pub async fn recommend_list(
     State(st): State<AppState>,
@@ -3544,7 +3972,7 @@ pub async fn recommend_list(
     let total = posts.len();
     let start = ((page - 1) * size).min(total);
     let end = (start + size).min(total);
-    let admin = rec_admin(me);
+    let admin = rec_admin(&st, me);
     let items = posts[start..end]
         .iter()
         .map(|p| rec_public(&st, p, me, admin))
@@ -3552,6 +3980,13 @@ pub async fn recommend_list(
     env(
         json!({"items":items,"total":total,"page":page,"page_size":size,"has_more":end<total,"is_moderator":admin}),
     )
+}
+fn valid_recommend_id(source: &str, id: &str) -> bool {
+    let id = id.trim();
+    if source == "bika" {
+        return (6..=32).contains(&id.len()) && id.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    !id.is_empty() && id.len() <= 12 && id.chars().all(|c| c.is_ascii_digit())
 }
 pub async fn recommend_create(
     State(st): State<AppState>,
@@ -3570,7 +4005,9 @@ pub async fn recommend_create(
         "jm"
     };
     let cid = s(body.get("comic_id")).trim().to_string();
-    let kind = if s(body.get("kind")) == "novel" {
+    let kind = if source == "bika" {
+        "comic"
+    } else if s(body.get("kind")) == "novel" {
         "novel"
     } else {
         "comic"
@@ -3578,6 +4015,9 @@ pub async fn recommend_create(
     let mut title = String::new();
     let mut cover = String::new();
     if !cid.is_empty() {
+        if !valid_recommend_id(source, &cid) {
+            return fail(1006, "Invalid comic_id");
+        }
         if source == "bika" {
             let d = bika_comic_detail(&st, &id, &cid).await.0;
             let x = d.get("data").cloned().unwrap_or(json!({}));
@@ -3617,7 +4057,7 @@ pub async fn recommend_create(
         return fail(1002, "Missing content");
     }
     let pid = random_b64(12);
-    let post = json!({"id":pid,"comic_id":cid,"comic_title":title,"kind":kind,"source":source,"body":text,"author":id.site_user,"created_at":now()*1000,"images":images,"cover_url":cover,"likes":[],"comments":[]});
+    let post = json!({"id":pid,"comic_id":cid,"comic_title":title,"kind":kind,"source":source,"body":text,"author":id.site_user,"created_at":now()*1000,"images":images,"cover_url":cover,"likes":{},"comments":[]});
     st.store.update(
         "recommendations.json",
         json!({"v":1,"posts":[]}),
@@ -3645,7 +4085,7 @@ pub async fn recommend_delete(
     if id.site_user.is_empty() {
         return fail(1014, "Not authenticated");
     }
-    let admin = rec_admin(&id.site_user);
+    let admin = rec_admin(&st, &id.site_user);
     let mut result = Err("Post not found");
     st.store.update(
         "recommendations.json",
@@ -3692,18 +4132,22 @@ pub async fn recommend_like(
                 .and_then(|a| a.iter_mut().find(|x| s(x.get("id")) == pid))
             {
                 let m = p.as_object_mut().unwrap();
-                if !m.contains_key("likes") {
-                    m.insert("likes".into(), json!([]));
+                if !m.get("likes").and_then(|x| x.as_object()).is_some() {
+                    m.insert("likes".into(), json!({}));
                 }
-                let likes = m.get_mut("likes").unwrap().as_array_mut().unwrap();
-                let mut liked = false;
-                if let Some(pos) = likes.iter().position(|x| s(Some(x)) == id.site_user) {
-                    likes.remove(pos);
-                } else {
-                    likes.push(json!(id.site_user));
-                    liked = true;
+                let (liked, like_count) = {
+                    let likes = m.get_mut("likes").unwrap().as_object_mut().unwrap();
+                    let mut liked = false;
+                    if likes.remove(&id.site_user).is_none() {
+                        likes.insert(id.site_user.clone(), json!(now() * 1000));
+                        liked = true;
+                    }
+                    (liked, likes.len())
+                };
+                if like_count == 0 {
+                    m.remove("likes");
                 }
-                out = Some(json!({"liked":liked,"like_count":likes.len()}))
+                out = Some(json!({"liked":liked,"like_count":like_count}))
             }
         },
     );
@@ -3732,7 +4176,7 @@ pub async fn recommend_comments(
     let start = ((page - 1) * size).min(total);
     let end = (start + size).min(total);
     let me = &id.site_user;
-    let admin = rec_admin(me);
+    let admin = rec_admin(&_st, me);
     let items = cs[start..end]
         .iter()
         .map(|c| rec_comment_public(&_st, c, me, admin))
@@ -3799,7 +4243,7 @@ pub async fn recommend_comment_delete(
     if id.site_user.is_empty() {
         return fail(1014, "Not authenticated");
     }
-    let admin = rec_admin(&id.site_user);
+    let admin = rec_admin(&st, &id.site_user);
     let mut ok = false;
     st.store.update(
         "recommendations.json",
@@ -3860,7 +4304,7 @@ pub async fn novel_export_create(
     if nid.is_empty() {
         return fail(1002, "Missing novel_id");
     }
-    if st.dl.queued_count(&id.site_user) >= 10 {
+    if st.dl.queued_count(&id.site_user) >= dl_max_queued() {
         return fail(1006, "排队中的导出任务已达上限");
     }
     let mut chapters = arr(body.get("chapters"))
@@ -4132,10 +4576,13 @@ pub async fn v2_also_viewed(
 }
 
 pub async fn announcement(State(_): State<AppState>) -> Json<Value> {
-    let txt = std::env::var("JM_AURA_ANNOUNCEMENT")
-        .unwrap_or_default()
-        .replace("\\n", "\n");
-    let hash = blake3::hash(txt.as_bytes()).to_hex().to_string();
+    let txt = announcement_text();
+    let hash = if txt.is_empty() {
+        String::new()
+    } else {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(txt.as_bytes()))
+    };
     Json(
         json!({"st":1001,"msg":"ok","announcement":txt,"hash":hash,"data":{"announcement":txt,"hash":hash}}),
     )
@@ -4237,6 +4684,10 @@ async fn afdian_fetch_order(
     Ok(None)
 }
 fn afdian_migrate_legacy(st: &AppState) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| afdian_migrate_legacy_inner(st));
+}
+fn afdian_migrate_legacy_inner(st: &AppState) {
     let legacy = st.store.doc("afdian.json");
     if !legacy.is_object() {
         return;
@@ -4941,10 +5392,24 @@ fn mask_legacy_value(v: Value, rule: &Value) -> Value {
     }
 }
 
+fn env_flag(key: &str) -> bool {
+    matches!(
+        std::env::var(key)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+fn mcp_require_auth() -> bool {
+    env_flag("JM_AURA_MCP_REQUIRE_AUTH")
+}
+fn mcp_sponsor_only() -> bool {
+    env_flag("JM_AURA_MCP_SPONSOR_ONLY")
+}
 fn mcp_write_enabled() -> bool {
-    std::env::var("JM_AURA_MCP_WRITE")
-        .map(|x| matches!(x.as_str(), "1" | "true" | "on" | "yes"))
-        .unwrap_or(false)
+    env_flag("JM_AURA_MCP_WRITE")
 }
 fn mcp_tools() -> Value {
     let all = json!([
@@ -5095,6 +5560,35 @@ async fn mcp_page_image(
     }
     ct = sniff_image(&data, &ct);
     Ok((data, ct))
+}
+fn mcp_audit(st: &AppState, line: &str) {
+    static MU: once_cell::sync::Lazy<std::sync::Mutex<()>> =
+        once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
+    let _g = MU.lock().unwrap_or_else(|e| e.into_inner());
+    let path = st.store.path("mcp_audit.log");
+    if std::fs::metadata(&path)
+        .map(|x| x.len() > 4 * 1024 * 1024)
+        .unwrap_or(false)
+    {
+        let old1 = format!("{}.1", path.display());
+        let old2 = format!("{}.2", path.display());
+        if std::path::Path::new(&old1).exists() {
+            let _ = std::fs::rename(&old1, &old2);
+        }
+        let _ = std::fs::rename(&path, &old1);
+    }
+    let mut opt = std::fs::OpenOptions::new();
+    opt.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opt.mode(0o600);
+    }
+    if let Ok(mut f) = opt.open(&path) {
+        use std::io::Write;
+        let ts = chrono::Local::now().to_rfc3339();
+        let _ = writeln!(f, "{ts} {line}");
+    }
 }
 fn mcp_comment_rate_allow(user: &str) -> bool {
     static MCP_COMMENT_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
@@ -5382,18 +5876,46 @@ async fn mcp_exec(
             if id.site_user.is_empty() {
                 return Err("需要登录".into());
             }
+            let target = s(args.get("comic_id"));
+            let content = s(args.get("content")).trim().to_string();
+            let chars = content.chars().count();
+            if target.is_empty() || content.is_empty() {
+                return Err("comic_id 与 content 都不能为空".into());
+            }
+            if chars > 500 {
+                return Err(format!("评论过长（{chars} 字），上限 500 字"));
+            }
             if !mcp_comment_rate_allow(&id.site_user) {
                 return Err("Rate limit exceeded".into());
             }
+            let reply = s(args.get("reply_to"));
             let x = v2_send_comment(
                 State(st.clone()),
                 Extension(id.clone()),
-                Path((src.clone(), s(args.get("comic_id")))),
-                Json(json!({"content":s(args.get("content")),"reply_to":s(args.get("reply_to"))})),
+                Path((src.clone(), target.clone())),
+                Json(json!({"content":content,"reply_to":reply})),
             )
             .await
             .0;
-            Ok(x.get("data").cloned().unwrap_or(json!({})))
+            let ok = x.get("st").and_then(|v| v.as_i64()) == Some(1001);
+            let err = if ok { "none".into() } else { s(x.get("msg")) };
+            mcp_audit(
+                st,
+                &format!(
+                    "post_comment user={} source={} comic={} reply={} chars={} err={}",
+                    id.site_user,
+                    src,
+                    target,
+                    s(args.get("reply_to")),
+                    chars,
+                    err
+                ),
+            );
+            if ok {
+                Ok(x.get("data").cloned().unwrap_or(json!({})))
+            } else {
+                Err(format!("发送失败: {err}"))
+            }
         }
         "post_novel_comment" => {
             if !mcp_write_enabled() {
@@ -5402,11 +5924,46 @@ async fn mcp_exec(
             if id.site_user.is_empty() {
                 return Err("需要登录".into());
             }
+            let target = s(args.get("novel_id"));
+            let content = s(args.get("content")).trim().to_string();
+            let chars = content.chars().count();
+            if target.is_empty() || content.is_empty() {
+                return Err("novel_id 与 content 都不能为空".into());
+            }
+            if chars > 500 {
+                return Err(format!("评论过长（{chars} 字），上限 500 字"));
+            }
             if !mcp_comment_rate_allow(&id.site_user) {
                 return Err("Rate limit exceeded".into());
             }
-            let x=v2_novel_send_comment(State(st.clone()),Extension(id.clone()),Path(("jm".into(),s(args.get("novel_id")))),Json(json!({"content":s(args.get("content")),"comment_id":s(args.get("comment_id"))}))).await.0;
-            Ok(x.get("data").cloned().unwrap_or(json!({})))
+            let reply = s(args.get("comment_id"));
+            let x = v2_novel_send_comment(
+                State(st.clone()),
+                Extension(id.clone()),
+                Path(("jm".into(), target.clone())),
+                Json(json!({"content":content,"comment_id":reply})),
+            )
+            .await
+            .0;
+            let ok = x.get("st").and_then(|v| v.as_i64()) == Some(1001);
+            let err = if ok { "none".into() } else { s(x.get("msg")) };
+            mcp_audit(
+                st,
+                &format!(
+                    "post_novel_comment user={} source={} novel={} reply={} chars={} err={}",
+                    id.site_user,
+                    src,
+                    target,
+                    s(args.get("comment_id")),
+                    chars,
+                    err
+                ),
+            );
+            if ok {
+                Ok(x.get("data").cloned().unwrap_or(json!({})))
+            } else {
+                Err(format!("发送失败: {err}"))
+            }
         }
         _ => Err(format!("unknown tool: {name}")),
     }
@@ -5455,6 +6012,47 @@ pub async fn mcp_rpc(
     drop(hits);
     let rid = req.get("id").cloned().unwrap_or(Value::Null);
     let method = s(req.get("method"));
+    if mcp_require_auth() && id.site_user.is_empty() {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|x| x.to_str().ok())
+            .unwrap_or("localhost");
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|x| x.to_str().ok())
+            .unwrap_or("http");
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32600,"message":"需要登录本站账号","data":{"http_status":401}}})),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&format!(
+            r#"Bearer resource_metadata="{proto}://{host}/.well-known/oauth-protected-resource""#
+        )) {
+            resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+    if mcp_sponsor_only() && !afdian_bound(&st, &id.site_user) {
+        let msg =
+            "MCP 是爱发电赞助者专享：请先用本站账号登录，再到「设置」里绑定爱发电赞助订单号。";
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            Json(json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32600,"message":msg,"data":{"http_status":403,"reason":"not_sponsor"}}})),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&format!(
+            r#"Bearer error="insufficient_scope", error_description="{}""#,
+            msg.replace('"', "'")
+        )) {
+            resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
     match method.as_str() {
         "initialize" => Json(rpc_result(
             rid,
@@ -5494,19 +6092,27 @@ pub async fn mcp_method_not_allowed() -> Response {
     r
 }
 
-pub async fn mcp_info(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
-    let host = req
-        .headers()
+fn public_base(headers: &HeaderMap) -> String {
+    if let Ok(base) = std::env::var("JM_AURA_PUBLIC_BASE") {
+        let base = base.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            return base.to_string();
+        }
+    }
+    let host = headers
         .get(header::HOST)
         .and_then(|x| x.to_str().ok())
-        .unwrap_or("localhost:8000");
-    let proto = req
-        .headers()
+        .unwrap_or("localhost");
+    let proto = headers
         .get("x-forwarded-proto")
         .and_then(|x| x.to_str().ok())
         .unwrap_or("http");
+    format!("{proto}://{host}")
+}
+pub async fn mcp_info(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
+    let base = public_base(req.headers());
     env(
-        json!({"enabled":true,"write_enabled":std::env::var("JM_AURA_MCP_WRITE").map(|x|matches!(x.as_str(),"1"|"true"|"on"|"yes")).unwrap_or(false),"endpoint":format!("{proto}://{host}/api/mcp"),"protocol":"2025-06-18","server":{"name":"jm-aura","version":"3.0.0"},"tools":mcp_tools(),"limits":[{"label":"全部请求","value":"120 次/分钟/IP"},{"label":"取图","value":"30 次/分钟/IP"},{"label":"发评论","value":"3 条/10 分钟/账号"}],"sponsor_only":false,"oauth":{"enabled":true,"require_auth":false,"authorize":format!("{proto}://{host}/api/mcp/oauth/authorize"),"token_endpoint":format!("{proto}://{host}/api/mcp/oauth/token"),"metadata":format!("{proto}://{host}/.well-known/oauth-authorization-server")}}),
+        json!({"enabled":!matches!(std::env::var("JM_AURA_MCP_ENABLE").unwrap_or_default().trim().to_ascii_lowercase().as_str(),"0"|"false"|"off"|"no"),"write_enabled":std::env::var("JM_AURA_MCP_WRITE").map(|x|matches!(x.as_str(),"1"|"true"|"on"|"yes")).unwrap_or(false),"endpoint":format!("{base}/api/mcp"),"protocol":"2025-06-18","server":{"name":"jm-aura","version":"3.0.0"},"tools":mcp_tools(),"limits":[{"label":"全部请求","value":"120 次/分钟/IP"},{"label":"取图","value":"30 次/分钟/IP"},{"label":"发评论","value":"3 条/10 分钟/账号"}],"sponsor_only":mcp_sponsor_only(),"sponsor_hint":"MCP 仅对爱发电赞助者开放：用本站账号连接，并在「设置」里绑定爱发电赞助订单号。","oauth":{"enabled":true,"require_auth":mcp_require_auth(),"authorize":format!("{base}/api/mcp/oauth/authorize"),"token_endpoint":format!("{base}/api/mcp/oauth/token"),"metadata":format!("{base}/.well-known/oauth-authorization-server")}}),
     )
 }
 
@@ -5515,41 +6121,35 @@ static OAUTH_CODES: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
 static OAUTH_TOKENS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
 pub async fn oauth_metadata(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|x| x.to_str().ok())
-        .unwrap_or("localhost");
-    let proto = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|x| x.to_str().ok())
-        .unwrap_or("http");
-    let base = format!("{proto}://{host}");
+    let base = public_base(req.headers());
     Json(
-        json!({"issuer":base,"authorization_endpoint":format!("{base}/api/mcp/oauth/authorize"),"token_endpoint":format!("{base}/api/mcp/oauth/token"),"registration_endpoint":format!("{base}/api/mcp/oauth/register"),"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","client_secret_basic"]}),
+        json!({"issuer":base,"authorization_endpoint":format!("{base}/api/mcp/oauth/authorize"),"token_endpoint":format!("{base}/api/mcp/oauth/token"),"registration_endpoint":format!("{base}/api/mcp/oauth/register"),"response_types_supported":["code"],"grant_types_supported":["authorization_code","client_credentials"],"code_challenge_methods_supported":["S256","plain"],"token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic","none"],"authorization_response_iss_parameter_supported":true,"require_pkce_for_public_clients":true,"client_id_metadata_document_supported":false,"scopes_supported":["mcp"],"service_documentation":format!("{base}/mcp")}),
     )
 }
 pub async fn oauth_resource(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|x| x.to_str().ok())
-        .unwrap_or("localhost");
-    let proto = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|x| x.to_str().ok())
-        .unwrap_or("http");
+    let base = public_base(req.headers());
     Json(
-        json!({"resource":format!("{proto}://{host}/api/mcp"),"authorization_servers":[format!("{proto}://{host}")],"bearer_methods_supported":["header"]}),
+        json!({"resource":format!("{base}/api/mcp"),"authorization_servers":[base.clone()],"bearer_methods_supported":["header"],"resource_documentation":format!("{base}/mcp")}),
     )
 }
-pub async fn oauth_register(Json(body): Json<Value>) -> Json<Value> {
-    let cid = random_b64(18);
-    Json(
-        json!({"client_id":cid,"client_name":s(body.get("client_name")),"redirect_uris":body.get("redirect_uris").cloned().unwrap_or(json!([])),"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
+pub async fn oauth_register(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let same_host = headers
+        .get(header::HOST)
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let redirects = arr(body.get("redirect_uris"))
+        .iter()
+        .map(|x| s(Some(x)))
+        .filter(|u| redirect_allowed(u, same_host))
+        .collect::<Vec<_>>();
+    (
+        StatusCode::CREATED,
+        Json(json!({"client_id":random_b64(18),"client_id_issued_at":now(),"token_endpoint_auth_method":"none","grant_types":["authorization_code"],"response_types":["code"],"redirect_uris":redirects})),
     )
+        .into_response()
 }
 pub async fn oauth_authorize(
     Extension(id): Extension<Identity>,
@@ -5623,6 +6223,7 @@ fn redirect_allowed(u: &str, same_host: &str) -> bool {
         .any(|suf| host == *suf || host.ends_with(&format!(".{suf}")))
 }
 pub async fn oauth_confirm(
+    State(st): State<AppState>,
     Extension(id): Extension<Identity>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -5656,8 +6257,15 @@ pub async fn oauth_confirm(
         )
             .into_response();
     }
+    if mcp_sponsor_only() && !afdian_bound(&st, &id.site_user) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail":"MCP 是爱发电赞助者专享：请先在「设置 → 爱发电赞助」里绑定赞助订单号。"})),
+        )
+            .into_response();
+    }
     let code = random_b64(32);
-    OAUTH_CODES.insert(code.clone(),json!({"user":id.site_user,"challenge":s(body.get("code_challenge")),"method":s(body.get("code_challenge_method")),"redirect":red,"client_id":s(body.get("client_id")),"exp":now()+600}));
+    OAUTH_CODES.insert(code.clone(),json!({"user":id.site_user,"challenge":s(body.get("code_challenge")),"method":if s(body.get("code_challenge_method")).eq_ignore_ascii_case("s256"){"S256".to_string()}else{"plain".to_string()},"redirect":red,"client_id":s(body.get("client_id")),"exp":now()+600}));
     let sep = if red.contains('?') { "&" } else { "?" };
     let mut target = format!("{red}{sep}code={code}");
     let state = s(body.get("state"));
@@ -5665,12 +6273,91 @@ pub async fn oauth_confirm(
         target.push_str("&state=");
         target.push_str(&url::form_urlencoded::byte_serialize(state.as_bytes()).collect::<String>())
     }
-    Json(json!({"redirect_uri":target})).into_response()
+    let base = public_base(&headers);
+    target.push_str("&iss=");
+    target.push_str(&url::form_urlencoded::byte_serialize(base.as_bytes()).collect::<String>());
+    Json(json!({"redirect":target})).into_response()
 }
-pub async fn oauth_token(State(st): State<AppState>, req: Request<Body>) -> Response {
-    let bytes = axum::body::to_bytes(req.into_body(), 65536)
-        .await
-        .unwrap_or_default();
+fn oauth_token_error(status: StatusCode, code: &str, desc: &str) -> Response {
+    let mut resp = (status, Json(json!({"error":code,"error_description":desc}))).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
+}
+async fn mcp_verify_aura_account(st: &AppState, user: &str, pass: &str) -> bool {
+    let u = norm_user(user);
+    if u.is_empty() || pass.is_empty() {
+        return false;
+    }
+    let users = st.store.doc("site_users.json");
+    if site_user(&users, &u).is_some() {
+        return verify_pw(&users, &u, pass);
+    }
+    let Ok((raw, captured)) = st.jm.login(&u, pass).await else {
+        return false;
+    };
+    let salt = random_b64(16);
+    let sb = general_purpose::STANDARD
+        .decode(&salt)
+        .unwrap_or_else(|_| salt.as_bytes().to_vec());
+    let h = hash_pw(pass, &sb);
+    st.store.update("site_users.json", json!({"v":1,"users":{}}), true, |d| {
+        let users = site_users_map_mut(d);
+        users.insert(
+            u.clone(),
+            json!({"salt_b64":general_purpose::STANDARD.encode(&sb),"hash_b64":general_purpose::STANDARD.encode(h),"is_admin":false,"created_at":now()}),
+        );
+    });
+    migrate_op_yml_credentials(st, &u);
+    cred_set(st, &u, &u, pass);
+    st.store.write_cookies(&u, &captured);
+    migrate_legacy_cookies(st, &u);
+    jm_profile_store(st, &u, &raw);
+    true
+}
+pub async fn oauth_token(
+    State(st): State<AppState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    req: Request<Body>,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let ip = parts
+        .headers
+        .get("x-forwarded-for")
+        .and_then(|x| x.to_str().ok())
+        .and_then(|x| x.split(',').next())
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| addr.ip().to_string());
+    static OAUTH_TOKEN_RATE: once_cell::sync::Lazy<dashmap::DashMap<String, Vec<i64>>> =
+        once_cell::sync::Lazy::new(dashmap::DashMap::new);
+    if OAUTH_TOKEN_RATE.len() >= 4096 {
+        OAUTH_TOKEN_RATE.clear();
+    }
+    let cutoff = now() - 60;
+    let mut hits = OAUTH_TOKEN_RATE
+        .entry(format!("oauth-token:{ip}"))
+        .or_default();
+    hits.retain(|x| *x > cutoff);
+    if hits.len() >= 60 {
+        let mut resp =
+            oauth_token_error(StatusCode::TOO_MANY_REQUESTS, "slow_down", "请求过于频繁");
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return resp;
+    }
+    hits.push(now());
+    drop(hits);
+
+    let auth = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|x| x.to_str().ok())
+        .map(str::to_string);
+    let bytes = axum::body::to_bytes(body, 65536).await.unwrap_or_default();
     let txt = String::from_utf8_lossy(&bytes);
     let mut map: HashMap<String, String> = HashMap::new();
     if txt.trim_start().starts_with('{') {
@@ -5684,49 +6371,120 @@ pub async fn oauth_token(State(st): State<AppState>, req: Request<Body>) -> Resp
             map.insert(k.into_owned(), v.into_owned());
         }
     }
-    if map.get("grant_type").cloned().unwrap_or_default() != "authorization_code" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"unsupported_grant_type"})),
-        )
-            .into_response();
-    }
-    let code = map.get("code").cloned().unwrap_or_default();
-    let Some((_, rec)) = OAUTH_CODES.remove(&code) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"invalid_grant"})),
-        )
-            .into_response();
-    };
-    if i(rec.get("exp")) < now() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"invalid_grant"})),
-        )
-            .into_response();
-    }
-    let challenge = s(rec.get("challenge"));
-    if !challenge.is_empty() {
-        let verifier = map.get("code_verifier").cloned().unwrap_or_default();
-        let calc = if s(rec.get("method")) == "S256" {
-            use sha2::Digest;
-            general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
-        } else {
-            verifier
-        };
-        if calc != challenge {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":"invalid_grant"})),
-            )
-                .into_response();
+    match map.get("grant_type").map(String::as_str).unwrap_or("") {
+        "authorization_code" => {
+            let code = map.get("code").cloned().unwrap_or_default();
+            if code.is_empty() {
+                return oauth_token_error(StatusCode::BAD_REQUEST, "invalid_request", "缺少 code");
+            }
+            let Some((_, rec)) = OAUTH_CODES.remove(&code) else {
+                return oauth_token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "授权码无效或已被使用",
+                );
+            };
+            if i(rec.get("exp")) < now() {
+                return oauth_token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "授权码已过期，请重新授权",
+                );
+            }
+            let redirect = map.get("redirect_uri").cloned().unwrap_or_default();
+            if !redirect.is_empty() && redirect != s(rec.get("redirect")) {
+                return oauth_token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "redirect_uri 与授权时不一致",
+                );
+            }
+            let challenge = s(rec.get("challenge"));
+            if !challenge.is_empty() {
+                let verifier = map.get("code_verifier").cloned().unwrap_or_default();
+                let calc = if s(rec.get("method")).eq_ignore_ascii_case("s256") {
+                    use sha2::Digest;
+                    general_purpose::URL_SAFE_NO_PAD
+                        .encode(sha2::Sha256::digest(verifier.as_bytes()))
+                } else {
+                    verifier
+                };
+                if calc != challenge {
+                    return oauth_token_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "code_verifier 校验失败",
+                    );
+                }
+            } else if mcp_require_auth() {
+                return oauth_token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "缺少 code_challenge",
+                );
+            }
+            let user = s(rec.get("user"));
+            if mcp_sponsor_only() && !afdian_bound(&st, &user) {
+                return oauth_token_error(
+                    StatusCode::FORBIDDEN,
+                    "access_denied",
+                    "该账号不是爱发电赞助者：请先在站点「设置」里绑定赞助订单号",
+                );
+            }
+            let token = create_session(&st.store, &user);
+            let mut resp = Json(json!({"access_token":token,"token_type":"Bearer","expires_in":604800,"scope":"mcp"})).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            resp
         }
+        "client_credentials" => {
+            let mut client_id = String::new();
+            let mut secret = String::new();
+            if let Some(auth) = auth.as_deref().and_then(|x| x.strip_prefix("Basic ")) {
+                if let Ok(raw) = general_purpose::STANDARD.decode(auth) {
+                    if let Ok(txt) = String::from_utf8(raw) {
+                        if let Some((u, p)) = txt.split_once(':') {
+                            client_id = u.to_string();
+                            secret = p.to_string();
+                        }
+                    }
+                }
+            }
+            if client_id.is_empty() {
+                client_id = map.get("client_id").cloned().unwrap_or_default();
+                secret = map.get("client_secret").cloned().unwrap_or_default();
+            }
+            if !mcp_verify_aura_account(&st, &client_id, &secret).await {
+                return oauth_token_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_client",
+                    "账号或密码不正确",
+                );
+            }
+            let user = norm_user(&client_id);
+            if mcp_sponsor_only() && !afdian_bound(&st, &user) {
+                return oauth_token_error(
+                    StatusCode::FORBIDDEN,
+                    "access_denied",
+                    "该账号不是爱发电赞助者：请先在站点「设置」里绑定赞助订单号",
+                );
+            }
+            let token = create_session(&st.store, &user);
+            let mut resp = Json(json!({"access_token":token,"token_type":"Bearer","expires_in":604800,"scope":"mcp"})).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            resp
+        }
+        _ => oauth_token_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "仅支持 authorization_code 与 client_credentials",
+        ),
     }
-    let user = s(rec.get("user"));
-    let token = create_session(&st.store, &user);
-    Json(json!({"access_token":token,"token_type":"Bearer","expires_in":604800,"scope":"mcp"}))
-        .into_response()
 }
 
 fn jm_profile_store(st: &AppState, identity: &str, raw: &Value) {
@@ -5819,6 +6577,15 @@ fn find_daily_id(v: &Value) -> String {
 
 static BIKA_REG_TASKS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
     once_cell::sync::Lazy::new(|| dashmap::DashMap::new());
+fn bika_birthday() -> String {
+    use chrono::Datelike;
+    let d = chrono::Utc::now().date_naive();
+    let year = d.year() - 20;
+    chrono::NaiveDate::from_ymd_opt(year, d.month(), d.day())
+        .or_else(|| chrono::NaiveDate::from_ymd_opt(year, 2, 28))
+        .map(|x| x.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "2000-01-01".into())
+}
 fn rand_alnum(n: usize) -> String {
     const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut b = vec![0u8; n];
@@ -5833,7 +6600,7 @@ fn bika_reg_fields() -> (String, String, String, Value) {
     let email = format!("{base}{day}u");
     let password = format!("{base}{day}p");
     let name = format!("web{base}{day}");
-    let body = json!({"name":name,"email":email,"password":password,"question1":rand_alnum(6),"answer1":rand_alnum(9),"question2":rand_alnum(6),"answer2":rand_alnum(9),"question3":rand_alnum(7),"answer3":rand_alnum(8),"birthday":"2000-01-01","gender":"bot"});
+    let body = json!({"name":name,"email":email,"password":password,"question1":rand_alnum(6),"answer1":rand_alnum(9),"question2":rand_alnum(6),"answer2":rand_alnum(9),"question3":rand_alnum(7),"answer3":rand_alnum(8),"birthday":bika_birthday(),"gender":"bot"});
     (email, name, password, body)
 }
 fn bika_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
@@ -5970,4 +6737,35 @@ pub async fn v2_password(State(_): State<AppState>, Path(_src): Path<String>) ->
 }
 pub async fn v2_avatar(State(_): State<AppState>, Path(_src): Path<String>) -> Json<Value> {
     fail(1002, "Not supported")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn favorite_adaptation_normalizes_folders_and_content() {
+        let raw = json!({
+            "content":[{"id":"123","name":"T","author":["A"],"category":{"title":"C"}}],
+            "folder_list":[{"FID":"9","name":"N"}],
+            "total":"21","count":"20"
+        });
+        let v = adapt_favorites(&raw);
+        assert_eq!(v["content"][0]["album_id"], "123");
+        assert_eq!(v["content"][0]["image"], cover_url("123"));
+        assert_eq!(v["folders"][0]["id"], "9");
+        assert_eq!(v["pages"], 2);
+    }
+    #[test]
+    fn novel_favorite_adaptation_normalizes_folders() {
+        let raw = json!({
+            "list":[{"novel_id":"55","title":"N"}],
+            "folder_list":[{"id":"7","name":"F"}],
+            "total":1,
+            "count":20
+        });
+        let v = adapt_novel_favorites(&raw);
+        assert_eq!(v["content"][0]["novel_id"], "55");
+        assert_eq!(v["content"][0]["image"], novel_cover_url("55"));
+        assert_eq!(v["folders"][0]["name"], "F");
+    }
 }
