@@ -32,6 +32,7 @@ import TrendingUpOutlinedIcon from '@mui/icons-material/TrendingUpOutlined'
 import VpnKeyIcon from '@mui/icons-material/VpnKey'
 import { parseChangelog, serializeChangelog, type ChangelogEntry } from '../changelog'
 import { CenterLoading, SectionTitle } from '../components'
+import { PollsAdmin } from '../components/PollsAdmin'
 import { useToast } from '../toast'
 
 interface ContentBlock {
@@ -790,6 +791,8 @@ export default function Sliverwhale() {
           )
         })}
       </Stack>
+
+      <PollsAdmin />
     </Box>
   )
 }

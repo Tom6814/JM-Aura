@@ -3,6 +3,7 @@ mod bika;
 mod download;
 mod img;
 mod jm;
+mod polls;
 mod s2t;
 mod state;
 mod stats;
@@ -147,6 +148,21 @@ pub fn build_app(st: AppState) -> Router {
             get(sw_content_list).post(sw_content_save),
         )
         .route("/api/sliverwhale/content/{key}", delete(sw_content_delete))
+        .route("/api/polls", get(polls::polls_list))
+        .route("/api/polls/{id}", get(polls::poll_get))
+        .route("/api/polls/{id}/mine", get(polls::poll_mine))
+        .route(
+            "/api/polls/{id}/vote",
+            post(polls::poll_vote).delete(polls::poll_unvote),
+        )
+        .route(
+            "/api/sliverwhale/polls",
+            get(polls::sw_polls_list).post(polls::sw_polls_save),
+        )
+        .route(
+            "/api/sliverwhale/polls/{id}",
+            delete(polls::sw_polls_delete),
+        )
         .route("/api/afdian/sponsors", get(afdian_sponsors))
         .route(
             "/api/afdian/binding",
@@ -307,7 +323,7 @@ mod tests {
     use axum::http::{header, Request, StatusCode};
     use image::ImageEncoder;
     use serde_json::Value;
-    use std::net::IpAddr;
+    use std::net::{IpAddr, SocketAddr};
     use tower::ServiceExt;
 
     fn test_state() -> (AppState, std::path::PathBuf) {
@@ -479,6 +495,134 @@ mod tests {
             assert!(r.headers().get(header::SET_COOKIE).is_none());
         }
         assert_eq!(st.online.len(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn poll_vote_mine_unvote_and_public_shape() {
+        let (st, dir) = test_state();
+        st.store.update(
+            "polls.json",
+            serde_json::json!({"v":1,"polls":{}}),
+            true,
+            |doc| {
+                doc.as_object_mut().unwrap().insert(
+                    "polls".into(),
+                    serde_json::json!({
+                        "test-poll": {
+                            "id":"test-poll",
+                            "title":"测试投票",
+                            "description":"",
+                            "options":[
+                                {"id":"o1","text":"A"},
+                                {"id":"o2","text":"B"}
+                            ],
+                            "multiple":false,
+                            "max_choices":1,
+                            "experimental":true,
+                            "enabled":true,
+                            "created_at":1,
+                            "updated_at":1,
+                            "ends_at":0,
+                            "votes":{"o1":0,"o2":0},
+                            "voters":{}
+                        }
+                    }),
+                );
+            },
+        );
+        let app = build_app(st);
+        let cookie = "jm_aura_gid=polltestguest";
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/polls/test-poll/vote")
+                    .header(header::COOKIE, cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(Body::from(r#"{"option_ids":["o1"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v.pointer("/data/poll/options/0/votes")
+                .and_then(|x| x.as_i64()),
+            Some(1)
+        );
+        assert!(
+            v.pointer("/data/poll/voters").is_none(),
+            "public poll must not expose voter keys"
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/polls/test-poll/mine")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v.pointer("/data/vote/options/0").and_then(|x| x.as_str()),
+            Some("o1")
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/polls/test-poll/vote")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v.pointer("/data/poll/options/0/votes")
+                .and_then(|x| x.as_i64()),
+            Some(0)
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sliverwhale/polls")
+                    .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(dir);
     }
 

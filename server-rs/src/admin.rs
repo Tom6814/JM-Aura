@@ -86,7 +86,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     }
     diff == 0
 }
-fn no_store(mut r: Response) -> Response {
+pub(crate) fn no_store(mut r: Response) -> Response {
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
@@ -100,7 +100,7 @@ fn no_store(mut r: Response) -> Response {
     );
     r
 }
-fn hidden() -> Response {
+pub(crate) fn hidden() -> Response {
     no_store(StatusCode::NOT_FOUND.into_response())
 }
 fn parse_cookie(h: &HeaderMap, name: &str) -> String {
@@ -117,10 +117,10 @@ fn parse_cookie(h: &HeaderMap, name: &str) -> String {
     }
     String::new()
 }
-fn ip_key(addr: SocketAddr) -> String {
+pub(crate) fn ip_key(addr: SocketAddr) -> String {
     addr.ip().to_string()
 }
-fn ip_hash(ip: &str) -> String {
+pub(crate) fn ip_hash(ip: &str) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(
         format!("jm-aura-admin-ip\0{ip}").as_bytes(),
@@ -151,7 +151,7 @@ fn cleanup_sessions() {
     }
 }
 #[derive(Clone)]
-enum AdminAuth {
+pub(crate) enum AdminAuth {
     Bearer,
     Session { csrf: String },
 }
@@ -163,7 +163,7 @@ fn bearer_token(h: &HeaderMap) -> String {
         .trim()
         .to_string()
 }
-fn admin_auth(h: &HeaderMap, write: bool, ip: &str) -> Option<AdminAuth> {
+pub(crate) fn admin_auth(h: &HeaderMap, write: bool, ip: &str) -> Option<AdminAuth> {
     if !admin_enabled() {
         return None;
     }
@@ -195,13 +195,13 @@ fn admin_auth(h: &HeaderMap, write: bool, ip: &str) -> Option<AdminAuth> {
     }
     Some(AdminAuth::Session { csrf: sess.csrf })
 }
-fn csrf_for(auth: &AdminAuth) -> String {
+pub(crate) fn csrf_for(auth: &AdminAuth) -> String {
     match auth {
         AdminAuth::Bearer => String::new(),
         AdminAuth::Session { csrf } => csrf.clone(),
     }
 }
-fn admin_audit(st: &AppState, line: &str) {
+pub(crate) fn admin_audit(st: &AppState, line: &str) {
     static MU: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
     let _g = MU.lock().unwrap_or_else(|e| e.into_inner());
     let path = st.store.path("admin_audit.log");
@@ -235,7 +235,7 @@ fn normalize_text(x: &str) -> String {
         .trim()
         .to_string()
 }
-fn valid_key(key: &str) -> bool {
+pub(crate) fn valid_key(key: &str) -> bool {
     key.len() >= 2
         && key.len() <= 32
         && key

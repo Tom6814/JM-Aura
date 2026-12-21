@@ -1,5 +1,17 @@
 use super::*;
 
+// 图片失败短缓存：上游确实存在一批「404 / 200 但空 body / HTML」的坏图。
+// 不缓存失败时，前端重试与爬虫会把同一个坏 URL 反复打穿到上游；这里只缓存
+// 很小的错误对象，命中后仍在后端直接返回同样的错误，不把 5xx 交给 CDN 缓存。
+static IMAGE_NEGATIVE_CACHE: once_cell::sync::Lazy<
+    moka::sync::Cache<String, (i64, i64, StatusCode, String)>,
+> = once_cell::sync::Lazy::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(20_000)
+        .time_to_live(Duration::from_secs(15 * 60))
+        .build()
+});
+
 pub async fn fetch_jm_image(st: &AppState, url: &str) -> Result<Arc<(Bytes, String)>, String> {
     let mut urls = vec![url.to_string()];
     if let Ok(u) = url::Url::parse(url) {
@@ -31,6 +43,32 @@ fn img_error_resp(status: StatusCode, msg: &str) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
+
+fn negative_ttl(err: &str) -> i64 {
+    // 404 与「无效图片」在一刻钟内基本不会变好；429/超时/5xx 只短暂吸收重试风暴。
+    if err.starts_with("HTTP 404") || err.contains("invalid image") || err.contains("not an image")
+    {
+        15 * 60
+    } else if err.starts_with("HTTP 429") || err.contains("timeout") {
+        30
+    } else {
+        90
+    }
+}
+
+fn negative_lookup(key: &str) -> Option<Response> {
+    let (at, ttl, status, msg) = IMAGE_NEGATIVE_CACHE.get(key)?;
+    if now() - at > ttl {
+        IMAGE_NEGATIVE_CACHE.invalidate(key);
+        return None;
+    }
+    Some(img_error_resp(status, &msg))
+}
+
+fn negative_store(key: String, status: StatusCode, err: &str) {
+    let msg: String = err.chars().take(160).collect();
+    IMAGE_NEGATIVE_CACHE.insert(key, (now(), negative_ttl(err), status, msg));
+}
 pub fn is_allowed_jm_image_domain(d: &str) -> bool {
     IMAGE_DOMAINS
         .iter()
@@ -49,9 +87,16 @@ pub async fn image_proxy(
         return img_error_resp(StatusCode::BAD_REQUEST, &e);
     }
     let w = qi(&q, "w", 0).clamp(0, 1600) as u32;
+    let neg_key = format!("img:{url}");
+    if let Some(r) = negative_lookup(&neg_key) {
+        return r;
+    }
     let raw = match fetch_jm_image(&st, &url).await {
         Ok(x) => x,
-        Err(e) => return img_error_resp(StatusCode::BAD_GATEWAY, &e),
+        Err(e) => {
+            negative_store(neg_key, StatusCode::BAD_GATEWAY, &e);
+            return img_error_resp(StatusCode::BAD_GATEWAY, &e);
+        }
     };
     if !is_allowed_image_content_type(&raw.1) {
         return img_error_resp(
@@ -90,6 +135,10 @@ pub async fn chapter_image(
     Path((photo, name)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let neg_key = format!("chapter:{photo}:{name}");
+    if let Some(r) = negative_lookup(&neg_key) {
+        return r;
+    }
     let mut domains = vec![];
     let d = qv(&q, "domain", "");
     if is_allowed_jm_image_domain(&d) {
@@ -113,14 +162,13 @@ pub async fn chapter_image(
         }
     }
     let Some(raw) = raw else {
-        return img_error_resp(
-            StatusCode::BAD_GATEWAY,
-            &if last.is_empty() {
-                String::from("Image not found")
-            } else {
-                last
-            },
-        );
+        let err = if last.is_empty() {
+            String::from("Image not found")
+        } else {
+            last
+        };
+        negative_store(neg_key, StatusCode::BAD_GATEWAY, &err);
+        return img_error_resp(StatusCode::BAD_GATEWAY, &err);
     };
     let eps = photo.parse::<i64>().unwrap_or(0);
     let sid = qi(&q, "scramble", 0);

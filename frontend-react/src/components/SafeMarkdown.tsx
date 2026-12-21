@@ -4,6 +4,7 @@ import Box from '@mui/material/Box'
 import Divider from '@mui/material/Divider'
 import Link from '@mui/material/Link'
 import Typography from '@mui/material/Typography'
+import { PollEmbedBlock } from './PollEmbedBlock'
 
 // 运营内容的唯一渲染出口：自写 Markdown + 白名单 HTML，绝不走 innerHTML。
 // 独立模块让公告、关于和更新日志按需共享解析器，不把弹窗代码带进更新日志。
@@ -305,9 +306,10 @@ const HR_RE = /^(?:-{3,}|\*{3,}|_{3,})$/
 const UL_RE = /^[-*+]\s+/
 const OL_RE = /^\d+\.\s+/
 const HEADING_RE = /^(#{1,6})\s+(.*)$/
+const VOTE_RE = /^\{\{vote:([A-Za-z0-9_-]{2,32})\}\}$/
 
 function isBlockStart(line: string): boolean {
-  return HEADING_RE.test(line) || line.startsWith('>') || UL_RE.test(line) || OL_RE.test(line) || HR_RE.test(line)
+  return VOTE_RE.test(line) || HEADING_RE.test(line) || line.startsWith('>') || UL_RE.test(line) || OL_RE.test(line) || HR_RE.test(line)
 }
 
 function renderMarkdown(src: string): ReactNode {
@@ -321,6 +323,13 @@ function renderMarkdown(src: string): ReactNode {
   while (i < lines.length) {
     const trimmed = lines[i].trim()
     if (!trimmed) {
+      i += 1
+      continue
+    }
+
+    const vote = VOTE_RE.exec(trimmed)
+    if (vote) {
+      blocks.push(<PollEmbedBlock key={bkey()} id={vote[1]} />)
       i += 1
       continue
     }

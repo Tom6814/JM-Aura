@@ -86,6 +86,7 @@ const NovelDetail = lazy(() => import('./pages/NovelDetail'))
 const NovelReader = lazy(() => import('./pages/NovelReader'))
 const About = lazy(() => import('./pages/About'))
 const Updates = lazy(() => import('./pages/Updates'))
+const Votes = lazy(() => import('./pages/Votes'))
 // 运营后台仍然走主站同一套 MUI/主题/导航，但独立懒加载；普通用户不会下载这块代码。
 const Sliverwhale = lazy(() => import('./pages/Sliverwhale'))
 
@@ -109,6 +110,7 @@ const JM_PAGES: Array<[string, ReactNode]> = [
   ['history', <AuraHistory />],
   ['downloads', <Downloads />],
   ['settings', <Settings />],
+  ['votes', <Votes />],
   ['mcp', <McpPage />],
   // OAuth 授权页：由 /api/mcp/oauth/authorize 重定向进来，不是导航入口
   ['oauth/authorize', <OAuthAuthorize />],
@@ -128,6 +130,7 @@ const BIKA_PAGES: Array<[string, ReactNode]> = [
   ['history', <AuraHistory />],
   ['downloads', <Downloads />],
   ['settings', <Settings />],
+  ['votes', <Votes />],
   ['mcp', <McpPage />],
   ['updates', <Updates />],
   ['about', <About />],

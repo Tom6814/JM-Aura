@@ -121,6 +121,8 @@ impl Dl {
         }
     }
     pub fn restore(&self, st: &crate::state::Store) {
+        let mut stale_completed = vec![];
+        let mut interrupted = vec![];
         for (k, v) in st
             .doc("download_tasks.json")
             .as_object()
@@ -138,8 +140,35 @@ impl Dl {
                 x.as_object_mut()
                     .unwrap()
                     .insert("message".into(), json!("服务重启，任务中断"));
+                interrupted.push(k.clone());
+            }
+            // 迁移或磁盘清理后，completed 但 zip 已不存在的记录只会给用户一个
+            // 必然失败的下载按钮。启动时剪掉这些悬空记录；真正的 zip 与任务不动。
+            if x.get("status").and_then(|v| v.as_str()) == Some("completed")
+                && x.get("zip_path")
+                    .and_then(|v| v.as_str())
+                    .map(|p| !p.is_empty() && !std::path::Path::new(p).exists())
+                    .unwrap_or(false)
+            {
+                stale_completed.push(k);
+                continue;
             }
             self.tasks.insert(k, x);
+        }
+        if !stale_completed.is_empty() || !interrupted.is_empty() {
+            st.update("download_tasks.json", json!({}), true, |doc| {
+                if let Some(obj) = doc.as_object_mut() {
+                    for k in &stale_completed {
+                        obj.remove(k);
+                    }
+                    for k in &interrupted {
+                        if let Some(task) = obj.get_mut(k).and_then(|x| x.as_object_mut()) {
+                            task.insert("status".into(), json!("failed"));
+                            task.insert("message".into(), json!("服务重启，任务中断"));
+                        }
+                    }
+                }
+            });
         }
     }
     pub fn spawn_cleanup(&self) {
@@ -260,6 +289,42 @@ fn publ(t: &Value, src: &str) -> Value {
 pub fn public(t: &Value, src: &str) -> Value {
     publ(t, src)
 }
+async fn fetch_download_image(st: &AppState, url: &str) -> Result<Arc<(Bytes, String)>, String> {
+    let mut last = "image fetch failed".to_string();
+    let is_jm = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(crate::api::is_allowed_jm_image_domain))
+        .unwrap_or(false);
+    // JM 图床已经在一次尝试内轮询多个域名；哔咔/其它直链没有备用域名，
+    // 生产上偶发 3 秒超时会让上千页的大任务直接失败，所以对这类直链做短退避重试。
+    let attempts = if is_jm { 1 } else { 3 };
+    for attempt in 0..attempts {
+        let timeout = if attempt == 0 { 3 } else { 6 };
+        match st.img.fetch_fast(url, timeout).await {
+            Ok(x) => return Ok(x),
+            Err(firsterr) => {
+                last = firsterr;
+                if is_jm {
+                    for host in IMAGE_DOMAINS.iter().skip(1) {
+                        let alt = url.replacen(IMAGE_DOMAINS[0], host, 1);
+                        if alt == url {
+                            break;
+                        }
+                        match st.img.fetch_fast(&alt, 3).await {
+                            Ok(x) => return Ok(x),
+                            Err(e) => last = e,
+                        }
+                    }
+                }
+            }
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt as u64 + 1))).await;
+        }
+    }
+    Err(last)
+}
+
 pub async fn run_comic_task(st: AppState, task_id: String) {
     let _permit = st.dl.sem.clone().acquire_owned().await.unwrap();
     let Some(t) = st.dl.tasks.get(&task_id).map(|x| x.clone()) else {
@@ -395,27 +460,7 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
                 let st = st.clone();
                 let lossless = lossless;
                 async move {
-                    let raw = match st.img.fetch_fast(&url, 3).await {
-                        Ok(x) => x,
-                        Err(firsterr) => {
-                            let mut last = firsterr;
-                            let mut found = None;
-                            for host in IMAGE_DOMAINS.iter().skip(1) {
-                                let alt = url.replacen(IMAGE_DOMAINS[0], host, 1);
-                                if alt == url {
-                                    break;
-                                }
-                                match st.img.fetch_fast(&alt, 3).await {
-                                    Ok(x) => {
-                                        found = Some(x);
-                                        break;
-                                    }
-                                    Err(e) => last = e,
-                                }
-                            }
-                            found.ok_or(last)?
-                        }
-                    };
+                    let raw = fetch_download_image(&st, &url).await?;
                     let mut out = raw.0.clone();
                     let mut ext = name.rsplit('.').next().unwrap_or("jpg").to_string();
                     let num = crate::img::segnum(eps, sid, name.split('.').next().unwrap_or(&name));

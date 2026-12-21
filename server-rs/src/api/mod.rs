@@ -413,6 +413,7 @@ fn mime(path: &str) -> &'static str {
         "css" => "text/css; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "ico" => "image/x-icon",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "woff2" => "font/woff2",
@@ -481,6 +482,8 @@ pub async fn spa(State(_): State<AppState>, req: Request<Body>) -> Response {
             "no-cache"
         } else if p.starts_with("assets/") {
             "public, max-age=31536000, immutable"
+        } else if p == "service-worker.js" {
+            "no-cache"
         } else {
             "public, max-age=3600"
         }),
