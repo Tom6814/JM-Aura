@@ -92,7 +92,7 @@ export function CopyAccountPanel() {
       ) : (
         <Stack spacing={1.5}>
           <Typography variant="body2" color="text.secondary">
-            登录你自己的拷贝漫画账号后即可使用云端收藏和评论浏览；账号绑定在当前 Aura 账号下，App 登录后会自动继承。
+            登录你自己的拷贝漫画账号后即可使用云端收藏和评论浏览；账号绑定在当前 Aura 账号下。
           </Typography>
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
             <TextField
