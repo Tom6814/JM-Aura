@@ -219,9 +219,9 @@ export default function Reader() {
             sx={{ width: '100%', display: 'flex', justifyContent: 'center', bgcolor: '#000', lineHeight: 0, fontSize: 0 }}
           >
             <DscImage
-              src={page.url || chapterImageUrl(chapterId, page.name, imgDomain)}
+              src={page.url || (d?.source === 'jm' ? chapterImageUrl(chapterId, page.name, imgDomain) : page.fallback_url)}
               fallbackSrc={page.fallback_url || undefined}
-              serverSrc={page.url ? undefined : chapterImageServerUrl(chapterId, page.name, imgDomain, scrambleId)}
+              serverSrc={!page.url && d?.source === 'jm' ? chapterImageServerUrl(chapterId, page.name, imgDomain, scrambleId) : undefined}
               comicId={chapterId}
               scrambleId={scrambleId}
               index={i}
@@ -241,10 +241,11 @@ export default function Reader() {
     for (let i = limit; i < Math.min(pages.length, limit + 2); i++) {
       const page = pages[i]
       if (!page) continue
-      const src = page.url || chapterImageUrl(chapterId, page.name, imgDomain)
+      const src = page.url || (d?.source === 'jm' ? chapterImageUrl(chapterId, page.name, imgDomain) : page.fallback_url)
+      if (!src) continue
       prefetchImage(preferredImageUrl(src, page.fallback_url || undefined))
     }
-  }, [pages, limit, chapterId, imgDomain])
+  }, [pages, limit, chapterId, imgDomain, d?.source])
 
   // 所有设置改动都走这里：标记「用户动过」，供远端套用/回写判断。
   const applySetting = (patch: Partial<ReaderSettings>) => {
