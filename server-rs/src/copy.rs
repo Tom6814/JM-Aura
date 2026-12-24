@@ -223,6 +223,8 @@ impl Copy {
             auth_http: Client::builder()
                 .user_agent(UA)
                 .use_native_tls()
+                .no_gzip()
+                .no_brotli()
                 .pool_max_idle_per_host(4)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .tcp_keepalive(Duration::from_secs(30))
