@@ -194,10 +194,17 @@ function navBrowseFor(kind: SourceKind): NavItem[] {
   return NAV_BROWSE.filter((i) => !hidden.has(i.to))
 }
 
+function navMineFor(kind: SourceKind): NavItem[] {
+  const hidden = NAV_SOURCE_HIDDEN[kind]
+  return NAV_MINE.filter((i) => !hidden.has(i.to))
+}
+
 // 底部栏 / 导航栏最多 5 个目的地（M3 规范），其余入口收进「更多」抽屉
 function navPrimaryFor(kind: SourceKind): NavItem[] {
   const browse = navBrowseFor(kind)
-  return [browse[0], browse[1], browse[2], NAV_MINE[0]]
+  const mine = navMineFor(kind)
+  const accountEntry = mine.find((i) => i.to === '/favorites') ?? mine[0]
+  return [browse[0], browse[1], browse[2], accountEntry].filter((i): i is NavItem => Boolean(i))
 }
 
 function isActive(to: string, pathname: string): boolean {
@@ -394,7 +401,7 @@ function DrawerContent({ onNavigate }: { onNavigate?: () => void }) {
         <NavListItems items={navBrowseFor(kind)} onNavigate={onNavigate} />
         <Divider sx={{ mx: 3, mt: 1.5, opacity: 0.7 }} />
         <SectionLabel>我的</SectionLabel>
-        <NavListItems items={NAV_MINE} onNavigate={onNavigate} />
+        <NavListItems items={navMineFor(kind)} onNavigate={onNavigate} />
       </Box>
     </Box>
   )
