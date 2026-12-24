@@ -2,8 +2,10 @@ use crate::util::{arr, i, s, tags};
 use futures::future::join_all;
 use moka::future::Cache;
 use rand::Rng;
-use reqwest::Client;
+use base64::{engine::general_purpose, Engine as _};
+use reqwest::{Client, Method};
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::{sync::Arc, time::Duration};
 
 const DEFAULT_BASES: &[&str] = &[
@@ -15,6 +17,19 @@ const DEFAULT_BASES: &[&str] = &[
 const PAGE_SIZE: i64 = 18;
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const APP_UA: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.5735.196 Mobile Safari/537.36 iDOKit/1.0.0 RSSX/1.0.0";
+
+static FAV_QUERY_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Option<i64>>> =
+    once_cell::sync::Lazy::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(10000)
+            .time_to_live(Duration::from_secs(60))
+            .build()
+    });
+
+fn fav_query_key(token: &str, comic: &str) -> String {
+    let token_hash = hex::encode(sha2::Sha256::digest(token.as_bytes()));
+    format!("{token_hash}:{comic}")
+}
 
 #[derive(Clone)]
 pub struct Copy {
@@ -78,11 +93,17 @@ fn anti_piracy(msg: &str) -> bool {
 
 async fn copy_request_json(
     http: &Client,
+    method: Method,
     url: &str,
     query: &[(String, String)],
+    form: Option<&[(String, String)]>,
+    token: Option<&str>,
     app_fallback: bool,
 ) -> Result<Value, String> {
-    let mut req = http.get(url).query(query).timeout(Duration::from_secs(8));
+    let mut req = http
+        .request(method, url)
+        .query(query)
+        .timeout(Duration::from_secs(8));
     if app_fallback {
         req = req
             .header("Accept", "application/json")
@@ -91,6 +112,7 @@ async fn copy_request_json(
             .header("region", "0")
             .header("webp", "0")
             .header("platform", "1")
+            .header("x-requested-with", "com.manga2020.app")
             .header("User-Agent", APP_UA);
     } else {
         req = req
@@ -108,10 +130,29 @@ async fn copy_request_json(
             .header("platform", "1")
             .header("User-Agent", UA);
     }
+    if let Some(token) = token.filter(|x| !x.is_empty()) {
+        req = req.header("authorization", format!("Token {token}"));
+    }
+    if let Some(form) = form {
+        req = req
+            .header(
+                "Content-Type",
+                "application/x-www-form-urlencoded;charset=utf-8",
+            )
+            .body(url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(form.iter().cloned())
+                .finish());
+    }
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     let body = resp.bytes().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
+        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+            let detail = s(v.get("detail").or(v.get("message")));
+            if !detail.is_empty() {
+                return Err(format!("HTTP {status}: {detail}"));
+            }
+        }
         return Err(format!("HTTP {status}"));
     }
     serde_json::from_slice(&body).map_err(|e| e.to_string())
@@ -164,7 +205,14 @@ impl Copy {
             .map_err(|e| (*e).clone())
     }
 
-    async fn fetch_results(&self, path: &str, query: Vec<(String, String)>) -> Result<Value, String> {
+    async fn fetch_results_ex(
+        &self,
+        method: Method,
+        path: &str,
+        query: Vec<(String, String)>,
+        form: Option<Vec<(String, String)>>,
+        token: Option<&str>,
+    ) -> Result<Value, String> {
         let t = now();
         let mut bases = self.bases.as_ref().clone();
         bases.sort_by_key(|b| {
@@ -176,9 +224,23 @@ impl Copy {
         let mut last = "no copy api route".to_string();
         for base in bases {
             let url = format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'));
-            let mut v = match copy_request_json(&self.http, &url, &query, false).await {
+            let mut v = match copy_request_json(
+                &self.http,
+                method.clone(),
+                &url,
+                &query,
+                form.as_deref(),
+                token,
+                false,
+            )
+            .await
+            {
                 Ok(x) => x,
                 Err(e) => {
+                    // 401/403 是账号态问题，不是镜像故障；继续轮四个镜像只会放大请求并误伤熔断。
+                    if token.is_some() && (e.starts_with("HTTP 401") || e.starts_with("HTTP 403")) {
+                        return Err(e);
+                    }
                     last = e;
                     self.fail.insert(base.clone(), now() + 120);
                     continue;
@@ -187,7 +249,17 @@ impl Copy {
             if i(v.get("code")) != 200 {
                 let msg = s(v.get("message"));
                 if anti_piracy(&msg) {
-                    match copy_request_json(&self.http, &url, &query, true).await {
+                    match copy_request_json(
+                        &self.http,
+                        method.clone(),
+                        &url,
+                        &query,
+                        form.as_deref(),
+                        token,
+                        true,
+                    )
+                    .await
+                    {
                         Ok(x) => v = x,
                         Err(e) => {
                             last = e;
@@ -209,6 +281,10 @@ impl Copy {
             return Ok(v.get("results").cloned().unwrap_or(json!({})));
         }
         Err(last)
+    }
+
+    async fn fetch_results(&self, path: &str, query: Vec<(String, String)>) -> Result<Value, String> {
+        self.fetch_results_ex(Method::GET, path, query, None, None).await
     }
 
     async fn api(
@@ -452,6 +528,181 @@ impl Copy {
             "images":images,
             "raw":{"scramble_id":"0","album_id":comic,"photo_id":key,"title":s(ch.get("name"))},
         }))
+    }
+    pub async fn login(&self, username: &str, password: &str) -> Result<Value, String> {
+        let encoded = general_purpose::STANDARD.encode(format!("{password}-1729").as_bytes());
+        // 与 Breeze copyComic 插件保持一致：登录只提交 username/password/salt，不带额外查询或字段。
+        let form = vec![
+            ("username".into(), username.to_string()),
+            ("password".into(), encoded),
+            ("salt".into(), "1729".into()),
+        ];
+        let v = self
+            .fetch_results_ex(Method::POST, "/login", vec![], Some(form), None)
+            .await?;
+        if s(v.get("token")).is_empty() {
+            return Err("拷贝漫画登录成功但未返回 token".into());
+        }
+        Ok(v)
+    }
+
+    pub async fn member_info(&self, token: &str) -> Result<Value, String> {
+        self.fetch_results_ex(
+            Method::GET,
+            "/member/info",
+            vec![("platform".into(), "1".into())],
+            None,
+            Some(token),
+        )
+        .await
+    }
+
+    pub async fn comic_uuid(&self, comic: &str) -> Result<String, String> {
+        let raw = self.detail_raw(comic).await?;
+        let c = raw.get("comic").cloned().unwrap_or(raw);
+        let uuid = s(c.get("uuid"));
+        if uuid.is_empty() {
+            Err("拷贝漫画 uuid 暂时取不到".into())
+        } else {
+            Ok(uuid)
+        }
+    }
+
+    pub async fn favorite_collect_id_cached(&self, token: &str, comic: &str) -> Result<Option<i64>, String> {
+        let key = fav_query_key(token, comic);
+        if let Some(v) = FAV_QUERY_CACHE.get(&key) {
+            return Ok(v);
+        }
+        let v = self.favorite_collect_id(token, comic).await?;
+        FAV_QUERY_CACHE.insert(key, v);
+        Ok(v)
+    }
+
+    pub fn favorite_cache_set(token: &str, comic: &str, collect: Option<i64>) {
+        FAV_QUERY_CACHE.insert(fav_query_key(token, comic), collect);
+    }
+
+    pub async fn favorite_collect_id(&self, token: &str, comic: &str) -> Result<Option<i64>, String> {
+        let v = self
+            .fetch_results_ex(
+                Method::GET,
+                &format!("/comic2/{comic}/query"),
+                vec![("platform".into(), "1".into())],
+                None,
+                Some(token),
+            )
+            .await?;
+        let collect = i(v.get("collect"));
+        Ok((collect > 0).then_some(collect))
+    }
+
+    pub async fn add_favorite(&self, token: &str, comic: &str) -> Result<(), String> {
+        let uuid = self.comic_uuid(comic).await?;
+        self.fetch_results_ex(
+            Method::POST,
+            "/member/collect/comic",
+            vec![("platform".into(), "1".into())],
+            Some(vec![
+                ("comic_id".into(), uuid),
+                ("is_collect".into(), "1".into()),
+            ]),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_favorite(&self, token: &str, comic: &str) -> Result<(), String> {
+        let Some(collect) = self.favorite_collect_id(token, comic).await? else {
+            return Ok(());
+        };
+        self.fetch_results_ex(
+            Method::DELETE,
+            "/member/collect/comics",
+            vec![("platform".into(), "1".into())],
+            Some(vec![("ids".into(), collect.to_string())]),
+            Some(token),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn favorites(&self, token: &str, page: i64) -> Result<Value, String> {
+        let page = page.max(1);
+        let limit = 21i64;
+        let v = self
+            .fetch_results_ex(
+                Method::GET,
+                "/member/collect/comics",
+                vec![
+                    ("limit".into(), limit.to_string()),
+                    ("offset".into(), ((page - 1) * limit).to_string()),
+                    ("free_type".into(), "1".into()),
+                    ("ordering".into(), "-datetime_updated".into()),
+                    ("platform".into(), "1".into()),
+                ],
+                None,
+                Some(token),
+            )
+            .await?;
+        let mut items = vec![];
+        for row in arr(v.get("list")) {
+            let comic = row.get("comic").cloned().unwrap_or(Value::Null);
+            if let Some(mut x) = copy_summary(&comic) {
+                if let Some(obj) = x.as_object_mut() {
+                    obj.insert("collect_id".into(), row.get("uuid").cloned().unwrap_or(Value::Null));
+                }
+                items.push(x);
+            }
+        }
+        let total = i(v.get("total"));
+        let page_size = i(v.get("limit")).max(limit);
+        let pages = if total > 0 {
+            ((total + page_size - 1) / page_size).max(1)
+        } else {
+            page + i64::from(items.len() as i64 >= page_size)
+        };
+        Ok(json!({"items":items,"folders":[],"pages":pages,"total":total}))
+    }
+
+    pub async fn comments(&self, comic: &str, page: i64) -> Result<Value, String> {
+        let uuid = self.comic_uuid(comic).await?;
+        let page = page.max(1);
+        let limit = 10i64;
+        let v = self
+            .api(
+                &self.search_cache,
+                "/comments",
+                vec![
+                    ("comic_id".into(), uuid),
+                    ("reply_id".into(), String::new()),
+                    ("limit".into(), limit.to_string()),
+                    ("offset".into(), ((page - 1) * limit).to_string()),
+                    ("platform".into(), "1".into()),
+                ],
+            )
+            .await?;
+        let list = arr(v.get("list"))
+            .iter()
+            .map(|x| {
+                let content = s(x.get("comment"))
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                json!({
+                    "CID":s(x.get("id")),
+                    "nickname":s(x.get("user_name")),
+                    "username":s(x.get("user_name")),
+                    "avatar":Value::Null,
+                    "content":content,
+                    "created_at":s(x.get("create_at")),
+                    "likes":0,
+                    "reply_count":i(x.get("count")),
+                    "replys":[],
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"list":list,"total":i(v.get("total"))}))
     }
 }
 

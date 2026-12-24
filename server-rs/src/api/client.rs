@@ -312,6 +312,7 @@ pub async fn client_upstream_accounts(
     let jm_user = cred_user(&st, &id.site_user);
     bika_migrate_legacy(&st, &id.site_user);
     let (bika_user, _, bika_tok) = bika_cred_login(&st, &id.site_user);
+    let (copy_user, _, copy_tok) = copy_cred_login(&st, &id.site_user);
     env(json!({
         "jm":upstream_status(!jm_user.is_empty(),jm_user,&["favorites","comments","checkin","favoriteFolders"]),
         "bika":{
@@ -321,7 +322,13 @@ pub async fn client_upstream_accounts(
             "accountRequired":true,
             "expiredReason":if !bika_user.is_empty()&&bika_tok.is_empty(){"missing_token"}else{""},
         },
-        "copy":{"status":"unlinked","username":"","capabilities":[],"accountRequired":false},
+        "copy":{
+            "status":if copy_user.is_empty(){"unlinked"}else if copy_tok.is_empty(){"expired"}else{"linked"},
+            "username":if copy_user.is_empty(){String::new()}else{mask_name(&copy_user)},
+            "capabilities":["favorites","commentsRead"],
+            "accountRequired":true,
+            "expiredReason":if !copy_user.is_empty()&&copy_tok.is_empty(){"missing_token"}else{""},
+        },
     }))
     .into_response()
 }
@@ -343,7 +350,19 @@ pub async fn client_upstream_bind(
         );
     }
     if src == "copy" {
-        return client_error(StatusCode::BAD_REQUEST, "feature_disabled", "拷贝漫画试点不需要账号");
+        let username = s(body.get("username"));
+        let password = s(body.get("password"));
+        if username.is_empty() || password.is_empty() {
+            return client_error(StatusCode::BAD_REQUEST, "invalid_request", "拷贝漫画用户名和密码不能为空");
+        }
+        return match st.copy.login(&username, &password).await {
+            Ok(v) => {
+                let token = s(v.get("token"));
+                copy_cred_set(&st, &id.site_user, &username, &password, &token);
+                env(json!({"ok":true,"source":"copy","status":"linked","username":mask_name(&username)})).into_response()
+            }
+            Err(e) => client_error(StatusCode::BAD_GATEWAY, "upstream_failed", &e),
+        };
     }
     if src != "bika" {
         return client_error(StatusCode::NOT_FOUND, "not_found", "未知上游源");
@@ -382,6 +401,7 @@ pub async fn client_upstream_delete(
         );
     }
     if src == "copy" {
+        copy_cred_clear(&st, &id.site_user);
         return env(json!({"ok":true,"source":"copy","status":"unlinked"})).into_response();
     }
     client_error(StatusCode::NOT_FOUND, "not_found", "未知上游源")

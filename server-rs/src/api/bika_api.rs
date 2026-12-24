@@ -148,6 +148,107 @@ pub(super) fn bika_cred_clear(st: &AppState, site: &str) {
         },
     );
 }
+
+pub(crate) fn copy_cred_login(st: &AppState, site: &str) -> (String, String, String) {
+    let doc = st.store.doc("copy_credentials.json");
+    let base = format!("/users/{site}");
+    let mut username = s(doc.pointer(&format!("{base}/active")));
+    if username.is_empty() {
+        let mut keys: Vec<String> = doc
+            .pointer(&format!("{base}/accounts"))
+            .and_then(|x| x.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        username = keys.first().cloned().unwrap_or_default();
+    }
+    if username.is_empty() {
+        return (String::new(), String::new(), String::new());
+    }
+    let rec = doc.pointer(&format!("{base}/accounts/{username}"));
+    (
+        username,
+        s(rec.and_then(|x| x.get("password_plain"))),
+        s(rec.and_then(|x| x.get("token"))),
+    )
+}
+pub(super) fn copy_cred_set(st: &AppState, site: &str, username: &str, password: &str, token: &str) {
+    st.store.update(
+        "copy_credentials.json",
+        json!({"v":1,"users":{}}),
+        true,
+        |d| {
+            if !d.is_object() {
+                *d = json!({"v":1,"users":{}});
+            }
+            let root = d.as_object_mut().unwrap();
+            root.insert("v".into(), json!(1));
+            if !root.contains_key("users") {
+                root.insert("users".into(), json!({}));
+            }
+            let users = root.get_mut("users").unwrap().as_object_mut().unwrap();
+            if !users.contains_key(site) {
+                users.insert(site.into(), json!({"accounts":{}}));
+            }
+            let b = users.get_mut(site).unwrap().as_object_mut().unwrap();
+            if !b.contains_key("accounts") {
+                b.insert("accounts".into(), json!({}));
+            }
+            let acc = b.get_mut("accounts").unwrap().as_object_mut().unwrap();
+            acc.insert(
+                username.into(),
+                json!({"password_plain":password,"password_keyring":false,"token":token,"token_at":now()}),
+            );
+            b.insert("active".into(), json!(username));
+        },
+    );
+}
+pub(super) fn copy_cred_clear(st: &AppState, site: &str) {
+    st.store.update(
+        "copy_credentials.json",
+        json!({"v":1,"users":{}}),
+        true,
+        |d| {
+            if let Some(users) = d.get_mut("users").and_then(|x| x.as_object_mut()) {
+                users.remove(site);
+            }
+        },
+    );
+}
+pub(super) fn copy_auth_expired(e: &str) -> bool {
+    let x = e.to_lowercase();
+    e.starts_with("HTTP 401")
+        || e.starts_with("HTTP 403")
+        || x.contains("invalid token")
+        || x.contains("login again")
+        || x.contains("unauthorized")
+}
+
+pub(super) async fn copy_relogin(st: &AppState, id: &Identity) -> String {
+    let (username, password, _) = copy_cred_login(st, &id.site_user);
+    if username.is_empty() || password.is_empty() {
+        return String::new();
+    }
+    if let Ok(v) = st.copy.login(&username, &password).await {
+        let token = s(v.get("token"));
+        if !token.is_empty() {
+            copy_cred_set(st, &id.site_user, &username, &password, &token);
+            return token;
+        }
+    }
+    String::new()
+}
+
+pub(super) async fn copy_user_token(st: &AppState, id: &Identity) -> String {
+    if id.site_user.is_empty() {
+        return String::new();
+    }
+    let (_, _, token) = copy_cred_login(st, &id.site_user);
+    if !token.is_empty() {
+        return token;
+    }
+    copy_relogin(st, id).await
+}
 pub(crate) fn bika_migrate_legacy(st: &AppState, site: &str) {
     let (email, _, _) = bika_cred_login(st, site);
     if !email.is_empty() || site.is_empty() {

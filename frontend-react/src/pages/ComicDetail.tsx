@@ -108,7 +108,7 @@ function CommentNode({
                 {node.likes !== undefined && Number(node.likes) > 0 ? Number(node.likes) : '赞'}
               </Button>
             )}
-            {depth === 0 && (
+            {depth === 0 && sourceFromPath() !== 'copy' && (
               <Button size="small" onClick={() => onReply(node)} sx={{ minWidth: 0 }}>
                 回复
               </Button>
@@ -153,7 +153,6 @@ export default function ComicDetail() {
   const detail = useAsync((signal) => api.get<ComicDetailData>(`/api/v2/jm/comic/${encodeURIComponent(comicId)}`, { signal }), [comicId])
   const comments = useAsync(
     async (signal) => {
-      if (source === 'copy') return null
       try {
         return await api.get<{ list?: V2Comment[]; total?: number } | V2Comment[]>(
           `/api/v2/jm/comic/${encodeURIComponent(comicId)}/comments${api.qs({ page: commentPage })}`, { signal },
@@ -170,6 +169,24 @@ export default function ComicDetail() {
   useEffect(() => {
     if (detail.data) setIsFav(Boolean(detail.data.is_favorite))
   }, [detail.data])
+
+  useEffect(() => {
+    if (!detail.data || sourceFromPath() !== 'copy') return
+    let alive = true
+    void api
+      .get<{ is_favorite?: boolean; logged_in?: boolean }>(
+        `/api/v2/jm/comic/${encodeURIComponent(comicId)}/favorite`,
+      )
+      .then((x) => {
+        if (alive) setIsFav(Boolean(x.is_favorite))
+      })
+      .catch(() => {
+        /* 未绑定拷贝账号或上游异常时保持未收藏态 */
+      })
+    return () => {
+      alive = false
+    }
+  }, [detail.data, comicId])
 
   // 下载任务轮询：仅在有活跃任务且弹窗打开时进行，避免无谓请求。
   useEffect(() => {
@@ -504,7 +521,7 @@ export default function ComicDetail() {
                 </Button>
               )}
               <Stack direction="row" spacing={1} justifyContent="center" flexWrap="wrap" useFlexGap>
-                {source !== 'copy' && (
+                {(
                   <Button
                     variant={isFav ? 'contained' : 'outlined'}
                     color={isFav ? 'error' : 'primary'}
@@ -598,7 +615,7 @@ export default function ComicDetail() {
             multiline
             maxRows={4}
             size="small"
-            placeholder={source === 'copy' ? '拷贝漫画试点暂不支持评论' : user ? '写下你的评论…' : '登录后参与评论'}
+            placeholder={source === 'copy' ? '拷贝漫画评论暂只支持读取' : user ? '写下你的评论…' : '登录后参与评论'}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             disabled={!user || sending || source === 'copy'}
@@ -624,7 +641,7 @@ export default function ComicDetail() {
             <CommentNode key={String(c.CID)} node={c} onReply={setReplyTo} />
           ))}
           <Box sx={{ display: 'flex', justifyContent: 'center', mt: 2 }}>
-            <Pagination count={20} page={commentPage} onChange={(_, p) => setCommentPage(p)} color="primary" size="small" />
+            <Pagination count={Math.max(1, Math.ceil(Number(Array.isArray(comments.data) ? commentList.length : (comments.data?.total ?? commentList.length)) / 10))} page={commentPage} onChange={(_, p) => setCommentPage(p)} color="primary" size="small" />
           </Box>
         </>
       )}

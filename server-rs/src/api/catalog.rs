@@ -201,8 +201,9 @@ pub async fn v2_caps(
     Path(src): Path<String>,
 ) -> Json<Value> {
     if src == "copy" {
+        let (copy_user, _, _) = copy_cred_login(&st, &id.site_user);
         return env(
-            json!({"source":"copy","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":false,"favorite_folder":false,"like":false,"comment":false,"comment_like":false,"novel":false,"novel_export":false,"download":true,"checkin":false,"register":false,"daily":false},"logged_in":false,"public_account":false}),
+            json!({"source":"copy","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":false,"like":false,"comment":true,"comment_like":false,"comment_write":false,"novel":false,"novel_export":false,"download":true,"checkin":false,"register":false,"daily":false},"logged_in":!copy_user.is_empty(),"public_account":false}),
         );
     }
     if src == "bika" {
@@ -671,6 +672,7 @@ pub(super) async fn v2_comic_data(
     cid: &str,
 ) -> Json<Value> {
     if src == "copy" {
+        // 详情永远保持公共缓存形态；登录用户收藏态由独立轻量接口查询，避免打穿高热共享缓存。
         return match st.copy.comic_detail(cid).await {
             Ok(detail) => env(mark_detail(&st, &id, &src, detail).await),
             Err(e) => fail(1002, &e),
@@ -759,6 +761,8 @@ pub async fn v2_comic(
         return x.into_response();
     }
     if src == "copy" {
+        // 绑定过拷贝账号的用户详情带个人收藏态，不能复用公开共享包；
+        // 未绑定用户继续走高命中共享缓存。
         let cacheable = uncached_rule(&st, &id, &src);
         let key = format!("copy:comic:{cid}");
         if cacheable {

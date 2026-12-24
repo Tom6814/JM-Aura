@@ -28,6 +28,7 @@ import { api } from '../api'
 import { AFDIAN_URL } from '../theme'
 import { CenterLoading, EmptyState, ErrorState, SectionTitle, useAsync } from '../components'
 import { BikaAccountPanel } from '../components/BikaAccountPanel'
+import { CopyAccountPanel } from '../components/CopyAccountPanel'
 import { useAuth } from '../auth'
 import { useThemeMode } from '../mode'
 import { useToast } from '../toast'
@@ -59,6 +60,7 @@ export default function Settings() {
       <MaskFilterCard />
       <JmConnectionCard />
       <BikaAccountCard />
+      <CopyAccountCard />
       <AfdianCard />
       <MaintenanceCard />
     </Stack>
@@ -243,6 +245,16 @@ function BikaAccountCard() {
     <Card sx={{ borderRadius: 3 }}>
       <CardContent>
         <BikaAccountPanel />
+      </CardContent>
+    </Card>
+  )
+}
+
+function CopyAccountCard() {
+  return (
+    <Card sx={{ borderRadius: 3 }}>
+      <CardContent>
+        <CopyAccountPanel />
       </CardContent>
     </Card>
   )

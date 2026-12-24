@@ -335,7 +335,7 @@ pub fn build_app(st: AppState) -> Router {
         )
         .route(
             "/api/v2/{source}/comic/{comic_id}/favorite",
-            post(v2_toggle_favorite),
+            get(v2_favorite_state).post(v2_toggle_favorite),
         )
         .route(
             "/api/v2/{source}/comic/{comic_id}/like",

@@ -137,7 +137,7 @@ const BIKA_PAGES: Array<[string, ReactNode]> = [
   ['login', <Login />],
 ]
 
-const COPY_PAGES: Array<[string, ReactNode]> = BIKA_PAGES.filter(([p]) => p !== 'favorites' && p !== 'login')
+const COPY_PAGES: Array<[string, ReactNode]> = BIKA_PAGES.filter(([p]) => p !== 'login')
 
 // Material Design 3 自适应导航：
 // compact(<md) 底部 Navigation Bar / medium(md–lg) Navigation Rail /
@@ -186,7 +186,7 @@ const NAV_MINE: NavItem[] = [
 const NAV_SOURCE_HIDDEN: Record<SourceKind, Set<string>> = {
   jm: new Set<string>(),
   bika: new Set<string>(['/novels', '/latest', '/community']),
-  copy: new Set<string>(['/novels', '/latest', '/community', '/favorites']),
+  copy: new Set<string>(['/novels', '/latest', '/community']),
 }
 
 function navBrowseFor(kind: SourceKind): NavItem[] {

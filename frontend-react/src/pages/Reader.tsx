@@ -172,6 +172,23 @@ export default function Reader() {
   useEffect(() => {
     if (album.data) setIsFav(Boolean(album.data.is_favorite))
   }, [album.data])
+  useEffect(() => {
+    if (!album.data || !albumId || sourceFromPath() !== 'copy') return
+    let alive = true
+    void api
+      .get<{ is_favorite?: boolean; logged_in?: boolean }>(
+        `/api/v2/jm/comic/${encodeURIComponent(albumId)}/favorite`,
+      )
+      .then((x) => {
+        if (alive) setIsFav(Boolean(x.is_favorite))
+      })
+      .catch(() => {
+        /* 未绑定拷贝账号或上游异常时保持未收藏态 */
+      })
+    return () => {
+      alive = false
+    }
+  }, [album.data, albumId])
   const chapters = album.data?.chapters ?? []
   const chIdx = chapters.findIndex((c) => c.id === chapterId)
   const prevCh = chIdx > 0 ? chapters[chIdx - 1] : null
@@ -730,7 +747,7 @@ export default function Reader() {
             <DockButton
               icon={isFav ? <FavoriteIcon fontSize="small" /> : <FavoriteBorderIcon fontSize="small" />}
               label={isFav ? '已收藏' : '收藏'}
-              disabled={!albumId || favBusy || sourceFromPath() === 'copy'}
+              disabled={!albumId || favBusy}
               onClick={() => void toggleFav()}
             />
             <DockButton icon={<NavigateNextIcon fontSize="small" />} label="下一话" disabled={!nextCh} onClick={() => jump(nextCh?.id)} trailing />

@@ -428,6 +428,24 @@ pub async fn v2_auth_login(
             Err(e) => return fail(1002, &e),
         }
     }
+    if src == "copy" {
+        if id.site_user.is_empty() {
+            return fail(1014, "请先登录站点账号");
+        }
+        match st.copy.login(&u, &p).await {
+            Ok(v) => {
+                let token = s(v.get("token"));
+                copy_cred_set(&st, &id.site_user, &u, &p, &token);
+                return env(json!({
+                    "ok":true,
+                    "username":u,
+                    "nickname":v.get("nickname").cloned().unwrap_or(Value::Null),
+                    "avatar_url":v.get("avatar").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
     match st.jm.login(&u, &p).await {
         Ok((raw, ck)) => {
             st.store.write_cookies(&id.user, &ck);
@@ -447,6 +465,8 @@ pub async fn v2_auth_logout(
 ) -> Json<Value> {
     if src == "bika" && !id.site_user.is_empty() {
         bika_cred_clear(&st, &id.site_user);
+    } else if src == "copy" && !id.site_user.is_empty() {
+        copy_cred_clear(&st, &id.site_user);
     } else {
         st.store.write_cookies(&id.user, &HashMap::new());
         if !id.site_user.is_empty() {
@@ -485,6 +505,34 @@ pub async fn v2_profile(
                 return env(
                     json!({"source":"bika","username":u.get("email").cloned(),"nickname":u.get("name").cloned(),"avatar_url":avatar_url,"signature":u.get("slogan").cloned(),"raw":u}),
                 );
+            }
+            Err(e) => return fail(1002, &e),
+        }
+    }
+    if src == "copy" {
+        let tok = copy_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录拷贝漫画账号");
+        }
+        let mut info = st.copy.member_info(&tok).await;
+        if let Err(e) = &info {
+            if copy_auth_expired(e) {
+                let fresh = copy_relogin(&st, &id).await;
+                if !fresh.is_empty() {
+                    info = st.copy.member_info(&fresh).await;
+                }
+            }
+        }
+        match info {
+            Ok(v) => {
+                return env(json!({
+                    "source":"copy",
+                    "username":v.get("username").cloned().unwrap_or(Value::Null),
+                    "nickname":v.get("nickname").cloned().or(v.get("username").cloned()).unwrap_or(Value::Null),
+                    "avatar_url":v.get("avatar").cloned().unwrap_or(Value::Null),
+                    "signature":null,
+                    "raw":v,
+                }));
             }
             Err(e) => return fail(1002, &e),
         }

@@ -187,6 +187,12 @@ function fmtTime(sec?: number): string {
   return new Date(sec < 1_000_000_000_000 ? sec * 1000 : sec).toLocaleString()
 }
 
+function sourceChip(source?: string): { label: string; color: 'primary' | 'secondary' | 'warning' } {
+  if (source === 'copy') return { label: '拷贝', color: 'warning' }
+  if (source === 'bika') return { label: '哔咔', color: 'secondary' }
+  return { label: 'JM', color: 'primary' }
+}
+
 function fmtNum(v?: number, digits = 0): string {
   return (v ?? 0).toLocaleString(undefined, { maximumFractionDigits: digits })
 }
@@ -319,7 +325,7 @@ function WorkList({ title, rows }: { title: string; rows: WorkRow[] }) {
             {rows.slice(0, 8).map((w) => (
               <Box key={w.key}>
                 <Stack direction="row" spacing={0.75} alignItems="center">
-                  <Chip size="small" label={w.source === 'bika' ? '哔咔' : 'JM'} color={w.source === 'bika' ? 'secondary' : 'primary'} variant="outlined" />
+                  <Chip size="small" label={sourceChip(w.source).label} color={sourceChip(w.source).color} variant="outlined" />
                   <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>{w.title || w.id}</Typography>
                   <Typography variant="caption" color="text.secondary">看 {fmtNum(w.read_24h)} · 下 {fmtNum(w.download_24h)}</Typography>
                   <Chip size="small" label={fmtNum(w.total_24h)} />
@@ -405,6 +411,7 @@ function DownloadsPanel({ data }: { data?: StatsSnapshot['downloads'] }) {
               <Paper key={t.task_id} variant="outlined" sx={{ p: 1.25, borderRadius: 3 }}>
                 <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.5 }}>
                   <Chip size="small" label={t.kind === 'novel' ? '小说' : '漫画'} color={t.kind === 'novel' ? 'secondary' : 'primary'} variant="outlined" />
+                  <Chip size="small" label={sourceChip(t.source).label} color={sourceChip(t.source).color} variant="outlined" />
                   <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0, fontWeight: 600 }}>{t.title || t.work_id}</Typography>
                   <Typography variant="caption" color="text.secondary">{t.status}/{t.stage}</Typography>
                 </Stack>
@@ -523,7 +530,7 @@ function Dashboard({ stats }: { stats: StatsSnapshot | null }) {
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '1.2fr 1fr' }, gap: 2 }}>
         <Panel icon={<TrendingUpOutlinedIcon color="primary" />} title="24 小时热门作品">
           <Stack spacing={2}>
-            <WorkList title="漫画（含哔咔）" rows={comics} />
+            <WorkList title="漫画（含哔咔/拷贝）" rows={comics} />
             <Divider />
             <WorkList title="小说" rows={novels} />
           </Stack>

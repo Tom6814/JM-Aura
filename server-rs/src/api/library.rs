@@ -496,7 +496,23 @@ pub async fn v2_favorites(
 ) -> Json<Value> {
     let page = qv(&q, "page", "1");
     if src == "copy" {
-        return env(json!({"items":[],"folders":[],"pages":1}));
+        let tok = copy_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录拷贝漫画账号");
+        }
+        let mut out = st.copy.favorites(&tok, qi(&q, "page", 1)).await;
+        if let Err(e) = &out {
+            if copy_auth_expired(e) {
+                let fresh = copy_relogin(&st, &id).await;
+                if !fresh.is_empty() {
+                    out = st.copy.favorites(&fresh, qi(&q, "page", 1)).await;
+                }
+            }
+        }
+        return match out {
+            Ok(v) => env(v),
+            Err(e) => fail(1002, &e),
+        };
     }
     if src == "bika" {
         let tok = bika_user_token(&st, &id).await;
@@ -635,6 +651,57 @@ fn set_local_fav(st: &AppState, user: &str, cid: &str, on: bool) {
     ids.dedup();
     write_jm_favorite_ids(st, user, ids);
 }
+pub async fn v2_favorite_state(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    Path((src, cid)): Path<(String, String)>,
+) -> Json<Value> {
+    if src != "copy" {
+        return fail(1002, "该源不支持独立收藏状态查询");
+    }
+    let tok = copy_user_token(&st, &id).await;
+    if tok.is_empty() {
+        return env(json!({"logged_in":false,"is_favorite":false}));
+    }
+    let mut state = st.copy.favorite_collect_id_cached(&tok, &cid).await;
+    if let Err(e) = &state {
+        if copy_auth_expired(e) {
+            let fresh = copy_relogin(&st, &id).await;
+            if !fresh.is_empty() {
+                state = st.copy.favorite_collect_id_cached(&fresh, &cid).await;
+            }
+        }
+    }
+    match state {
+        Ok(v) => env(json!({"logged_in":true,"is_favorite":v.is_some()})),
+        Err(e) => fail(1002, &e),
+    }
+}
+
+async fn copy_toggle_once(
+    st: &AppState,
+    tok: &str,
+    cid: &str,
+    desired: Option<bool>,
+) -> Result<(bool, bool), String> {
+    let cur = st
+        .copy
+        .favorite_collect_id(tok, cid)
+        .await?
+        .is_some();
+    let target = desired.unwrap_or(!cur);
+    if target == cur {
+        return Ok((cur, true));
+    }
+    if target {
+        st.copy.add_favorite(tok, cid).await?;
+    } else {
+        st.copy.remove_favorite(tok, cid).await?;
+    }
+    crate::copy::Copy::favorite_cache_set(tok, cid, target.then_some(1));
+    Ok((target, false))
+}
+
 pub async fn v2_toggle_favorite(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
@@ -643,7 +710,23 @@ pub async fn v2_toggle_favorite(
 ) -> Json<Value> {
     let desired = body.and_then(|x| x.get("desired_state").and_then(|v| v.as_bool()));
     if src == "copy" {
-        return fail(1002, "拷贝漫画试点暂不支持云端收藏");
+        let tok = copy_user_token(&st, &id).await;
+        if tok.is_empty() {
+            return fail(1002, "请先登录拷贝漫画账号");
+        }
+        let mut out = copy_toggle_once(&st, &tok, &cid, desired).await;
+        if let Err(e) = &out {
+            if copy_auth_expired(e) {
+                let fresh = copy_relogin(&st, &id).await;
+                if !fresh.is_empty() {
+                    out = copy_toggle_once(&st, &fresh, &cid, desired).await;
+                }
+            }
+        }
+        return match out {
+            Ok((state, skipped)) => env(json!({"result":{"ok":true,"skipped":skipped},"is_favorite":state})),
+            Err(e) => fail(1002, &e),
+        };
     }
     if src == "bika" {
         let tok = bika_user_token(&st, &id).await;
@@ -762,7 +845,10 @@ pub async fn v2_comments(
 ) -> Json<Value> {
     let page = qv(&q, "page", "1");
     if src == "copy" {
-        return env(json!({"list":[],"total":0}));
+        return match st.copy.comments(&cid, qi(&q, "page", 1)).await {
+            Ok(v) => env(sanitize_comments(v)),
+            Err(e) => fail(1002, &e),
+        };
     }
     if src == "bika" {
         let tok = bika_token(&st, &id).await;
@@ -879,7 +965,7 @@ pub async fn v2_send_comment(
     }
     let reply = s(body.get("reply_to"));
     if src == "copy" {
-        return fail(1002, "拷贝漫画试点暂不支持评论");
+        return fail(1002, "拷贝漫画总评仅支持读取，官方公开接口暂未提供发布入口");
     }
     if src == "bika" {
         let tok = bika_user_token(&st, &id).await;

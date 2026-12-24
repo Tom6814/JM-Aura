@@ -433,6 +433,8 @@ async fn comment_texts_for_comic(
             )
             .await
             .ok()
+    } else if src == "copy" {
+        st.copy.comments(cid, 1).await.ok()
     } else {
         jm_data(
             st,

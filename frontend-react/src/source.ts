@@ -83,14 +83,12 @@ export function logicalPathOf(pathname: string = window.location.pathname): stri
   return rest === '' ? '/' : rest
 }
 
-/** 指定源是否支持某个逻辑路径。拷贝/哔咔都没有 JM 专有的小说、legacy 最新和社区链路；
- *  拷贝试点另外先隐藏云端收藏，避免把只读试点包装成完整账号能力。 */
+/** 指定源是否支持某个逻辑路径。拷贝/哔咔都没有 JM 专有的小说、legacy 最新和社区链路。 */
 export function sourceSupportsLogical(kind: SourceKind, logical: string): boolean {
   if (kind === 'jm') return true
   if (logical === '/latest' || logical === '/novels') return false
   if (logical === '/community' || logical === '/recommend') return false
   if (logical.startsWith('/novel/') || logical.startsWith('/novel_reader/')) return false
-  if (kind === 'copy' && logical === '/favorites') return false
   return true
 }
 
@@ -98,7 +96,7 @@ export function bikaSupportsLogical(logical: string): boolean {
   return sourceSupportsLogical('bika', logical)
 }
 
-/** 当前源是否支持「评论点赞」（哔咔上游不提供；拷贝试点暂不开放评论）。 */
+/** 当前源是否支持「评论点赞」（哔咔/拷贝上游均不提供点赞接口）。 */
 export function commentLikeSupported(): boolean {
   return sourceFromPath() === 'jm'
 }

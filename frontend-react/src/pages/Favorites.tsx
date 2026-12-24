@@ -80,9 +80,12 @@ function asNovelSummaries(v: unknown): NovelSummary[] {
 export default function Favorites() {
   const { user } = useAuth()
   const [tab, setTab] = useState(0)
-  // 哔咔没有小说，隐藏「小说」分栏，直接展示漫画收藏。
-  const isBika = sourceFromPath() === 'bika'
-  const sourceLabel = isBika ? '哔咔' : 'JM'
+  // 哔咔/拷贝没有小说分栏，直接展示漫画收藏。
+  const source = sourceFromPath()
+  const isBika = source === 'bika'
+  const isCopy = source === 'copy'
+  const comicOnly = isBika || isCopy
+  const sourceLabel = isBika ? '哔咔' : isCopy ? '拷贝漫画' : 'JM'
 
   if (!user) {
     return (
@@ -102,7 +105,7 @@ export default function Favorites() {
       <SectionTitle>
         <FavoriteIcon sx={{ color: 'primary.main' }} /> 我的收藏
       </SectionTitle>
-      {isBika ? (
+      {comicOnly ? (
         <ComicFavoritesPane />
       ) : (
         <>
