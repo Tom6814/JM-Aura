@@ -25,7 +25,6 @@ import PaletteIcon from '@mui/icons-material/Palette'
 import PersonOutlineIcon from '@mui/icons-material/PersonOutline'
 import VpnKeyIcon from '@mui/icons-material/VpnKey'
 import { api } from '../api'
-import { appLink } from '../source'
 import { AFDIAN_URL } from '../theme'
 import { CenterLoading, EmptyState, ErrorState, SectionTitle, useAsync } from '../components'
 import { BikaAccountPanel } from '../components/BikaAccountPanel'
@@ -45,7 +44,7 @@ export default function Settings() {
         icon={<PersonOutlineIcon />}
         text="登录 JM 账号后可管理设置"
         action={
-          <Button component={RouterLink} to={appLink('/login')} variant="contained">
+          <Button component={RouterLink} to="/login" variant="contained">
             去登录
           </Button>
         }

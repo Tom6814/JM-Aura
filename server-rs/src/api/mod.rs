@@ -62,6 +62,7 @@ pub struct AppState {
     pub store: Store,
     pub jm: Jm,
     pub bika: Bika,
+    pub copy: crate::copy::Copy,
     pub img: Img,
     pub dl: crate::download::Dl,
     pub online: Arc<dashmap::DashMap<String, i64>>,

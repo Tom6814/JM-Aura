@@ -440,6 +440,9 @@ pub async fn v2_favorites(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let page = qv(&q, "page", "1");
+    if src == "copy" {
+        return env(json!({"items":[],"folders":[],"pages":1}));
+    }
     if src == "bika" {
         let tok = bika_user_token(&st, &id).await;
         if tok.is_empty() {
@@ -584,6 +587,9 @@ pub async fn v2_toggle_favorite(
     body: Option<Json<Value>>,
 ) -> Json<Value> {
     let desired = body.and_then(|x| x.get("desired_state").and_then(|v| v.as_bool()));
+    if src == "copy" {
+        return fail(1002, "拷贝漫画试点暂不支持云端收藏");
+    }
     if src == "bika" {
         let tok = bika_user_token(&st, &id).await;
         if tok.is_empty() {
@@ -700,6 +706,9 @@ pub async fn v2_comments(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let page = qv(&q, "page", "1");
+    if src == "copy" {
+        return env(json!({"list":[],"total":0}));
+    }
     if src == "bika" {
         let tok = bika_token(&st, &id).await;
         match st
@@ -814,6 +823,9 @@ pub async fn v2_send_comment(
         return fail(1002, "Field required");
     }
     let reply = s(body.get("reply_to"));
+    if src == "copy" {
+        return fail(1002, "拷贝漫画试点暂不支持评论");
+    }
     if src == "bika" {
         let tok = bika_user_token(&st, &id).await;
         if tok.is_empty() {

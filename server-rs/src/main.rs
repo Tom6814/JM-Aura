@@ -1,5 +1,6 @@
 mod admin;
 mod bika;
+mod copy;
 mod download;
 mod img;
 mod jm;
@@ -48,6 +49,7 @@ async fn main() {
         store: store.clone(),
         jm: jm::Jm::new(),
         bika: bika::Bika::new(),
+        copy: copy::Copy::new(),
         img: img::Img::new(),
         dl: download::Dl::new(),
         online: Arc::new(dashmap::DashMap::new()),

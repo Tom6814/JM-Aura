@@ -75,7 +75,7 @@ export default function AuraHistory() {
             const isNovel = it.type === 'novel'
             const label = it.title || it.album_title || `作品 ${it.album_id}`
             // 按「该条目所属的源」构造跳转，而不是当前所在源。
-            const itemSource: SourceKind = it.source === 'bika' ? 'bika' : 'jm'
+            const itemSource: SourceKind = it.source === 'bika' ? 'bika' : it.source === 'copy' ? 'copy' : 'jm'
             const target = sourcePath(
               itemSource,
               isNovel

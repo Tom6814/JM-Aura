@@ -51,7 +51,7 @@ import { useAuth } from './auth'
 import { useThemeMode } from './mode'
 import {
   appLink,
-  bikaSupportsLogical,
+  sourceSupportsLogical,
   logicalPathOf,
   sourceFromPath,
   sourcePath,
@@ -137,6 +137,8 @@ const BIKA_PAGES: Array<[string, ReactNode]> = [
   ['login', <Login />],
 ]
 
+const COPY_PAGES: Array<[string, ReactNode]> = BIKA_PAGES.filter(([p]) => p !== 'favorites' && p !== 'login')
+
 // Material Design 3 自适应导航：
 // compact(<md) 底部 Navigation Bar / medium(md–lg) Navigation Rail /
 // expanded(≥lg) Navigation Drawer；导航区容器 = surface container，
@@ -184,6 +186,7 @@ const NAV_MINE: NavItem[] = [
 const NAV_SOURCE_HIDDEN: Record<SourceKind, Set<string>> = {
   jm: new Set<string>(),
   bika: new Set<string>(['/novels', '/latest', '/community']),
+  copy: new Set<string>(['/novels', '/latest', '/community', '/favorites']),
 }
 
 function navBrowseFor(kind: SourceKind): NavItem[] {
@@ -207,6 +210,7 @@ function isActive(to: string, pathname: string): boolean {
 const SOURCE_BRAND: Record<SourceKind, { wordmark: string; title: string }> = {
   jm: { wordmark: 'JM Aura', title: 'JM-Aura' },
   bika: { wordmark: 'Bika Aura', title: 'BikaAura' },
+  copy: { wordmark: 'Copy Aura', title: 'CopyAura' },
 }
 
 /** 标题即源切换器：点击标题里的品牌名弹出源选择框（原独立切换按钮已并入这里）。 */
@@ -222,7 +226,7 @@ function Logo() {
     setAnchorEl(null)
     if (kind === current) return
     const logical = logicalPathOf(location.pathname)
-    const target = kind === 'bika' && !bikaSupportsLogical(logical) ? '/' : logical
+    const target = !sourceSupportsLogical(kind, logical) ? '/' : logical
     navigate(sourcePath(kind, target))
   }
 
@@ -649,6 +653,12 @@ export default function App() {
             <Route path="/bika" element={<Daily />} />
             {BIKA_PAGES.map(([p, el]) => (
               <Route key={'bika-' + p} path={'/bika/' + p} element={el} />
+            ))}
+
+            {/* 拷贝漫画试点：/copy 前缀，复用哔咔式精简页面集合 */}
+            <Route path="/copy" element={<Home />} />
+            {COPY_PAGES.map(([p, el]) => (
+              <Route key={'copy-' + p} path={'/copy/' + p} element={el} />
             ))}
 
             {/* 独立运营入口：不参与导航/源切换，未授权 API 仍一律 404。 */}

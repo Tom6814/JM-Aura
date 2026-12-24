@@ -32,7 +32,7 @@ import DscImage, {
   resetCanvasAvailability,
   setKeepPages,
 } from '../components/DscImage'
-import { appLink } from '../source'
+import { appLink, sourceFromPath } from '../source'
 import { chapterImageServerUrl, chapterImageUrl } from '../types'
 import type { ChapterDetail, ComicDetail } from '../types'
 
@@ -398,6 +398,7 @@ export default function Reader() {
             photo_id: chapterId,
             page_index: pageIdx.current,
             type: 'comic',
+            source: sourceFromPath(),
           })
           .catch(() => {})
       }
@@ -429,6 +430,7 @@ export default function Reader() {
             title: d.title ?? '',
             page_index: cur,
             type: 'comic',
+            source: sourceFromPath(),
           })
           .catch(() => {})
       }
@@ -728,7 +730,7 @@ export default function Reader() {
             <DockButton
               icon={isFav ? <FavoriteIcon fontSize="small" /> : <FavoriteBorderIcon fontSize="small" />}
               label={isFav ? '已收藏' : '收藏'}
-              disabled={!albumId || favBusy}
+              disabled={!albumId || favBusy || sourceFromPath() === 'copy'}
               onClick={() => void toggleFav()}
             />
             <DockButton icon={<NavigateNextIcon fontSize="small" />} label="下一话" disabled={!nextCh} onClick={() => jump(nextCh?.id)} trailing />

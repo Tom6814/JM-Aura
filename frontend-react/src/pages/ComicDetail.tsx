@@ -128,6 +128,7 @@ export default function ComicDetail() {
   const navigate = useNavigate()
   const { user } = useAuth()
   const { toast } = useToast()
+  const source = sourceFromPath()
 
   const [favLoading, setFavLoading] = useState(false)
   const [isFav, setIsFav] = useState(false)
@@ -152,6 +153,7 @@ export default function ComicDetail() {
   const detail = useAsync((signal) => api.get<ComicDetailData>(`/api/v2/jm/comic/${encodeURIComponent(comicId)}`, { signal }), [comicId])
   const comments = useAsync(
     async (signal) => {
+      if (source === 'copy') return null
       try {
         return await api.get<{ list?: V2Comment[]; total?: number } | V2Comment[]>(
           `/api/v2/jm/comic/${encodeURIComponent(comicId)}/comments${api.qs({ page: commentPage })}`, { signal },
@@ -502,16 +504,18 @@ export default function ComicDetail() {
                 </Button>
               )}
               <Stack direction="row" spacing={1} justifyContent="center" flexWrap="wrap" useFlexGap>
-                <Button
-                  variant={isFav ? 'contained' : 'outlined'}
-                  color={isFav ? 'error' : 'primary'}
-                  startIcon={isFav ? <FavoriteIcon /> : <FavoriteBorderIcon />}
-                  onClick={() => void toggleFav()}
-                  disabled={favLoading}
-                  sx={{ borderRadius: 3, textTransform: 'none' }}
-                >
-                  {isFav ? '已收藏' : '收藏'}
-                </Button>
+                {source !== 'copy' && (
+                  <Button
+                    variant={isFav ? 'contained' : 'outlined'}
+                    color={isFav ? 'error' : 'primary'}
+                    startIcon={isFav ? <FavoriteIcon /> : <FavoriteBorderIcon />}
+                    onClick={() => void toggleFav()}
+                    disabled={favLoading}
+                    sx={{ borderRadius: 3, textTransform: 'none' }}
+                  >
+                    {isFav ? '已收藏' : '收藏'}
+                  </Button>
+                )}
                 {chapters.length > 0 && (
                   <Button
                     variant="outlined"
@@ -522,14 +526,16 @@ export default function ComicDetail() {
                     下载
                   </Button>
                 )}
-                <Button
-                  variant="outlined"
-                  startIcon={<ThumbUpAltOutlinedIcon />}
-                  onClick={() => (user ? setRecommendOpen(true) : navigate('/login'))}
-                  sx={{ borderRadius: 3, textTransform: 'none' }}
-                >
-                  写笔记
-                </Button>
+                {source !== 'copy' && (
+                  <Button
+                    variant="outlined"
+                    startIcon={<ThumbUpAltOutlinedIcon />}
+                    onClick={() => (user ? setRecommendOpen(true) : navigate('/login'))}
+                    sx={{ borderRadius: 3, textTransform: 'none' }}
+                  >
+                    写笔记
+                  </Button>
+                )}
                 <Button
                   variant="outlined"
                   color="error"
@@ -592,12 +598,12 @@ export default function ComicDetail() {
             multiline
             maxRows={4}
             size="small"
-            placeholder={user ? '写下你的评论…' : '登录后参与评论'}
+            placeholder={source === 'copy' ? '拷贝漫画试点暂不支持评论' : user ? '写下你的评论…' : '登录后参与评论'}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            disabled={!user || sending}
+            disabled={!user || sending || source === 'copy'}
           />
-          <Button variant="contained" endIcon={<SendIcon />} onClick={() => void sendComment()} disabled={!user || sending || !draft.trim()}>
+          <Button variant="contained" endIcon={<SendIcon />} onClick={() => void sendComment()} disabled={!user || sending || !draft.trim() || source === 'copy'}>
             发送
           </Button>
         </Stack>

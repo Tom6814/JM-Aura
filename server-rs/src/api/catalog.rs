@@ -200,6 +200,11 @@ pub async fn v2_caps(
     Extension(id): Extension<Identity>,
     Path(src): Path<String>,
 ) -> Json<Value> {
+    if src == "copy" {
+        return env(
+            json!({"source":"copy","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":false,"favorite_folder":false,"like":false,"comment":false,"comment_like":false,"novel":false,"novel_export":false,"download":true,"checkin":false,"register":false,"daily":false},"logged_in":false,"public_account":false}),
+        );
+    }
     if src == "bika" {
         bika_migrate_legacy(&st, &id.site_user);
         let (_, _, user_tok) = bika_cred_login(&st, &id.site_user);
@@ -216,6 +221,9 @@ pub async fn v2_categories(
     Extension(id): Extension<Identity>,
     Path(src): Path<String>,
 ) -> Json<Value> {
+    if src == "copy" {
+        return env(crate::copy::copy_categories());
+    }
     if src == "bika" {
         let tok = bika_token(&st, &id).await;
         match st
@@ -312,6 +320,19 @@ pub async fn v2_search(
             }
             Err(e) => return fail(1002, &e).into_response(),
         }
+    }
+    if src == "copy" {
+        return match st.copy.search(&kw, page.parse::<i64>().unwrap_or(1)).await {
+            Ok(items) => {
+                let out = json!(filter_summaries(&st, &id, &src, items));
+                if uncached_rule(&st, &id, &src) {
+                    packed_json(packed_key, 30, &h, out)
+                } else {
+                    env(out).into_response()
+                }
+            }
+            Err(e) => fail(1002, &e).into_response(),
+        };
     }
     match jm_data(
         &st,
@@ -427,6 +448,36 @@ pub async fn v2_leaderboard(
             }
             Err(e) => return fail(1002, &e).into_response(),
         }
+    }
+    if src == "copy" {
+        let page_num = page.parse::<i64>().unwrap_or(1).max(1);
+        let result = if !tag.is_empty() {
+            st.copy.search(&tag, page_num).await
+        } else if cat != "0" && !cat.is_empty() {
+            let ordering = if sort == "mr" { "-datetime_updated" } else { "-popular" };
+            st.copy.comics(&cat, ordering, page_num, 18).await
+        } else if sort == "mr" {
+            st.copy.comics("", "-datetime_updated", page_num, 18).await
+        } else {
+            let date = match period_key.as_str() {
+                "D7" | "7d" | "week" => "week",
+                "D30" | "30d" | "month" => "month",
+                "total" => "total",
+                _ => "day",
+            };
+            st.copy.ranks(date, page_num).await
+        };
+        return match result {
+            Ok(items) => {
+                let out = json!(filter_summaries(&st, &id, &src, items));
+                if uncached_rule(&st, &id, &src) {
+                    packed_json(packed_key, 30, &h, out)
+                } else {
+                    env(out).into_response()
+                }
+            }
+            Err(e) => fail(1002, &e).into_response(),
+        };
     }
     let (path, qq) = if !tag.is_empty() {
         (
@@ -558,6 +609,12 @@ pub async fn v2_random(
         }
         return env(json!(filter_summaries(&st, &id, &src, out)));
     }
+    if src == "copy" {
+        return match st.copy.random().await {
+            Ok(items) => env(json!(filter_summaries(&st, &id, &src, items))),
+            Err(e) => fail(1002, &e),
+        };
+    }
     use rand::seq::SliceRandom;
     let sorts = ["mr", "tf", "mv", "mp"];
     let specs = {
@@ -613,6 +670,12 @@ pub(super) async fn v2_comic_data(
     src: &str,
     cid: &str,
 ) -> Json<Value> {
+    if src == "copy" {
+        return match st.copy.comic_detail(cid).await {
+            Ok(detail) => env(mark_detail(&st, &id, &src, detail).await),
+            Err(e) => fail(1002, &e),
+        };
+    }
     if src == "bika" {
         return bika_comic_detail(&st, &id, &cid).await;
     }
@@ -806,6 +869,13 @@ pub(super) async fn v2_chapter_data(
     src: &str,
     cid: &str,
 ) -> Json<Value> {
+    let _ = id;
+    if src == "copy" {
+        return match st.copy.chapter_detail(cid).await {
+            Ok(v) => env(v),
+            Err(e) => fail(1002, &e),
+        };
+    }
     if src == "bika" {
         return bika_chapter_detail(&st, &id, &cid).await;
     }
@@ -906,6 +976,19 @@ pub async fn v2_chapter(
     }
     if src == "bika" {
         let key = format!("bika:chapter:{cid}");
+        if let Some(r) = packed_lookup(&key, &h) {
+            return r;
+        }
+        let x = v2_chapter_data(&st, &id, &src, &cid).await;
+        st.stats
+            .title_work(&src, "comic", &work_id, &envelope_title(&x));
+        if x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
+            return packed_json(key, 1800, &h, x.0.get("data").cloned().unwrap_or(json!({})));
+        }
+        return x.into_response();
+    }
+    if src == "copy" {
+        let key = format!("copy:chapter:{cid}");
         if let Some(r) = packed_lookup(&key, &h) {
             return r;
         }
@@ -1040,6 +1123,19 @@ pub async fn v2_also_viewed(
     Extension(id): Extension<Identity>,
     Path((src, cid)): Path<(String, String)>,
 ) -> Json<Value> {
+    if src == "copy" {
+        return match st.copy.ranks("day", 1).await {
+            Ok(items) => {
+                let filtered = items
+                    .into_iter()
+                    .filter(|x| s(x.get("comic_id")) != cid)
+                    .take(24)
+                    .collect::<Vec<_>>();
+                env(json!(filter_summaries(&st, &id, &src, filtered)))
+            }
+            Err(e) => fail(1002, &e),
+        };
+    }
     if src == "bika" {
         let tok = bika_token(&st, &id).await;
         match st

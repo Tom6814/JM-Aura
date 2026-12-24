@@ -10,7 +10,7 @@ import Typography from '@mui/material/Typography'
 import SearchIcon from '@mui/icons-material/Search'
 import { api } from '../api'
 import { ComicGrid, CenterLoading, EmptyState, ErrorState, useAsync } from '../components'
-import { appLink } from '../source'
+import { appLink, sourceFromPath } from '../source'
 import type { ComicSummary } from '../types'
 
 export default function Search() {
@@ -32,7 +32,7 @@ export default function Search() {
     e.preventDefault()
     const trimmed = input.trim()
     const m = trimmed.match(/^(?:jm\s*)?(\d{3,})$/i)
-    if (m) {
+    if (m && sourceFromPath() === 'jm') {
       navigate(appLink(`/comic/${m[1]}`))
       return
     }

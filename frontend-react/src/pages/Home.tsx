@@ -174,7 +174,7 @@ function ContinueReading() {
   if (!user || last.loading || last.error || !last.data) return null
   const it = last.data
   const isNovel = it.type === 'novel'
-  const itemSource: SourceKind = it.source === 'bika' ? 'bika' : 'jm'
+  const itemSource: SourceKind = it.source === 'bika' ? 'bika' : it.source === 'copy' ? 'copy' : 'jm'
   // JM 封面可由 album_id 直接拼出；其它源历史未存封面，留空而不显示错图。
   const coverPath = isNovel
     ? `https://cdn-msp.jmapiproxy2.cc/media/novels/${it.album_id}.jpg`
@@ -350,7 +350,49 @@ function PromoteBlock({ section, source }: { section: PromoteSection; source: So
   )
 }
 
+async function loadCopyLeaderboard(sort: 'tf' | 'mr', page: number, signal?: AbortSignal): Promise<ComicSummary[]> {
+  const d = await api.get<unknown>(`/api/v2/copy/leaderboard${api.qs({ sort, page })}`, { signal })
+  return Array.isArray(d) ? (d as ComicSummary[]) : []
+}
+
+function CopyHome() {
+  const state = useAsync(async (signal) => {
+    const [hot, latest] = await Promise.all([
+      loadCopyLeaderboard('tf', 1, signal),
+      loadCopyLeaderboard('mr', 1, signal),
+    ])
+    return { hot, latest }
+  }, [])
+
+  return (
+    <Box>
+      <ContinueReading />
+      {state.loading ? (
+        <CenterLoading />
+      ) : state.error ? (
+        <ErrorState message={`拷贝漫画加载失败：${state.error}`} onRetry={state.reload} />
+      ) : (
+        <>
+          <Box sx={{ mb: 3.5 }}>
+            <SectionTitle>拷贝热门</SectionTitle>
+            <ComicCoverRow items={state.data?.hot ?? []} loadMore={(page) => loadCopyLeaderboard('tf', page)} />
+          </Box>
+          <Box sx={{ mb: 3.5 }}>
+            <SectionTitle>拷贝更新</SectionTitle>
+            <ComicCoverRow items={state.data?.latest ?? []} loadMore={(page) => loadCopyLeaderboard('mr', page)} />
+          </Box>
+        </>
+      )}
+    </Box>
+  )
+}
+
 export default function Home() {
+  if (sourceFromPath() === 'copy') return <CopyHome />
+  return <JmHome />
+}
+
+function JmHome() {
   const promote = useAsync(loadPromote, [])
   const source = sourceFromPath()
 

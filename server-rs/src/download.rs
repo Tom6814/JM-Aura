@@ -357,7 +357,27 @@ pub async fn run_comic_task(st: AppState, task_id: String) {
             return;
         }
         let cid = s(ch.get("id"));
-        if src == "bika" {
+        if src == "copy" {
+            if let Ok(d) = st.copy.chapter_detail(&cid).await {
+                let names = arr(d.get("images"))
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, x)| {
+                        let url = s(x.get("url"));
+                        if url.is_empty() {
+                            return None;
+                        }
+                        let mut nm = s(x.get("name"));
+                        if nm.is_empty() {
+                            nm = format!("{:04}.jpg", idx + 1)
+                        }
+                        Some((nm, url))
+                    })
+                    .collect::<Vec<_>>();
+                total += names.len();
+                infos.push((ch.clone(), names, 0i64, String::new()));
+            }
+        } else if src == "bika" {
             let key = cid.clone();
             let Some((comic, ords)) = key.rsplit_once(':') else {
                 continue;

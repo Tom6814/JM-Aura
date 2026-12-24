@@ -39,7 +39,17 @@ pub async fn dl_create(
         .unwrap_or(false)
         || chapters.is_empty()
     {
-        if src == "bika" {
+        if src == "copy" {
+            if let Ok(d) = st.copy.comic_detail(&comic).await {
+                chapters = arr(d.get("chapters"))
+                    .iter()
+                    .map(|x| json!({"id":s(x.get("id")),"title":s(x.get("title"))}))
+                    .collect();
+                if title.is_empty() {
+                    title = s(d.get("title"))
+                }
+            }
+        } else if src == "bika" {
             let detail = bika_comic_detail(&st, &id, &comic).await.0;
             let d = detail.get("data").cloned().unwrap_or(json!({}));
             chapters = arr(d.get("chapters"))
@@ -81,6 +91,8 @@ pub async fn dl_create(
     let tid = uuid::Uuid::new_v4().to_string();
     let identity = if src == "bika" {
         format!("site:{}", id.site_user)
+    } else if src == "copy" {
+        String::new()
     } else {
         id.user.clone()
     };
