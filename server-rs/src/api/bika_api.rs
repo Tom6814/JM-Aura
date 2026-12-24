@@ -6,6 +6,19 @@ pub fn bika_img_kind(file_server: &str, pathv: &str, kind: &str) -> String {
     if u.is_empty() || p.is_empty() {
         return String::new();
     }
+    // 2025 年后新上传的哔咔资源使用 m/vN 对象路径。它们不能走
+    // img.picacomic.com 的 imgproxy 规则，真实对象暴露在对应 storage 域名的
+    // /static/m/vN/ 下；Breeze 插件也采用了同样的修正。若漏掉这一步，
+    // 新封面会稳定 404，并被误看成上游删图。
+    if p.trim_start_matches('/').starts_with("m/v") {
+        let static_path = p.trim_start_matches('/');
+        let static_path = if static_path.starts_with("static/") {
+            static_path.to_string()
+        } else {
+            format!("static/{static_path}")
+        };
+        return format!("{}/{static_path}", u.trim_end_matches('/'));
+    }
     if u == "https://storage1.picacomic.com" {
         u = if kind == "cover" {
             "https://img.picacomic.com".into()
@@ -471,7 +484,7 @@ pub(super) async fn bika_chapter_detail(st: &AppState, id: &Identity, key: &str)
             if name.is_empty() {
                 name = s(media.get("path")).rsplit('/').next().unwrap_or("").into()
             }
-            let url = if raw.is_empty() {
+            let proxy = if raw.is_empty() {
                 Value::Null
             } else {
                 json!(format!(
@@ -479,7 +492,9 @@ pub(super) async fn bika_chapter_detail(st: &AppState, id: &Identity, key: &str)
                     url::form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>()
                 ))
             };
-            json!({"name":name,"url":url})
+            // 哔咔正文图不需要 canvas 还原，优先让浏览器直连上游 CDN；
+            // 直连失败/被阻断时前端再用 fallback_url 回退到本站代理。
+            json!({"name":name,"url":raw,"fallback_url":proxy})
         })
         .collect::<Vec<_>>();
     env(

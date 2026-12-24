@@ -178,6 +178,77 @@ function noteCanvasFailure() {
   if (canvasFailCount >= CANVAS_FAIL_LIMIT) canvasDisabled = true
 }
 
+// 直连图片 host 的自适应熔断：墙内/弱网环境下，直接等浏览器超时可能要几十秒。
+// 这里只在「超时」上计数；普通 404/图片损坏立刻回落代理，但不会把整个 host 判死。
+const DIRECT_TIMEOUT_MS = 4500
+const DIRECT_BLOCK_MS = 15 * 60 * 1000
+const directHostStats = new Map<string, { fails: number; blockedUntil: number }>()
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function directHostBlocked(host: string): boolean {
+  if (!host) return false
+  const x = directHostStats.get(host)
+  return Boolean(x && x.blockedUntil > Date.now())
+}
+
+function noteDirectTimeout(host: string) {
+  if (!host) return
+  const nowTs = Date.now()
+  const x = directHostStats.get(host)
+  const fails = (x && x.blockedUntil < nowTs ? 0 : (x?.fails ?? 0)) + 1
+  directHostStats.set(host, {
+    fails,
+    blockedUntil: fails >= 2 ? nowTs + DIRECT_BLOCK_MS : 0,
+  })
+}
+
+function noteDirectSuccess(host: string) {
+  if (host) directHostStats.delete(host)
+}
+
+/** 预加载和实际渲染共用的直连/代理选择：host 已被判定不可达时直接用代理。 */
+export function preferredImageUrl(src: string, fallbackSrc?: string): string {
+  if (fallbackSrc && fallbackSrc !== src && directHostBlocked(hostOf(src))) return fallbackSrc
+  return src
+}
+
+// 小规模向前预取：只让浏览器拉压缩图，不创建 canvas/位图。异常章节切换最多浪费几张图，
+// 但能把「翻到下一页才开始下载」的等待消掉；同时限制并发，避免低端机/弱网被预取打满。
+const prefetching = new Map<string, HTMLImageElement>()
+export function prefetchImage(url: string) {
+  if (!url || prefetching.has(url)) return
+  if (prefetching.size >= 8) {
+    const first = prefetching.keys().next().value
+    if (first) {
+      const old = prefetching.get(first)
+      prefetching.delete(first)
+      if (old) {
+        old.onload = null
+        old.onerror = null
+        if (!old.complete) old.src = ''
+      }
+    }
+  }
+  const image = new Image()
+  image.decoding = 'async'
+  const done = () => {
+    image.onload = null
+    image.onerror = null
+    prefetching.delete(url)
+  }
+  image.onload = done
+  image.onerror = done
+  prefetching.set(url, image)
+  image.src = url
+}
+
 function isGif(url: string): boolean {
   return url.toLowerCase().includes('.gif')
 }
@@ -205,6 +276,8 @@ interface DscImageProps {
   src: string
   /** 服务端已还原好的地址（兜底通道），缺省表示没有兜底可用。 */
   serverSrc?: string
+  /** 直连失败时使用的本站代理地址（主要用于无需 canvas 还原的图源）。 */
+  fallbackSrc?: string
   comicId: string
   scrambleId: string
   index?: number
@@ -216,13 +289,17 @@ interface DscImageProps {
 
 type Phase = 'idle' | 'loading' | 'error' | 'done'
 
-function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, fullWidth }: DscImageProps) {
+function DscImage({ src, serverSrc, fallbackSrc, comicId, scrambleId, index = 0, lazyAfter, fullWidth }: DscImageProps) {
   const [phase, setPhase] = useState<Phase>('idle')
   const [displaySrc, setDisplaySrc] = useState('')
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null)
   const [imgKey, setImgKey] = useState(0)
   // 本图是否已改走服务端兜底通道（本机还原失败或设备已熔断）。
   const [useServer, setUseServer] = useState(false)
+  const canFallback = Boolean(fallbackSrc && fallbackSrc !== src)
+  const initiallyFallback = canFallback && directHostBlocked(hostOf(src))
+  // 直连图片失败/超时后切到本站代理。host 已被多次超时判死时直接从代理开始。
+  const [useFallback, setUseFallback] = useState(initiallyFallback)
   // 原图尺寸：用于生成与真实渲染等高的 aspect-ratio 占位，加载/释放画布时滚动几何完全不变。
   const [natW, setNatW] = useState(0)
   const [natH, setNatH] = useState(0)
@@ -244,6 +321,11 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
   // lazyAfter/index 仅用于保持调用方签名（实际门控由 keepElement() 的保留范围完成）。
   void lazyAfter
   void index
+
+  useEffect(() => {
+    setUseFallback(canFallback && directHostBlocked(hostOf(src)))
+    setUseServer(false)
+  }, [src, fallbackSrc, canFallback])
 
   const needDescramble = !isGif(src) && scrambleId !== '0'
   // 熔断后新进入的图片直接走服务端；没有兜底地址时只能继续尝试本机还原。
@@ -365,7 +447,12 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
 
     const bust = (u: string) => (imgKey > 0 ? `${u}${u.includes('?') ? '&' : '?'}retry=${imgKey}` : u)
     const direct = !needDescramble || servedByServer
-    const url = direct && servedByServer && serverSrc ? bust(serverSrc) : bust(src)
+    const activeSrc = useFallback && fallbackSrc ? fallbackSrc : src
+    const url = direct && servedByServer && serverSrc ? bust(serverSrc) : bust(activeSrc)
+    const externalDirect = Boolean(
+      canFallback && !useFallback && !servedByServer && /^https?:\/\//i.test(activeSrc),
+    )
+    const directHost = externalDirect ? hostOf(activeSrc) : ''
     const image = new Image()
     image.decoding = 'async'
     // 跨域图片（例如源站直链）必须带 CORS 才能把像素读回画布；
@@ -385,6 +472,28 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
       }
     }
 
+    let directTimer = 0
+    const clearDirectTimer = () => {
+      if (directTimer) window.clearTimeout(directTimer)
+      directTimer = 0
+    }
+    const fallbackNow = (timedOut: boolean) => {
+      if (!canFallback || useFallback) return false
+      clearDirectTimer()
+      cleanup()
+      if (timedOut) {
+        noteDirectTimeout(directHost)
+        if (!image.complete) image.src = ''
+      }
+      setUseFallback(true)
+      return true
+    }
+    if (externalDirect) {
+      directTimer = window.setTimeout(() => {
+        if (loadTokenRef.current === token) fallbackNow(true)
+      }, DIRECT_TIMEOUT_MS)
+    }
+
     const retryOrFail = () => {
       if (retriesRef.current < 3) {
         retriesRef.current += 1
@@ -395,7 +504,9 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
     }
 
     image.onload = () => {
+      clearDirectTimer()
       cleanup()
+      if (externalDirect) noteDirectSuccess(directHost)
       if (loadTokenRef.current !== token) return
       const w = image.naturalWidth || 0
       const h = image.naturalHeight || 0
@@ -426,13 +537,18 @@ function DscImage({ src, serverSrc, comicId, scrambleId, index = 0, lazyAfter, f
       retryOrFail()
     }
     image.onerror = () => {
+      clearDirectTimer()
       cleanup()
       if (loadTokenRef.current !== token) return
+      if (fallbackNow(false)) return
       retryOrFail()
     }
     image.src = url
-    return abortLoad
-  }, [phase, imgKey, src, serverSrc, needDescramble, servedByServer, cutImage])
+    return () => {
+      clearDirectTimer()
+      abortLoad()
+    }
+  }, [phase, imgKey, src, serverSrc, fallbackSrc, useFallback, canFallback, needDescramble, servedByServer, cutImage])
 
   // 组件卸载或换页时使进行中的任务失效，并释放持有的画布。
   useEffect(() => {

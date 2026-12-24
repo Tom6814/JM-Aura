@@ -31,6 +31,8 @@ export interface ComicDetail extends ComicSummary {
 export interface ChapterPage {
   name?: string | null
   url?: string | null
+  /** 直连失败时使用的本站代理地址。 */
+  fallback_url?: string | null
 }
 
 export interface ChapterRaw {

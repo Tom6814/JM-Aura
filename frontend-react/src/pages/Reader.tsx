@@ -27,6 +27,8 @@ import { useToast } from '../toast'
 import DscImage, {
   DEFAULT_KEEP_PAGES,
   notifyViewportChanged,
+  prefetchImage,
+  preferredImageUrl,
   resetCanvasAvailability,
   setKeepPages,
 } from '../components/DscImage'
@@ -179,7 +181,7 @@ export default function Reader() {
     () =>
       d
         ? d.images
-            .map((im) => ({ name: im.name ?? '', url: im.url ?? '' }))
+            .map((im) => ({ name: im.name ?? '', url: im.url ?? '', fallback_url: im.fallback_url ?? '' }))
             .filter((p) => p.name !== '')
         : [],
     [d],
@@ -201,6 +203,7 @@ export default function Reader() {
           >
             <DscImage
               src={page.url || chapterImageUrl(chapterId, page.name, imgDomain)}
+              fallbackSrc={page.fallback_url || undefined}
               serverSrc={page.url ? undefined : chapterImageServerUrl(chapterId, page.name, imgDomain, scrambleId)}
               comicId={chapterId}
               scrambleId={scrambleId}
@@ -213,6 +216,18 @@ export default function Reader() {
       ),
     [names, start, limit, chapterId, imgDomain, scrambleId],
   )
+
+  // 低风险向前预取：只拉接下来两张压缩图，不创建画布；省流/2G 用户自动关闭。
+  useEffect(() => {
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+    if (conn?.saveData || conn?.effectiveType === '2g' || conn?.effectiveType === 'slow-2g') return
+    for (let i = limit; i < Math.min(pages.length, limit + 2); i++) {
+      const page = pages[i]
+      if (!page) continue
+      const src = page.url || chapterImageUrl(chapterId, page.name, imgDomain)
+      prefetchImage(preferredImageUrl(src, page.fallback_url || undefined))
+    }
+  }, [pages, limit, chapterId, imgDomain])
 
   // 所有设置改动都走这里：标记「用户动过」，供远端套用/回写判断。
   const applySetting = (patch: Partial<ReaderSettings>) => {
