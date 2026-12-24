@@ -11,7 +11,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "trace", "compression-br", "compression-gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "native-tls", "gzip", "brotli", "json", "cookies", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "json", "cookies", "http2"] }
 moka = { version = "0.12", features = ["future","sync"] }
 dashmap = "6"
 bytes = "1"

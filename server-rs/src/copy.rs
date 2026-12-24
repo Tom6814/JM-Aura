@@ -34,7 +34,6 @@ fn fav_query_key(token: &str, comic: &str) -> String {
 #[derive(Clone)]
 pub struct Copy {
     http: Client,
-    auth_http: Client,
     bases: Arc<Vec<String>>,
     fail: Arc<dashmap::DashMap<String, i64>>,
     search_cache: Cache<String, Arc<CopyEntry>>,
@@ -160,41 +159,62 @@ async fn copy_request_json(
 }
 
 async fn copy_auth_request_json(
-    http: &Client,
     path_base: &str,
     path: &str,
     form: &[(String, String)],
 ) -> Result<Value, String> {
+    // 上游账号接口同时检查 TLS/HTTP 指纹；reqwest 即使切到 native-tls 也会被误判。
+    // 注册/登录/重新登录都很低频，因此用与手工验证完全一致的 curl/OpenSSL 客户端。
+    // 密码只通过 stdin 传递，不出现在进程命令行里。
     let url = format!("{}/{}", path_base.trim_end_matches('/'), path.trim_start_matches('/'));
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form.iter().cloned())
         .finish();
-    let resp = http
-        .post(url)
-        .timeout(Duration::from_secs(8))
-        .header("User-Agent", "COPY/3.0.0")
-        .header("Accept", "application/json")
-        .header("version", "2025.08.15")
-        .header("platform", "1")
-        .header("webp", "1")
-        .header("region", "1")
-        .header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
-        .body(body)
-        .send()
+    let mut child = tokio::process::Command::new("curl")
+        .arg("-sS")
+        .arg("--max-time")
+        .arg("10")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg("User-Agent: COPY/3.0.0")
+        .arg("-H")
+        .arg("Accept: application/json")
+        .arg("-H")
+        .arg("version: 2025.08.15")
+        .arg("-H")
+        .arg("platform: 1")
+        .arg("-H")
+        .arg("webp: 1")
+        .arg("-H")
+        .arg("region: 1")
+        .arg("-H")
+        .arg("Content-Type: application/x-www-form-urlencoded;charset=utf-8")
+        .arg("--data-binary")
+        .arg("@-")
+        .arg(&url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("copy curl unavailable: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(body.as_bytes()).await;
+    }
+    let out = child
+        .wait_with_output()
         .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let body = resp.bytes().await.map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        let detail = s(v.get("detail").or(v.get("message")));
+        .map_err(|e| format!("copy curl failed: {e}"))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if detail.is_empty() {
-            format!("HTTP {status}")
+            "copy curl request failed".into()
         } else {
-            format!("HTTP {status}: {detail}")
+            format!("copy curl request failed: {detail}")
         });
     }
-    Ok(v)
+    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
 impl Copy {
@@ -214,19 +234,6 @@ impl Copy {
                 .user_agent(UA)
                 .pool_max_idle_per_host(24)
                 .pool_idle_timeout(Duration::from_secs(90))
-                .tcp_keepalive(Duration::from_secs(30))
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap(),
-            // 拷贝账号注册/登录会检查 TLS 指纹；rustls 会被误判为破解客户端，
-            // 仅账号认证低频请求使用 native-tls/OpenSSL，公共目录/图片高热路径仍走 rustls。
-            auth_http: Client::builder()
-                .user_agent(UA)
-                .use_native_tls()
-                .no_gzip()
-                .no_brotli()
-                .pool_max_idle_per_host(4)
-                .pool_idle_timeout(Duration::from_secs(60))
                 .tcp_keepalive(Duration::from_secs(30))
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -596,7 +603,7 @@ impl Copy {
         });
         let mut last = "no copy api route".to_string();
         for base in bases {
-            let v = match copy_auth_request_json(&self.auth_http, &base, path, &form).await {
+            let v = match copy_auth_request_json(&base, path, &form).await {
                 Ok(x) => x,
                 Err(e) => {
                     last = e;

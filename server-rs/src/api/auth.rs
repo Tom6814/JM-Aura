@@ -783,6 +783,46 @@ async fn bika_register_run(st: AppState, id: String, owner: String) {
 static COPY_REG_TASKS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
     once_cell::sync::Lazy::new(dashmap::DashMap::new);
 
+const COPY_REG_SPACING_SECS: i64 = 15 * 60;
+const COPY_REG_UPSTREAM_COOLDOWN_SECS: i64 = 60 * 60;
+
+fn copy_reg_reserve_slot(st: &AppState) -> i64 {
+    st.store.update(
+        "copy_register_state.json",
+        json!({"next_slot":0}),
+        false,
+        |d| {
+            let t = now();
+            let cur = i(d.get("next_slot"));
+            let slot = cur.max(t);
+            if let Some(m) = d.as_object_mut() {
+                m.insert("next_slot".into(), json!(slot + COPY_REG_SPACING_SECS));
+            }
+            slot
+        },
+    )
+}
+
+fn copy_reg_upstream_limited(msg: &str) -> bool {
+    msg.contains("注冊賬號過多") || msg.contains("注册账号过多")
+}
+
+fn copy_reg_note_upstream_limited(st: &AppState) {
+    st.store.update(
+        "copy_register_state.json",
+        json!({"next_slot":0}),
+        false,
+        |d| {
+            let until = now() + COPY_REG_UPSTREAM_COOLDOWN_SECS;
+            if i(d.get("next_slot")) < until {
+                if let Some(m) = d.as_object_mut() {
+                    m.insert("next_slot".into(), json!(until));
+                }
+            }
+        },
+    );
+}
+
 fn copy_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
     if let Some(mut x) = COPY_REG_TASKS.get_mut(id) {
         if let Some(m) = x.as_object_mut() {
@@ -794,6 +834,19 @@ fn copy_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)
 
 async fn copy_register_run(st: AppState, id: String, owner: String) {
     let mut last = "拷贝漫画注册失败（上游可能限流），请稍后重试".to_string();
+    // 上游按服务器出口 IP 全局限量（实测约每小时数个）；这里把全站注册请求串行稀疏化，
+    // 避免高峰期瞬间打满上游配额。低频功能，持久状态只有一个 next_slot 数字。
+    let slot = copy_reg_reserve_slot(&st);
+    let wait_secs = slot - now();
+    if wait_secs > 0 {
+        copy_reg_update(&id, |m| {
+            m.insert(
+                "step".into(),
+                json!(format!("上游注册冷却中，预计还需约 {} 分钟…", (wait_secs + 59) / 60)),
+            );
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)).await;
+    }
     for attempt in 1..=3 {
         if attempt > 1 {
             copy_reg_update(&id, |m| {
@@ -810,6 +863,10 @@ async fn copy_register_run(st: AppState, id: String, owner: String) {
         });
         if let Err(e) = st.copy.register(&username, &password).await {
             last = e;
+            if copy_reg_upstream_limited(&last) {
+                copy_reg_note_upstream_limited(&st);
+                break;
+            }
             // 风控/参数错误立刻停止；只有极罕见的用户名碰撞才值得换一个新用户名重试。
             let collision = last.contains("id已被佔用") || last.contains("id已被占用");
             if crate::copy::anti_piracy(&last) || !collision {
@@ -845,7 +902,9 @@ async fn copy_register_run(st: AppState, id: String, owner: String) {
             }
         }
     }
-    if crate::copy::anti_piracy(&last) {
+    if copy_reg_upstream_limited(&last) {
+        last = "拷贝漫画上游当前注册人数已满，系统已自动冷却，请稍后重试".into();
+    } else if crate::copy::anti_piracy(&last) {
         last = "拷贝漫画上游暂时限制服务器注册，请稍后重试或手动绑定已有账号".into();
     }
     copy_reg_update(&id, |m| {

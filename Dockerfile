@@ -18,7 +18,7 @@ RUN cargo build --release --manifest-path server-rs/Cargo.toml
 
 # ---- Stage 3: runtime (minimal image, ca-certs + tzdata, non-root) ----
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata curl && \
     rm -rf /var/lib/apt/lists/* && \
     useradd -u 10001 -m app
 WORKDIR /app
