@@ -18,6 +18,9 @@ const PAGE_SIZE: i64 = 18;
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const APP_UA: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.5735.196 Mobile Safari/537.36 iDOKit/1.0.0 RSSX/1.0.0";
 
+static COPY_AUTH_CURL_LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+
 static FAV_QUERY_CACHE: once_cell::sync::Lazy<moka::sync::Cache<String, Option<i64>>> =
     once_cell::sync::Lazy::new(|| {
         moka::sync::Cache::builder()
@@ -170,6 +173,8 @@ async fn copy_auth_request_json(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form.iter().cloned())
         .finish();
+    // 串行化低频 curl 子进程，避免异常流量一次性制造大量进程/连接。
+    let _curl_guard = COPY_AUTH_CURL_LOCK.lock().await;
     let mut child = tokio::process::Command::new("curl")
         .arg("-sS")
         .arg("--max-time")
