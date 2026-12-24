@@ -63,6 +63,7 @@ import { AFDIAN_URL, BRAND_GRADIENT, HEADING_FONT } from './theme'
 import { CenterLoading, OnlineBadge } from './components'
 import Announcement from './components/Announcement'
 import { BikaBindPrompt } from './components/BikaBindPrompt'
+import { CopyBindPrompt } from './components/CopyBindPrompt'
 
 const Home = lazy(() => import('./pages/Home'))
 const Search = lazy(() => import('./pages/Search'))
@@ -704,6 +705,7 @@ export default function App() {
 
       {/* 首次切换到哔咔且未绑定时，弹一次绑定引导（游客不弹） */}
       <BikaBindPrompt />
+      <CopyBindPrompt />
     </Box>
   )
 }

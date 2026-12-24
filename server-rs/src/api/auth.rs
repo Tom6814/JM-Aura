@@ -780,12 +780,109 @@ async fn bika_register_run(st: AppState, id: String, owner: String) {
         m.insert("error".into(), json!(last));
     });
 }
+static COPY_REG_TASKS: once_cell::sync::Lazy<dashmap::DashMap<String, Value>> =
+    once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+fn copy_reg_update(id: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    if let Some(mut x) = COPY_REG_TASKS.get_mut(id) {
+        if let Some(m) = x.as_object_mut() {
+            f(m);
+            m.insert("updated".into(), json!(now()));
+        }
+    }
+}
+
+async fn copy_register_run(st: AppState, id: String, owner: String) {
+    let mut last = "拷贝漫画注册失败（上游可能限流），请稍后重试".to_string();
+    for attempt in 1..=3 {
+        if attempt > 1 {
+            copy_reg_update(&id, |m| {
+                m.insert("step".into(), json!("上游限流，正在重试…"));
+                m.insert("attempt".into(), json!(attempt));
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(1200 * attempt as u64)).await;
+        }
+        let username = format!("aura{}", rand_alnum(8));
+        let password = format!("a1{}z9", rand_alnum(12));
+        copy_reg_update(&id, |m| {
+            m.insert("step".into(), json!("正在创建拷贝漫画账号…"));
+            m.insert("attempt".into(), json!(attempt));
+        });
+        if let Err(e) = st.copy.register(&username, &password).await {
+            last = e;
+            if crate::copy::anti_piracy(&last) {
+                break;
+            }
+            continue;
+        }
+        copy_reg_update(&id, |m| {
+            m.insert("step".into(), json!("正在登录新账号…"));
+        });
+        let Ok(v) = st.copy.login(&username, &password).await else {
+            continue;
+        };
+        let token = s(v.get("token"));
+        if token.is_empty() {
+            continue;
+        }
+        copy_reg_update(&id, |m| {
+            m.insert("step".into(), json!("正在绑定到当前账号…"));
+        });
+        copy_cred_set(&st, &owner, &username, &password, &token);
+        copy_reg_update(&id, |m| {
+            m.insert("state".into(), json!("done"));
+            m.insert("step".into(), json!("已完成绑定"));
+            m.insert("account".into(), json!(username));
+        });
+        return;
+    }
+    if crate::copy::anti_piracy(&last) {
+        last = "拷贝漫画上游暂时限制服务器注册，请稍后重试或手动绑定已有账号".into();
+    }
+    copy_reg_update(&id, |m| {
+        m.insert("state".into(), json!("error"));
+        m.insert("step".into(), json!(""));
+        m.insert("error".into(), json!(last));
+    });
+}
+
 pub async fn v2_register(
     State(st): State<AppState>,
     Extension(id): Extension<Identity>,
     Path(src): Path<String>,
     _body: Option<Json<Value>>,
 ) -> Json<Value> {
+    if src == "copy" {
+        if id.site_user.is_empty() {
+            return fail(1014, "请先登录站点账号");
+        }
+        for x in COPY_REG_TASKS.iter() {
+            if s(x.get("owner")) == id.site_user && s(x.get("state")) == "running" {
+                let mut v = x.clone();
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("owner");
+                    m.remove("updated");
+                }
+                return env(v);
+            }
+        }
+        let (existing, _, _) = copy_cred_login(&st, &id.site_user);
+        if !existing.is_empty() {
+            return env(json!({"state":"done","step":"已完成绑定","account":existing}));
+        }
+        let tid = rand_alnum(16);
+        let task = json!({"task_id":tid,"state":"running","step":"正在创建拷贝漫画账号…","attempt":1,"max_attempts":3,"owner":id.site_user,"updated":now()});
+        COPY_REG_TASKS.insert(tid.clone(), task.clone());
+        let st2 = st.clone();
+        let owner = id.site_user.clone();
+        tokio::spawn(async move { copy_register_run(st2, tid.clone(), owner).await });
+        let mut v = task;
+        if let Some(m) = v.as_object_mut() {
+            m.remove("owner");
+            m.remove("updated");
+        }
+        return env(v);
+    }
     if src != "bika" {
         return fail(1002, "JM register not supported in app API");
     }
@@ -825,6 +922,23 @@ pub async fn v2_register_status(
     Extension(id): Extension<Identity>,
     Path((src, tid)): Path<(String, String)>,
 ) -> Json<Value> {
+    if src == "copy" {
+        if id.site_user.is_empty() {
+            return fail(1014, "请先登录站点账号");
+        }
+        let Some(x) = COPY_REG_TASKS.get(&tid) else {
+            return fail(1002, "注册任务不存在或已过期");
+        };
+        if s(x.get("owner")) != id.site_user {
+            return fail(1002, "注册任务不存在或已过期");
+        }
+        let mut v = x.clone();
+        if let Some(m) = v.as_object_mut() {
+            m.remove("owner");
+            m.remove("updated");
+        }
+        return env(v);
+    }
     if src != "bika" {
         return fail(1002, "Not supported source");
     }

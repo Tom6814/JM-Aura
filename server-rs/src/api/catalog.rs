@@ -203,7 +203,7 @@ pub async fn v2_caps(
     if src == "copy" {
         let (copy_user, _, _) = copy_cred_login(&st, &id.site_user);
         return env(
-            json!({"source":"copy","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":false,"like":false,"comment":true,"comment_like":false,"comment_write":false,"novel":false,"novel_export":false,"download":true,"checkin":false,"register":false,"daily":false},"logged_in":!copy_user.is_empty(),"public_account":false}),
+            json!({"source":"copy","caps":{"search":true,"categories":true,"leaderboard":true,"random":true,"comic_detail":true,"chapter":true,"also_viewed":true,"favorite":true,"favorite_folder":false,"like":false,"comment":true,"comment_like":false,"comment_write":false,"novel":false,"novel_export":false,"download":true,"checkin":false,"register":true,"daily":false},"logged_in":!copy_user.is_empty(),"public_account":false}),
         );
     }
     if src == "bika" {

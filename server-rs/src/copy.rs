@@ -81,7 +81,7 @@ fn theme_name(v: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-fn anti_piracy(msg: &str) -> bool {
+pub(crate) fn anti_piracy(msg: &str) -> bool {
     let x = msg.to_lowercase();
     x.contains("破解")
         || x.contains("正版")
@@ -156,6 +156,44 @@ async fn copy_request_json(
         return Err(format!("HTTP {status}"));
     }
     serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+async fn copy_auth_request_json(
+    http: &Client,
+    path_base: &str,
+    path: &str,
+    form: &[(String, String)],
+) -> Result<Value, String> {
+    let url = format!("{}/{}", path_base.trim_end_matches('/'), path.trim_start_matches('/'));
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form.iter().cloned())
+        .finish();
+    let resp = http
+        .post(url)
+        .timeout(Duration::from_secs(8))
+        .header("User-Agent", "COPY/3.0.0")
+        .header("Accept", "application/json")
+        .header("version", "2025.08.15")
+        .header("platform", "1")
+        .header("webp", "1")
+        .header("region", "1")
+        .header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let detail = s(v.get("detail").or(v.get("message")));
+        return Err(if detail.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {detail}")
+        });
+    }
+    Ok(v)
 }
 
 impl Copy {
@@ -529,17 +567,73 @@ impl Copy {
             "raw":{"scramble_id":"0","album_id":comic,"photo_id":key,"title":s(ch.get("name"))},
         }))
     }
+    async fn auth_results(
+        &self,
+        path: &str,
+        form: Vec<(String, String)>,
+    ) -> Result<Value, String> {
+        let t = now();
+        let mut bases = self.bases.as_ref().clone();
+        bases.sort_by_key(|b| {
+            self.fail
+                .get(b)
+                .map(|x| *x.value() > t)
+                .unwrap_or(false)
+        });
+        let mut last = "no copy api route".to_string();
+        for base in bases {
+            let v = match copy_auth_request_json(&self.http, &base, path, &form).await {
+                Ok(x) => x,
+                Err(e) => {
+                    last = e;
+                    self.fail.insert(base.clone(), now() + 120);
+                    continue;
+                }
+            };
+            if i(v.get("code")) != 200 {
+                // 注册/登录业务错误与出口 IP、账号或凭据有关，不应在镜像间放大重试。
+                let msg = s(v.get("message"));
+                return Err(if msg.is_empty() {
+                    "copy upstream auth business error".into()
+                } else {
+                    msg
+                });
+            }
+            self.fail.remove(&base);
+            return Ok(v.get("results").cloned().unwrap_or(json!({})));
+        }
+        Err(last)
+    }
+
+    pub async fn register(&self, username: &str, password: &str) -> Result<(), String> {
+        // copymanga 公开注册接口：明文密码表单 + source=freeSite。
+        // 与登录不同，这里 password 不做加盐 Base64 变换。
+        self.auth_results(
+            "/register",
+            vec![
+                ("username".into(), username.to_string()),
+                ("password".into(), password.to_string()),
+                ("source".into(), "freeSite".into()),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn login(&self, username: &str, password: &str) -> Result<Value, String> {
-        let encoded = general_purpose::STANDARD.encode(format!("{password}-1729").as_bytes());
-        // 与 Breeze copyComic 插件保持一致：登录只提交 username/password/salt，不带额外查询或字段。
+        // 新版拷贝登录要求随机四位 salt，并同时提交 source/version/platform；
+        // 旧式固定 1729 且缺少字段时会返回 code=200 但 token=null 的伪成功。
+        let salt = rand::rng().random_range(1000..=9999).to_string();
+        let encoded = general_purpose::STANDARD.encode(format!("{password}-{salt}").as_bytes());
         let form = vec![
             ("username".into(), username.to_string()),
             ("password".into(), encoded),
-            ("salt".into(), "1729".into()),
+            ("salt".into(), salt),
+            ("source".into(), "freeSite".into()),
+            ("version".into(), "2025.05.09".into()),
+            ("platform".into(), "1".into()),
         ];
-        let v = self
-            .fetch_results_ex(Method::POST, "/login", vec![], Some(form), None)
-            .await?;
+        let v = self.auth_results("/login", form).await?;
         if s(v.get("token")).is_empty() {
             return Err("拷贝漫画登录成功但未返回 token".into());
         }
