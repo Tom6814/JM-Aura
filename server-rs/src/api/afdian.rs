@@ -16,7 +16,7 @@ fn afdian_sign(token: &str, params: &str, ts: i64, user_id: &str) -> String {
     hex::encode(md5::compute(format!("{token}params{params}ts{ts}user_id{user_id}")).0)
 }
 static AFDIAN_HTTP: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
-    reqwest::Client::builder()
+    reqwest::Client::builder().use_rustls_tls()
         .timeout(Duration::from_secs(12))
         .build()
         .unwrap()

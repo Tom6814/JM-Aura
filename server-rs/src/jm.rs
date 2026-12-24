@@ -195,7 +195,7 @@ fn cookie_header(cookies: &HashMap<String, String>) -> String {
 
 impl Jm {
     pub fn new() -> Self {
-        let http = Client::builder()
+        let http = Client::builder().use_rustls_tls()
             .user_agent(USER_AGENT)
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(90))

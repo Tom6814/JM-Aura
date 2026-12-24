@@ -153,7 +153,7 @@ impl Img {
             .unwrap_or(256)
             * 1024
             * 1024;
-        let verify = Client::builder()
+        let verify = Client::builder().use_rustls_tls()
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))

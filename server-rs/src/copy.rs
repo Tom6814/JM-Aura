@@ -210,7 +210,7 @@ impl Copy {
             .filter(|x| !x.is_empty())
             .unwrap_or_else(|| DEFAULT_BASES.iter().map(|x| x.to_string()).collect());
         Copy {
-            http: Client::builder()
+            http: Client::builder().use_rustls_tls()
                 .user_agent(UA)
                 .pool_max_idle_per_host(24)
                 .pool_idle_timeout(Duration::from_secs(90))
