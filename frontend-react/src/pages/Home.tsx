@@ -375,11 +375,11 @@ function CopyHome() {
         <>
           <Box sx={{ mb: 3.5 }}>
             <SectionTitle>拷贝热门</SectionTitle>
-            <ComicCoverRow items={state.data?.hot ?? []} loadMore={(page) => loadCopyLeaderboard('tf', page)} />
+            <ComicCoverRow items={state.data?.hot ?? []} loadMore={(page) => loadCopyLeaderboard('tf', page + 1)} />
           </Box>
           <Box sx={{ mb: 3.5 }}>
             <SectionTitle>拷贝更新</SectionTitle>
-            <ComicCoverRow items={state.data?.latest ?? []} loadMore={(page) => loadCopyLeaderboard('mr', page)} />
+            <ComicCoverRow items={state.data?.latest ?? []} loadMore={(page) => loadCopyLeaderboard('mr', page + 1)} />
           </Box>
         </>
       )}

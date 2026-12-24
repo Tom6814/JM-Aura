@@ -40,6 +40,35 @@ fn mcp_list_schema() -> Value {
     let arr=mcp_tools().as_array().cloned().unwrap_or_default().into_iter().map(|t|{let n=s(t.get("name"));let schema=match n.as_str(){"search_comics"=>mcp_schema(json!({"query":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["query"]),"get_comic"=>mcp_schema(json!({"comic_id":{"type":"string"},"source":{"type":"string"}}),vec!["comic_id"]),"get_chapter_pages"=>mcp_schema(json!({"chapter_id":{"type":"string"},"source":{"type":"string"}}),vec!["chapter_id"]),"get_chapter_page_image"=>mcp_schema(json!({"chapter_id":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["chapter_id","page"]),"get_comments"=>mcp_schema(json!({"comic_id":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec!["comic_id"]),"get_leaderboard"=>mcp_schema(json!({"category":{"type":"string"},"sort":{"type":"string"},"page":{"type":"integer"},"source":{"type":"string"}}),vec![]),"get_random"=>mcp_schema(json!({"source":{"type":"string"}}),vec![]),"get_my_favorites"=>mcp_schema(json!({"page":{"type":"integer"},"source":{"type":"string"}}),vec![]),"get_my_history"=>mcp_schema(json!({"limit":{"type":"integer"}}),vec![]),"search_novels"=>mcp_schema(json!({"query":{"type":"string"},"page":{"type":"integer"}}),vec!["query"]),"get_novel"=>mcp_schema(json!({"novel_id":{"type":"string"}}),vec!["novel_id"]),"get_novel_chapter"=>mcp_schema(json!({"chapter_id":{"type":"string"},"lang":{"type":"string"}}),vec!["chapter_id"]),"get_my_novel_favorites"=>mcp_schema(json!({"page":{"type":"integer"}}),vec![]),"get_novel_comments"=>mcp_schema(json!({"novel_id":{"type":"string"},"page":{"type":"integer"}}),vec!["novel_id"]),"get_novel_list"=>mcp_schema(json!({"page":{"type":"integer"}}),vec![]),"get_random_novels"=>mcp_schema(json!({}),vec![]),_=>mcp_schema(json!({"content":{"type":"string"},"comic_id":{"type":"string"},"novel_id":{"type":"string"}}),vec!["content"])};json!({"name":n,"description":s(t.get("label")),"inputSchema":schema})}).collect::<Vec<_>>();
     json!(arr)
 }
+
+pub(crate) fn mcp_client_tool_projection() -> Value {
+    let meta = mcp_tools();
+    let schemas = mcp_list_schema();
+    let mut by_name = serde_json::Map::new();
+    for t in meta.as_array().cloned().unwrap_or_default() {
+        by_name.insert(s(t.get("name")), t);
+    }
+    let tools = schemas
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut x| {
+            let name = s(x.get("name"));
+            let m = by_name.get(&name).cloned().unwrap_or(json!({}));
+            let write = m.get("write").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(o) = x.as_object_mut() {
+                o.insert("kind".into(), json!(if write { "write" } else { "read" }));
+                o.insert("requiresConfirmation".into(), json!(write));
+                o.insert("authRequired".into(), json!(m.get("auth_required").and_then(|v| v.as_bool()).unwrap_or(false)));
+                o.insert("execution".into(), json!("mcp"));
+            }
+            x
+        })
+        .collect::<Vec<_>>();
+    json!(tools)
+}
+
 fn mcp_text(v: Value) -> Value {
     json!({"content":[{"type":"text","text":serde_json::to_string(&v).unwrap_or_else(|_|"{}".into())}]})
 }

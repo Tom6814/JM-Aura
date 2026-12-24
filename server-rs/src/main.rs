@@ -102,7 +102,8 @@ pub fn build_app(st: AppState) -> Router {
         .and(NotForContentType::IMAGES)
         .and(NotForContentType::const_new("application/zip"))
         .and(NotForContentType::const_new("application/epub+zip"))
-        .and(NotForContentType::const_new("application/octet-stream"));
+        .and(NotForContentType::const_new("application/octet-stream"))
+        .and(NotForContentType::const_new("text/plain"));
     Router::new()
         .route("/api/site/login", post(site_login))
         .route("/api/site/me", get(site_me))
@@ -150,6 +151,41 @@ pub fn build_app(st: AppState) -> Router {
             get(sw_content_list).post(sw_content_save),
         )
         .route("/api/sliverwhale/content/{key}", delete(sw_content_delete))
+        .route("/api/client/manifest", get(client_manifest))
+        .route("/api/client/auth/login", post(client_login))
+        .route("/api/client/auth/refresh", post(client_refresh))
+        .route("/api/client/auth/logout", post(client_logout))
+        .route("/api/client/auth/me", get(client_me))
+        .route(
+            "/api/client/upstream-accounts",
+            get(client_upstream_accounts),
+        )
+        .route(
+            "/api/client/upstream-accounts/{source}",
+            post(client_upstream_bind).delete(client_upstream_delete),
+        )
+        .route(
+            "/api/client/downloads/tasks",
+            get(client_download_tasks),
+        )
+        .route(
+            "/api/client/downloads/tasks/{task_id}",
+            get(client_download_task_get).delete(client_download_task_delete),
+        )
+        .route(
+            "/api/client/downloads/tasks/{task_id}/file",
+            get(client_download_file),
+        )
+        .route("/api/client/sync/history", get(client_sync_history_get))
+        .route(
+            "/api/client/sync/history/batch",
+            post(client_sync_history_batch),
+        )
+        .route(
+            "/api/client/sync/reader-settings",
+            get(client_reader_settings_get).put(client_reader_settings_put),
+        )
+        .route("/api/client/ai/tools", get(client_ai_tools))
         .route("/api/polls", get(polls::polls_list))
         .route("/api/polls/{id}", get(polls::poll_get))
         .route("/api/polls/{id}/mine", get(polls::poll_mine))
@@ -340,6 +376,7 @@ mod tests {
             store,
             jm: jm::Jm::new(),
             bika: bika::Bika::new(),
+            copy: copy::Copy::new(),
             img: img::Img::new(),
             dl,
             online: Arc::new(dashmap::DashMap::new()),

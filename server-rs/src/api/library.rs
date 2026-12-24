@@ -3,7 +3,7 @@ use super::*;
 fn aura_file(user: &str) -> String {
     format!("aura/{}.json", crate::state::safe_user(user))
 }
-fn aura_prepare(st: &AppState, user: &str) -> String {
+pub(super) fn aura_prepare(st: &AppState, user: &str) -> String {
     let file = aura_file(user);
     if !st.store.path(&file).exists() {
         if let Some(v) = st
@@ -18,9 +18,54 @@ fn aura_prepare(st: &AppState, user: &str) -> String {
     }
     file
 }
-fn aura_user_doc(st: &AppState, user: &str) -> Value {
+pub(super) fn aura_user_doc(st: &AppState, user: &str) -> Value {
     let file = aura_prepare(st, user);
     st.store.doc(&file)
+}
+pub(super) fn history_source(src: &str) -> String {
+    match src {
+        "bika" | "copy" => src.to_string(),
+        _ => "jm".to_string(),
+    }
+}
+pub(super) fn canonical_history_key(source: &str, comic: &str) -> String {
+    let src = history_source(source);
+    let stripped = comic
+        .strip_prefix(&format!("{src}:"))
+        .unwrap_or(comic)
+        .trim();
+    format!("{src}:{stripped}")
+}
+pub(super) fn parse_history_key(key: &str, rec: &Value) -> (String, String) {
+    if let Some((src, comic)) = key.split_once(':') {
+        if matches!(src, "jm" | "bika" | "copy") && !comic.is_empty() {
+            return (src.to_string(), comic.to_string());
+        }
+    }
+    (history_source(&s(rec.get("source"))), key.to_string())
+}
+pub(super) fn merged_history_rows(h: serde_json::Map<String, Value>) -> Vec<(String, String, Value)> {
+    let mut merged: HashMap<(String, String), Value> = HashMap::new();
+    for (key, rec) in h {
+        let (source, comic) = parse_history_key(&key, &rec);
+        if comic.is_empty() {
+            continue;
+        }
+        let k = (source, comic);
+        let replace = merged
+            .get(&k)
+            .map(|old| i(rec.get("timestamp")) >= i(old.get("timestamp")))
+            .unwrap_or(true);
+        if replace {
+            merged.insert(k, rec);
+        }
+    }
+    let mut xs = merged
+        .into_iter()
+        .map(|((source, comic), rec)| (source, comic, rec))
+        .collect::<Vec<_>>();
+    xs.sort_by_key(|(_, _, r)| -i(r.get("timestamp")));
+    xs
 }
 pub async fn aura_history_get(
     State(st): State<AppState>,
@@ -37,10 +82,9 @@ pub async fn aura_history_get(
         .and_then(|x| x.as_object())
         .cloned()
         .unwrap_or_default();
-    let mut xs = h.into_iter().map(|(aid, r)| (aid, r)).collect::<Vec<_>>();
-    xs.sort_by_key(|(_, r)| -i(r.get("timestamp")));
+    let mut xs = merged_history_rows(h);
     xs.truncate(limit);
-    let out=xs.into_iter().map(|(aid,r)|json!({"album_id":aid,"album_title":s(r.get("album_title")),"photo_id":s(r.get("photo_id")),"title":s(r.get("title")),"page_index":i(r.get("page_index")).max(0),"timestamp":i(r.get("timestamp")),"type":if s(r.get("type")).is_empty(){"comic".into()}else{s(r.get("type"))},"scroll_pct":f(r.get("scroll_pct")).clamp(0.0,1.0),"source":if s(r.get("source")).is_empty(){"jm".into()}else{s(r.get("source"))},"lang":s(r.get("lang"))})).collect::<Vec<_>>();
+    let out=xs.into_iter().map(|(source,aid,r)|json!({"album_id":aid,"album_title":s(r.get("album_title")),"photo_id":s(r.get("photo_id")),"title":s(r.get("title")),"page_index":i(r.get("page_index")).max(0),"timestamp":i(r.get("timestamp")),"type":if s(r.get("type")).is_empty(){"comic".into()}else{s(r.get("type"))},"scroll_pct":f(r.get("scroll_pct")).clamp(0.0,1.0),"source":source,"lang":s(r.get("lang"))})).collect::<Vec<_>>();
     env(json!(out))
 }
 pub async fn aura_history_post(
@@ -62,7 +106,17 @@ pub async fn aura_history_post(
             b.insert("history".into(), json!({}));
         }
         let h = b.get_mut("history").unwrap().as_object_mut().unwrap();
-        let mut rec = h.get(&aid).cloned().unwrap_or(json!({}));
+        let preliminary_key = canonical_history_key(&s(body.get("source")), &aid);
+        let legacy_key = if s(body.get("source")).is_empty() || s(body.get("source")) == "jm" {
+            aid.clone()
+        } else {
+            String::new()
+        };
+        let mut rec = h
+            .get(&preliminary_key)
+            .cloned()
+            .or_else(|| h.get(&legacy_key).cloned())
+            .unwrap_or(json!({}));
         let m = rec.as_object_mut().unwrap();
         for (srckey, dst) in [
             ("album_title", "album_title"),
@@ -91,7 +145,8 @@ pub async fn aura_history_post(
             ts = now() * 1000
         }
         m.insert("timestamp".into(), json!(ts));
-        h.insert(aid.clone(), rec);
+        let key = canonical_history_key(&s(rec.get("source")), &aid);
+        h.insert(key, rec);
     });
     env(json!({"status":"success"}))
 }
