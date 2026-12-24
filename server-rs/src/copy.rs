@@ -34,6 +34,7 @@ fn fav_query_key(token: &str, comic: &str) -> String {
 #[derive(Clone)]
 pub struct Copy {
     http: Client,
+    auth_http: Client,
     bases: Arc<Vec<String>>,
     fail: Arc<dashmap::DashMap<String, i64>>,
     search_cache: Cache<String, Arc<CopyEntry>>,
@@ -213,6 +214,17 @@ impl Copy {
                 .user_agent(UA)
                 .pool_max_idle_per_host(24)
                 .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_keepalive(Duration::from_secs(30))
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+            // 拷贝账号注册/登录会检查 TLS 指纹；rustls 会被误判为破解客户端，
+            // 仅账号认证低频请求使用 native-tls/OpenSSL，公共目录/图片高热路径仍走 rustls。
+            auth_http: Client::builder()
+                .user_agent(UA)
+                .use_native_tls()
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(60))
                 .tcp_keepalive(Duration::from_secs(30))
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -582,7 +594,7 @@ impl Copy {
         });
         let mut last = "no copy api route".to_string();
         for base in bases {
-            let v = match copy_auth_request_json(&self.http, &base, path, &form).await {
+            let v = match copy_auth_request_json(&self.auth_http, &base, path, &form).await {
                 Ok(x) => x,
                 Err(e) => {
                     last = e;

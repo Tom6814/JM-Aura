@@ -797,7 +797,7 @@ async fn copy_register_run(st: AppState, id: String, owner: String) {
     for attempt in 1..=3 {
         if attempt > 1 {
             copy_reg_update(&id, |m| {
-                m.insert("step".into(), json!("上游限流，正在重试…"));
+                m.insert("step".into(), json!("正在重试…"));
                 m.insert("attempt".into(), json!(attempt));
             });
             tokio::time::sleep(std::time::Duration::from_millis(1200 * attempt as u64)).await;
@@ -810,7 +810,9 @@ async fn copy_register_run(st: AppState, id: String, owner: String) {
         });
         if let Err(e) = st.copy.register(&username, &password).await {
             last = e;
-            if crate::copy::anti_piracy(&last) {
+            // 风控/参数错误立刻停止；只有极罕见的用户名碰撞才值得换一个新用户名重试。
+            let collision = last.contains("id已被佔用") || last.contains("id已被占用");
+            if crate::copy::anti_piracy(&last) || !collision {
                 break;
             }
             continue;
@@ -818,23 +820,30 @@ async fn copy_register_run(st: AppState, id: String, owner: String) {
         copy_reg_update(&id, |m| {
             m.insert("step".into(), json!("正在登录新账号…"));
         });
-        let Ok(v) = st.copy.login(&username, &password).await else {
-            continue;
-        };
-        let token = s(v.get("token"));
-        if token.is_empty() {
-            continue;
+        match st.copy.login(&username, &password).await {
+            Ok(v) => {
+                let token = s(v.get("token"));
+                if token.is_empty() {
+                    last = "拷贝漫画注册成功，但登录未返回 token".into();
+                    break;
+                }
+                copy_reg_update(&id, |m| {
+                    m.insert("step".into(), json!("正在绑定到当前账号…"));
+                });
+                copy_cred_set(&st, &owner, &username, &password, &token);
+                copy_reg_update(&id, |m| {
+                    m.insert("state".into(), json!("done"));
+                    m.insert("step".into(), json!("已完成绑定"));
+                    m.insert("account".into(), json!(username));
+                });
+                return;
+            }
+            Err(e) => {
+                // 不继续注册第二个账号，避免登录阶段抖动时在上游留下孤儿账号。
+                last = format!("拷贝漫画注册成功，但登录失败：{e}");
+                break;
+            }
         }
-        copy_reg_update(&id, |m| {
-            m.insert("step".into(), json!("正在绑定到当前账号…"));
-        });
-        copy_cred_set(&st, &owner, &username, &password, &token);
-        copy_reg_update(&id, |m| {
-            m.insert("state".into(), json!("done"));
-            m.insert("step".into(), json!("已完成绑定"));
-            m.insert("account".into(), json!(username));
-        });
-        return;
     }
     if crate::copy::anti_piracy(&last) {
         last = "拷贝漫画上游暂时限制服务器注册，请稍后重试或手动绑定已有账号".into();
