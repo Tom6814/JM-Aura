@@ -758,6 +758,22 @@ pub async fn v2_comic(
         }
         return x.into_response();
     }
+    if src == "copy" {
+        let cacheable = uncached_rule(&st, &id, &src);
+        let key = format!("copy:comic:{cid}");
+        if cacheable {
+            if let Some(r) = packed_lookup(&key, &h) {
+                return r;
+            }
+        }
+        let x = v2_comic_data(&st, &id, &src, &cid).await;
+        st.stats
+            .title_work(&src, "comic", &cid, &envelope_title(&x));
+        if cacheable && x.0.get("st").and_then(|v| v.as_i64()) == Some(1001) {
+            return packed_json(key, 900, &h, x.0.get("data").cloned().unwrap_or(json!({})));
+        }
+        return x.into_response();
+    }
     let x = v2_comic_data(&st, &id, &src, &cid).await;
     st.stats
         .title_work(&src, "comic", &cid, &envelope_title(&x));

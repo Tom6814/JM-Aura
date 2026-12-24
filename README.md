@@ -206,6 +206,7 @@ cp -a /path/to/data /path/to/data.backup
 |---|---|---|
 | `JM_AURA_HOST` | 监听地址 | `0.0.0.0` |
 | `JM_AURA_PORT` / `PORT` | 监听端口 | `8000` |
+| `JM_AURA_WORKERS` | Tokio worker 线程数；默认跟随可用 CPU，范围 1–32 | 自动 |
 | `JM_AURA_DATA_DIR` | 运行态数据目录 | 自动兼容 `backend/config`，否则 `config`（Docker 中为 `/data`） |
 | `JM_AURA_PUBLIC_BASE` | 外网公开基础 URL，用于 OAuth/MCP 元数据，例如 `https://example.com` | 按请求 Host/proto 推断 |
 | `JM_AURA_CONFIG_PATH` | 旧版 `op.yml` 路径（仅用于首次兼容导入） | 自动探测 |

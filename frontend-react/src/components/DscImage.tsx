@@ -455,9 +455,9 @@ function DscImage({ src, serverSrc, fallbackSrc, comicId, scrambleId, index = 0,
     const directHost = externalDirect ? hostOf(activeSrc) : ''
     const image = new Image()
     image.decoding = 'async'
-    // 跨域图片（例如源站直链）必须带 CORS 才能把像素读回画布；
-    // 不带的话 getImageData 会抛 SecurityError，被当成「本机还原失败」而误走服务端。
-    if (/^https?:\/\//i.test(url) && !url.startsWith(window.location.origin)) {
+    // 只有需要本机 canvas 还原时才要求 CORS；普通直链展示不需要读像素，
+    // 强行开 CORS 反而会让不支持 ACAO 的 CDN 图直接加载失败。
+    if (!direct && /^https?:\/\//i.test(url) && !url.startsWith(window.location.origin)) {
       image.crossOrigin = 'anonymous'
     }
 

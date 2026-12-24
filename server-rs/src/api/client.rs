@@ -97,8 +97,12 @@ fn auth_tokens_response(st: &AppState, user: &str, device: Value) -> Json<Value>
     }))
 }
 
-pub async fn client_manifest(State(_st): State<AppState>) -> Json<Value> {
-    env(json!({
+pub async fn client_manifest(State(_st): State<AppState>, h: HeaderMap) -> Response {
+    let key = "client:manifest";
+    if let Some(r) = packed_lookup(key, &h) {
+        return r;
+    }
+    packed_json(key.into(), 5, &h, json!({
         "server":"jm-aura",
         "serverVersion":env!("CARGO_PKG_VERSION"),
         "apiVersion":1,
@@ -870,8 +874,12 @@ pub async fn client_reader_settings_put(
     }
 }
 
-pub async fn client_ai_tools(State(_st): State<AppState>) -> Json<Value> {
-    env(json!({
+pub async fn client_ai_tools(State(_st): State<AppState>, h: HeaderMap) -> Response {
+    let key = "client:ai-tools";
+    if let Some(r) = packed_lookup(key, &h) {
+        return r;
+    }
+    packed_json(key.into(), 3600, &h, json!({
         "toolSpecVersion":1,
         "execution":"mcp",
         "endpoint":"/api/mcp",

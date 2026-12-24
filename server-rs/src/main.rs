@@ -30,8 +30,24 @@ use tower_http::compression::{
     CompressionLayer,
 };
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
+fn main() {
+    // 线程数跟随实际 CPU；小规格 VPS 可通过 JM_AURA_WORKERS 显式压低。
+    // 之前硬编码 2 是旧 2 核服务器的遗留限制，会直接浪费新机器的一半以上吞吐。
+    let workers = std::env::var("JM_AURA_WORKERS")
+        .ok()
+        .and_then(|x| x.parse::<usize>().ok())
+        .or_else(|| std::thread::available_parallelism().ok().map(|x| x.get()))
+        .unwrap_or(2)
+        .clamp(1, 32);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(async_main());
+}
+
+async fn async_main() {
     // Immediately purge transient burst allocations so high-concurrency peaks do not
     // become permanent RSS on small production hosts. 15 = mi_option_purge_delay.
     let purge_delay = std::env::var("MIMALLOC_PURGE_DELAY")
