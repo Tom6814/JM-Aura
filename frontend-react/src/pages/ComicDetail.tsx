@@ -238,6 +238,11 @@ export default function ComicDetail() {
     }
   }
 
+  const searchWorks = (word: string) => {
+    const w = word.trim()
+    if (w) navigate(appLink(`/search?q=${encodeURIComponent(w)}`))
+  }
+
   // 详情页命中屏蔽且尚未展开：先遮住内容，是否查看交给用户决定。
   if (d.masked && !revealed) {
     return (
@@ -466,14 +471,14 @@ export default function ComicDetail() {
             </Typography>
             {d.author && (
               <Stack direction="row" alignItems="center" spacing={0.5} mb={1} flexWrap="wrap" useFlexGap>
-                <Typography color="text.secondary">作者：{d.author}</Typography>
+                <Typography color="text.secondary">作者：</Typography>
                 <Button
                   size="small"
-                  startIcon={<BlockIcon fontSize="small" />}
-                  onClick={() => void block(d.author as string)}
-                  sx={{ minWidth: 0, textTransform: 'none' }}
+                  onClick={() => searchWorks(d.author as string)}
+                  title={`搜索作者「${d.author}」的作品`}
+                  sx={{ minWidth: 0, p: 0, textTransform: 'none', verticalAlign: 'baseline' }}
                 >
-                  屏蔽该作者
+                  {d.author}
                 </Button>
               </Stack>
             )}
@@ -486,14 +491,14 @@ export default function ComicDetail() {
                       label={t}
                       size="small"
                       variant="outlined"
-                      onClick={() => void block(t)}
-                      title={`屏蔽标签「${t}」`}
+                      onClick={() => searchWorks(t)}
+                      title={`搜索标签「${t}」相关作品`}
                       sx={{ cursor: 'pointer' }}
                     />
                   ))}
                 </Stack>
                 <Typography variant="caption" color="text.disabled" display="block" mb={2}>
-                  点击标签或作者可一键屏蔽
+                  点击标签或作者可搜索相关作品
                 </Typography>
               </>
             )}
