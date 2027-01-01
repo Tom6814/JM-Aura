@@ -52,6 +52,9 @@ export default function OAuthAuthorize() {
     [params],
   )
 
+  const isApp = payload.client_id === 'auraapp-official' || payload.scope.split(/\s+/).includes('app')
+  const clientName = isApp ? 'Aura App' : payload.client_id || '一个 MCP 客户端'
+
   const host = useMemo(() => {
     try {
       return new URL(payload.redirect_uri).host
@@ -120,17 +123,17 @@ export default function OAuthAuthorize() {
 
         <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.9 }}>
           <Box component="span" sx={{ fontWeight: 700, color: 'text.primary' }}>
-            {payload.client_id || '一个 MCP 客户端'}
+            {clientName}
           </Box>{' '}
           请求以你的站点账号身份访问。
         </Typography>
 
-        {host && (
+        {(host || isApp) && (
           <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1 }} flexWrap="wrap" useFlexGap>
             <Typography variant="caption" color="text.secondary">
               授权后返回
             </Typography>
-            <Chip size="small" variant="outlined" label={host} />
+            <Chip size="small" variant="outlined" label={isApp ? 'Aura App' : host} />
           </Stack>
         )}
 
@@ -146,7 +149,9 @@ export default function OAuthAuthorize() {
           </Typography>
         </Stack>
         <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.8 }}>
-          授权后该客户端可读取你的收藏与阅读历史；若站点开放写操作，也能以你的身份发表评论。
+          {isApp
+            ? '授权后 App 可获取服务器上已绑定的 JM / 哔咔 / 拷贝账号凭据，用于在这台设备上自动登录；请确认这是你自己的设备。'
+            : '授权后该客户端可读取你的收藏与阅读历史；若站点开放写操作，也能以你的身份发表评论。'}
           想换账号请先到站点退出登录再来一次。
         </Typography>
 
@@ -180,7 +185,9 @@ export default function OAuthAuthorize() {
         </Stack>
 
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 2.5, lineHeight: 1.8 }}>
-          密码不会被交给客户端；授权得到的是站点登录会话（7 天），你随时可以在站点退出登录使其失效。
+          {isApp
+            ? '密码不会经过 App 输入框；授权会得到 7 天登录会话和 30 天刷新凭据，你可以在站点退出登录使其失效。'
+            : '密码不会被交给客户端；授权得到的是站点登录会话（7 天），你随时可以在站点退出登录使其失效。'}
         </Typography>
       </CardContent>
     </Card>

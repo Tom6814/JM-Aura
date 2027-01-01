@@ -36,7 +36,7 @@ fn client_ms(v: i64) -> i64 {
 fn refresh_hash(token: &str) -> String {
     general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
-fn clean_device(v: Option<&Value>) -> Value {
+pub(crate) fn clean_device(v: Option<&Value>) -> Value {
     let d = v.cloned().unwrap_or(json!({}));
     json!({
         "deviceId": s(d.get("deviceId")).chars().take(80).collect::<String>(),
@@ -45,7 +45,12 @@ fn clean_device(v: Option<&Value>) -> Value {
         "appVersion": s(d.get("appVersion")).chars().take(40).collect::<String>(),
     })
 }
-fn issue_refresh(st: &AppState, user: &str, device: Value) -> (String, i64) {
+pub(crate) fn issue_refresh(
+    st: &AppState,
+    user: &str,
+    device: Value,
+    scope: &str,
+) -> (String, i64) {
     let token = random_b64(48);
     let hash = refresh_hash(&token);
     let exp = now() + 30 * 86400;
@@ -64,16 +69,19 @@ fn issue_refresh(st: &AppState, user: &str, device: Value) -> (String, i64) {
             let cutoff = now();
             if let Some(tokens) = root.get_mut("tokens").and_then(|x| x.as_object_mut()) {
                 tokens.retain(|_, r| i(r.get("exp")) > cutoff);
-                tokens.insert(
-                    hash.clone(),
-                    json!({"u":user,"exp":exp,"device":device,"created_at":now()}),
-                );
+                let mut rec = json!({"u":user,"exp":exp,"device":device,"created_at":now()});
+                if !scope.is_empty() {
+                    rec.as_object_mut()
+                        .unwrap()
+                        .insert("scope".into(), json!(scope));
+                }
+                tokens.insert(hash.clone(), rec);
             }
         },
     );
     (token, exp)
 }
-fn client_user_info(st: &AppState, user: &str) -> Value {
+pub(crate) fn client_user_info(st: &AppState, user: &str) -> Value {
     let (is_admin, created_at) = st.store.read_doc("site_users.json", |users| {
         let x = site_user(users, user);
         (
@@ -87,7 +95,7 @@ fn client_user_info(st: &AppState, user: &str) -> Value {
 }
 fn auth_tokens_response(st: &AppState, user: &str, device: Value) -> Json<Value> {
     let access = create_session(&st.store, user);
-    let (refresh, refresh_exp) = issue_refresh(st, user, device);
+    let (refresh, refresh_exp) = issue_refresh(st, user, device, "");
     env(json!({
         "accessToken":access,
         "refreshToken":refresh,
@@ -102,24 +110,29 @@ pub async fn client_manifest(State(_st): State<AppState>, h: HeaderMap) -> Respo
     if let Some(r) = packed_lookup(key, &h) {
         return r;
     }
-    packed_json(key.into(), 5, &h, json!({
-        "server":"jm-aura",
-        "serverVersion":env!("CARGO_PKG_VERSION"),
-        "apiVersion":1,
-        "minClientVersion":"0.1.0",
-        "officialClient":true,
-        "time":now(),
-        "sources":["jm","bika","copy"],
-        "features":{
-            "community":true,"polls":true,"novels":true,"comments":true,"favorites":true,
-            "checkin":true,"serverDownloads":true,"sync":true,"mcp":true,
-            "mcpWrite":matches!(std::env::var("JM_AURA_MCP_WRITE").unwrap_or_default().as_str(),"1"|"true"|"on"|"yes"),
-            "afdian":true,"copyPilot":true,"telemetry":false,
-        },
-        "auth":{"bearer":true,"refreshToken":true,"oauth":true},
-        "limits":{"batchSyncMaxItems":200,"downloadMaxConcurrentTasks":3},
-        "ai":{"toolSpecVersion":1,"execution":"mcp","endpoint":"/api/mcp"},
-    }))
+    packed_json(
+        key.into(),
+        5,
+        &h,
+        json!({
+            "server":"jm-aura",
+            "serverVersion":env!("CARGO_PKG_VERSION"),
+            "apiVersion":1,
+            "minClientVersion":"0.1.0",
+            "officialClient":true,
+            "time":now(),
+            "sources":["jm","bika","copy"],
+            "features":{
+                "community":true,"polls":true,"novels":true,"comments":true,"favorites":true,
+                "checkin":true,"serverDownloads":true,"sync":true,"mcp":true,
+                "mcpWrite":matches!(std::env::var("JM_AURA_MCP_WRITE").unwrap_or_default().as_str(),"1"|"true"|"on"|"yes"),
+                "afdian":true,"copyPilot":true,"telemetry":false,
+            },
+            "auth":{"bearer":true,"refreshToken":true,"oauth":true,"appOAuth":true,"credentialsDelivery":true},
+            "limits":{"batchSyncMaxItems":200,"downloadMaxConcurrentTasks":3},
+            "ai":{"toolSpecVersion":1,"execution":"mcp","endpoint":"/api/mcp"},
+        }),
+    )
 }
 
 pub async fn client_login(
@@ -145,7 +158,11 @@ pub async fn client_login(
     let mut hits = LOGIN_RATE.entry(format!("client-login:{ip}")).or_default();
     hits.retain(|x| *x > cutoff);
     if hits.len() >= 10 {
-        return client_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "登录尝试过快");
+        return client_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "登录尝试过快",
+        );
     }
     hits.push(now());
     drop(hits);
@@ -153,7 +170,11 @@ pub async fn client_login(
     let u = norm_user(&s(body.get("username")));
     let pw = s(body.get("password"));
     if u.is_empty() || pw.is_empty() {
-        return client_error(StatusCode::BAD_REQUEST, "invalid_request", "用户名和密码不能为空");
+        return client_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "用户名和密码不能为空",
+        );
     }
     match st.jm.login(&u, &pw).await {
         Err(e) => client_error(
@@ -192,52 +213,90 @@ pub async fn client_login(
 pub async fn client_refresh(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
     let token = s(body.get("refreshToken"));
     if token.len() < 20 {
-        return client_error(StatusCode::UNAUTHORIZED, "invalid_request", "refreshToken 无效");
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_request",
+            "refreshToken 无效",
+        );
     }
     let old_hash = refresh_hash(&token);
     let rec = st.store.read_doc("client_tokens.json", |d| {
         d.pointer(&format!("/tokens/{old_hash}")).cloned()
     });
     let Some(rec) = rec else {
-        return client_error(StatusCode::UNAUTHORIZED, "token_expired", "refresh token 不存在或已撤销");
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "refresh token 不存在或已撤销",
+        );
     };
-    if rec.get("rotated").and_then(|x| x.as_bool()).unwrap_or(false) {
+    if rec
+        .get("rotated")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
         // 旧 refresh token 重放：按旋转链撤销后继 token，避免移动端 token 泄漏后被静默续期。
         if let Some(next_hash) = rec.get("replaced_by").and_then(|x| x.as_str()) {
             let next_hash = next_hash.to_string();
-            st.store.update("client_tokens.json", json!({"v":1,"tokens":{}}), true, |d| {
-                if let Some(tokens) = d.get_mut("tokens").and_then(|x| x.as_object_mut()) {
-                    tokens.remove(&next_hash);
-                }
-            });
+            st.store.update(
+                "client_tokens.json",
+                json!({"v":1,"tokens":{}}),
+                true,
+                |d| {
+                    if let Some(tokens) = d.get_mut("tokens").and_then(|x| x.as_object_mut()) {
+                        tokens.remove(&next_hash);
+                    }
+                },
+            );
         }
-        return client_error(StatusCode::UNAUTHORIZED, "token_expired", "refresh token 已被轮换");
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "refresh token 已被轮换",
+        );
     }
     if i(rec.get("exp")) <= now() {
-        return client_error(StatusCode::UNAUTHORIZED, "token_expired", "refresh token 已过期");
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "refresh token 已过期",
+        );
     }
     let user = s(rec.get("u"));
     if user.is_empty() {
-        return client_error(StatusCode::UNAUTHORIZED, "unauthorized", "refresh token 用户无效");
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "refresh token 用户无效",
+        );
     }
     let device = rec.get("device").cloned().unwrap_or(json!({}));
+    let scope = s(rec.get("scope"));
     let new_token = random_b64(48);
     let new_hash = refresh_hash(&new_token);
     let exp = now() + 30 * 86400;
-    st.store.update("client_tokens.json", json!({"v":1,"tokens":{}}), true, |d| {
-        if let Some(tokens) = d.get_mut("tokens").and_then(|x| x.as_object_mut()) {
-            if let Some(old) = tokens.get_mut(&old_hash).and_then(|x| x.as_object_mut()) {
-                old.insert("rotated".into(), json!(true));
-                old.insert("replaced_by".into(), json!(new_hash.clone()));
-                old.insert("exp".into(), json!(now() + 7 * 86400));
+    st.store.update(
+        "client_tokens.json",
+        json!({"v":1,"tokens":{}}),
+        true,
+        |d| {
+            if let Some(tokens) = d.get_mut("tokens").and_then(|x| x.as_object_mut()) {
+                if let Some(old) = tokens.get_mut(&old_hash).and_then(|x| x.as_object_mut()) {
+                    old.insert("rotated".into(), json!(true));
+                    old.insert("replaced_by".into(), json!(new_hash.clone()));
+                    old.insert("exp".into(), json!(now() + 7 * 86400));
+                }
+                let mut rec = json!({"u":user,"exp":exp,"device":device,"created_at":now()});
+                if !scope.is_empty() {
+                    rec.as_object_mut()
+                        .unwrap()
+                        .insert("scope".into(), json!(scope.clone()));
+                }
+                tokens.insert(new_hash.clone(), rec);
             }
-            tokens.insert(
-                new_hash.clone(),
-                json!({"u":user,"exp":exp,"device":device,"created_at":now()}),
-            );
-        }
-    });
-    let access = create_session(&st.store, &user);
+        },
+    );
+    let access = create_session_scoped(&st.store, &user, &scope);
     env(json!({
         "accessToken":access,
         "refreshToken":new_token,
@@ -264,11 +323,16 @@ pub async fn client_logout(
         let refresh = s(b.get("refreshToken"));
         if !refresh.is_empty() {
             let hash = refresh_hash(&refresh);
-            st.store.update("client_tokens.json", json!({"v":1,"tokens":{}}), true, |d| {
-                if let Some(tokens) = d.get_mut("tokens").and_then(|x| x.as_object_mut()) {
-                    tokens.remove(&hash);
-                }
-            });
+            st.store.update(
+                "client_tokens.json",
+                json!({"v":1,"tokens":{}}),
+                true,
+                |d| {
+                    if let Some(tokens) = d.get_mut("tokens").and_then(|x| x.as_object_mut()) {
+                        tokens.remove(&hash);
+                    }
+                },
+            );
         }
     }
     env(json!({"ok":true})).into_response()
@@ -276,9 +340,77 @@ pub async fn client_logout(
 
 pub async fn client_me(State(st): State<AppState>, Extension(id): Extension<Identity>) -> Response {
     if id.site_user.is_empty() {
-        return client_error(StatusCode::UNAUTHORIZED, "unauthorized", "未登录或 token 已过期");
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "未登录或 token 已过期",
+        );
     }
     env(json!({"user":client_user_info(&st,&id.site_user)})).into_response()
+}
+
+fn bearer_token(headers: &HeaderMap) -> String {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|x| x.to_str().ok())
+        .and_then(|x| x.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// 官方 App 授权后拉取服务器已绑定的上游凭据。
+/// 只允许 scope=app 的 OAuth access token 调用；密码不在日志或缓存中出现。
+pub async fn client_auth_credentials(
+    State(st): State<AppState>,
+    Extension(id): Extension<Identity>,
+    headers: HeaderMap,
+) -> Response {
+    if id.site_user.is_empty() {
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "未登录或 token 已过期",
+        );
+    }
+    let tok = bearer_token(&headers);
+    if tok.is_empty() {
+        return client_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "缺少 Bearer token",
+        );
+    }
+    let scope = st.store.read_doc("site_sessions.json", |d| {
+        s(d.pointer(&format!("/{tok}/scope")))
+    });
+    if scope != "app" {
+        return client_error(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "该接口只允许官方 App OAuth 授权 token 调用",
+        );
+    }
+    bika_migrate_legacy(&st, &id.site_user);
+    let (jm_user, jm_pass) = cred_get(&st, &id.site_user);
+    let (bika_user, bika_pass, _) = bika_cred_login(&st, &id.site_user);
+    let (copy_user, copy_pass, _) = copy_cred_login(&st, &id.site_user);
+    let mut out = json!({});
+    if !jm_user.is_empty() && !jm_pass.is_empty() {
+        out["jm"] = json!({"username":jm_user,"password":jm_pass});
+    }
+    if !bika_user.is_empty() && !bika_pass.is_empty() {
+        out["bika"] = json!({"username":bika_user,"password":bika_pass});
+    }
+    if !copy_user.is_empty() && !copy_pass.is_empty() {
+        out["copy"] = json!({"username":copy_user,"password":copy_pass});
+    }
+    let mut resp = env(out).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
 }
 
 fn mask_name(x: &str) -> String {
@@ -353,7 +485,11 @@ pub async fn client_upstream_bind(
         let username = s(body.get("username"));
         let password = s(body.get("password"));
         if username.is_empty() || password.is_empty() {
-            return client_error(StatusCode::BAD_REQUEST, "invalid_request", "拷贝漫画用户名和密码不能为空");
+            return client_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "拷贝漫画用户名和密码不能为空",
+            );
         }
         return match st.copy.login(&username, &password).await {
             Ok(v) => {
@@ -370,12 +506,17 @@ pub async fn client_upstream_bind(
     let email = s(body.get("username"));
     let password = s(body.get("password"));
     if email.is_empty() || password.is_empty() {
-        return client_error(StatusCode::BAD_REQUEST, "invalid_request", "哔咔用户名和密码不能为空");
+        return client_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "哔咔用户名和密码不能为空",
+        );
     }
     match st.bika.sign_in(&email, &password).await {
         Ok(token) => {
             bika_cred_set(&st, &id.site_user, &email, &password, &token);
-            env(json!({"ok":true,"source":"bika","status":"linked","username":mask_name(&email)})).into_response()
+            env(json!({"ok":true,"source":"bika","status":"linked","username":mask_name(&email)}))
+                .into_response()
         }
         Err(e) => client_error(StatusCode::BAD_GATEWAY, "upstream_failed", &e),
     }
@@ -461,7 +602,11 @@ fn client_task(t: &Value) -> Value {
 }
 fn require_user(id: &Identity) -> Result<String, Response> {
     if id.site_user.is_empty() {
-        Err(client_error(StatusCode::UNAUTHORIZED, "unauthorized", "未登录"))
+        Err(client_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "未登录",
+        ))
     } else {
         Ok(id.site_user.clone())
     }
@@ -489,7 +634,9 @@ pub async fn client_download_tasks(
         .collect::<Vec<_>>();
     rows.sort_by_key(|x| -i(x.get("created_at")));
     rows.retain(|x| {
-        (status_filter == "all" || normalized_task_status(x) == status_filter || s(x.get("status")) == status_filter)
+        (status_filter == "all"
+            || normalized_task_status(x) == status_filter
+            || s(x.get("status")) == status_filter)
             && (type_filter == "all" || task_type(x) == type_filter)
     });
     let total = rows.len() as i64;
@@ -535,13 +682,12 @@ pub async fn client_download_task_delete(
     if active {
         let cancelled = st.dl.cancel(&tid);
         st.dl.persist(&st.store);
-        return env(json!({"deleted":false,"cancelled":cancelled,"fileDeleted":false})).into_response();
+        return env(json!({"deleted":false,"cancelled":cancelled,"fileDeleted":false}))
+            .into_response();
     }
     let delete_file = qv(&q, "delete_file", "1") != "0";
     let zip = s(t.get("zip_path"));
-    let file_deleted = delete_file
-        && !zip.is_empty()
-        && std::fs::remove_file(&zip).is_ok();
+    let file_deleted = delete_file && !zip.is_empty() && std::fs::remove_file(&zip).is_ok();
     st.dl.tasks.remove(&tid);
     st.dl.persist(&st.store);
     env(json!({"deleted":true,"cancelled":false,"fileDeleted":file_deleted})).into_response()
@@ -618,7 +764,11 @@ pub async fn client_download_file(
         None => (StatusCode::OK, 0, len),
         Some(Ok(x)) => (StatusCode::PARTIAL_CONTENT, x.0, x.1),
         Some(Err(_)) => {
-            let mut r = client_error(StatusCode::RANGE_NOT_SATISFIABLE, "invalid_request", "Range 不合法");
+            let mut r = client_error(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "invalid_request",
+                "Range 不合法",
+            );
             if let Ok(v) = HeaderValue::from_str(&format!("bytes */{len}")) {
                 r.headers_mut().insert(header::CONTENT_RANGE, v);
             }
@@ -627,7 +777,11 @@ pub async fn client_download_file(
     };
     if start > 0 {
         if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            return client_error(StatusCode::RANGE_NOT_SATISFIABLE, "invalid_request", "Range 不合法");
+            return client_error(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "invalid_request",
+                "Range 不合法",
+            );
         }
     }
     let stream = tokio_util::io::ReaderStream::new(f.take(part_len));
@@ -650,9 +804,12 @@ pub async fn client_download_file(
     if let Ok(v) = HeaderValue::from_str(&part_len.to_string()) {
         r.headers_mut().insert(header::CONTENT_LENGTH, v);
     }
-    r.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    r.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if status == StatusCode::PARTIAL_CONTENT {
-        if let Ok(v) = HeaderValue::from_str(&format!("bytes {}-{}/{}", start, start + part_len - 1, len)) {
+        if let Ok(v) =
+            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, start + part_len - 1, len))
+        {
             r.headers_mut().insert(header::CONTENT_RANGE, v);
         }
     }
@@ -667,12 +824,17 @@ pub async fn client_download_file(
     }
     if mtime > 0 {
         if let Some(dt) = chrono::DateTime::from_timestamp(mtime as i64, 0) {
-            if let Ok(v) = HeaderValue::from_str(&dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string()) {
+            if let Ok(v) =
+                HeaderValue::from_str(&dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+            {
                 r.headers_mut().insert(header::LAST_MODIFIED, v);
             }
         }
     }
-    if let Some(name) = std::path::Path::new(&zp).file_name().and_then(|x| x.to_str()) {
+    if let Some(name) = std::path::Path::new(&zp)
+        .file_name()
+        .and_then(|x| x.to_str())
+    {
         if let Ok(v) = HeaderValue::from_str(&content_disposition_attachment(name)) {
             r.headers_mut().insert(header::CONTENT_DISPOSITION, v);
         }
@@ -730,7 +892,11 @@ pub async fn client_sync_history_batch(
     };
     let items = arr(body.get("items"));
     if items.is_empty() || items.len() > 200 {
-        return client_error(StatusCode::BAD_REQUEST, "invalid_request", "items 数量必须为 1–200");
+        return client_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "items 数量必须为 1–200",
+        );
     }
     let file = super::library::aura_prepare(&st, &owner);
     let results = st.store.update(&file, json!({}), false, |d| {
@@ -884,7 +1050,8 @@ pub async fn client_reader_settings_put(
     match result {
         Ok((m, updated, revision)) => {
             let (settings, _, _) = settings_payload(&Value::Object(m));
-            env(json!({"settings":settings,"updatedAt":updated,"revision":revision})).into_response()
+            env(json!({"settings":settings,"updatedAt":updated,"revision":revision}))
+                .into_response()
         }
         Err((revision, updated)) => client_error(
             StatusCode::CONFLICT,
@@ -899,10 +1066,15 @@ pub async fn client_ai_tools(State(_st): State<AppState>, h: HeaderMap) -> Respo
     if let Some(r) = packed_lookup(key, &h) {
         return r;
     }
-    packed_json(key.into(), 3600, &h, json!({
-        "toolSpecVersion":1,
-        "execution":"mcp",
-        "endpoint":"/api/mcp",
-        "tools":crate::api::mcp_client_tool_projection(),
-    }))
+    packed_json(
+        key.into(),
+        3600,
+        &h,
+        json!({
+            "toolSpecVersion":1,
+            "execution":"mcp",
+            "endpoint":"/api/mcp",
+            "tools":crate::api::mcp_client_tool_projection(),
+        }),
+    )
 }

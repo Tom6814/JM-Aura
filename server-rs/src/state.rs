@@ -389,6 +389,10 @@ pub async fn verify_pw_async(st: &Store, u: &str, pw: &str) -> bool {
         .unwrap_or(false)
 }
 pub fn create_session(st: &Store, u: &str) -> String {
+    create_session_scoped(st, u, "")
+}
+
+pub fn create_session_scoped(st: &Store, u: &str, scope: &str) -> String {
     st.ensure_sessions_loaded();
     let sid = random_b64(32);
     let exp = now() + 7 * 86400;
@@ -397,9 +401,13 @@ pub fn create_session(st: &Store, u: &str) -> String {
         if !d.is_object() {
             *d = json!({});
         }
-        d.as_object_mut()
-            .unwrap()
-            .insert(sid.clone(), json!({"u":u,"exp":exp}));
+        let mut rec = json!({"u":u,"exp":exp});
+        if !scope.is_empty() {
+            rec.as_object_mut()
+                .unwrap()
+                .insert("scope".into(), json!(scope));
+        }
+        d.as_object_mut().unwrap().insert(sid.clone(), rec);
     });
     sid
 }

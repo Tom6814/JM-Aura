@@ -3,7 +3,7 @@ use super::*;
 pub async fn oauth_metadata(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
     let base = public_base(req.headers());
     Json(
-        json!({"issuer":base,"authorization_endpoint":format!("{base}/api/mcp/oauth/authorize"),"token_endpoint":format!("{base}/api/mcp/oauth/token"),"registration_endpoint":format!("{base}/api/mcp/oauth/register"),"response_types_supported":["code"],"grant_types_supported":["authorization_code","client_credentials"],"code_challenge_methods_supported":["S256","plain"],"token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic","none"],"authorization_response_iss_parameter_supported":true,"require_pkce_for_public_clients":true,"client_id_metadata_document_supported":false,"scopes_supported":["mcp"],"service_documentation":format!("{base}/mcp")}),
+        json!({"issuer":base,"authorization_endpoint":format!("{base}/api/mcp/oauth/authorize"),"token_endpoint":format!("{base}/api/mcp/oauth/token"),"registration_endpoint":format!("{base}/api/mcp/oauth/register"),"response_types_supported":["code"],"grant_types_supported":["authorization_code","client_credentials"],"code_challenge_methods_supported":["S256","plain"],"token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic","none"],"authorization_response_iss_parameter_supported":true,"require_pkce_for_public_clients":true,"client_id_metadata_document_supported":false,"scopes_supported":["mcp","app"],"service_documentation":format!("{base}/mcp")}),
     )
 }
 pub async fn oauth_resource(State(_): State<AppState>, req: Request<Body>) -> Json<Value> {
@@ -56,7 +56,22 @@ pub async fn oauth_authorize(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
+const APP_OAUTH_CLIENT_ID: &str = "auraapp-official";
+const APP_OAUTH_REDIRECT: &str = "auraapp://oauth/callback";
+
+fn scope_has(scope: &str, want: &str) -> bool {
+    scope.split_whitespace().any(|x| x == want)
+}
+
+fn valid_app_oauth_client(client_id: &str, redirect: &str) -> bool {
+    client_id == APP_OAUTH_CLIENT_ID && redirect == APP_OAUTH_REDIRECT
+}
+
 fn redirect_allowed(u: &str, same_host: &str) -> bool {
+    // 官方 Android App 是公开客户端；只放行这一个精确自定义 scheme 回调，不开放任意 scheme。
+    if u == APP_OAUTH_REDIRECT {
+        return true;
+    }
     let Ok(x) = url::Url::parse(u) else {
         return false;
     };
@@ -137,7 +152,36 @@ pub async fn oauth_confirm(
         )
             .into_response();
     }
-    if mcp_sponsor_only() && !afdian_bound(&st, &id.site_user) {
+    let scope = s(body.get("scope"));
+    let app_scope = scope_has(&scope, "app");
+    let client_id = s(body.get("client_id"));
+    if (red == APP_OAUTH_REDIRECT || client_id == APP_OAUTH_CLIENT_ID)
+        && !valid_app_oauth_client(&client_id, &red)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"官方 App client_id 与回调地址必须精确匹配"})),
+        )
+            .into_response();
+    }
+    if app_scope && !valid_app_oauth_client(&client_id, &red) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"app scope 只允许官方 Aura App 客户端使用"})),
+        )
+            .into_response();
+    }
+    if app_scope
+        && (s(body.get("code_challenge")).is_empty()
+            || !s(body.get("code_challenge_method")).eq_ignore_ascii_case("s256"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"官方 App 授权必须使用 PKCE S256"})),
+        )
+            .into_response();
+    }
+    if mcp_sponsor_only() && !app_scope && !afdian_bound(&st, &id.site_user) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"detail":"MCP 是爱发电赞助者专享：请先在「设置 → 爱发电赞助」里绑定赞助订单号。"})),
@@ -150,6 +194,7 @@ pub async fn oauth_confirm(
         "method": if s(body.get("code_challenge_method")).eq_ignore_ascii_case("s256") { "S256" } else { "plain" },
         "redirect": red,
         "client_id": s(body.get("client_id")),
+        "scope": scope,
         "exp": now()+600
     }));
     let sep = if red.contains('?') { "&" } else { "?" };
@@ -279,6 +324,14 @@ pub async fn oauth_token(
                     "授权码已过期，请重新授权",
                 );
             }
+            let client_id = map.get("client_id").cloned().unwrap_or_default();
+            if !client_id.is_empty() && client_id != s(rec.get("client_id")) {
+                return oauth_token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "client_id 与授权时不一致",
+                );
+            }
             let redirect = map.get("redirect_uri").cloned().unwrap_or_default();
             if !redirect.is_empty() && redirect != s(rec.get("redirect")) {
                 return oauth_token_error(
@@ -287,7 +340,16 @@ pub async fn oauth_token(
                     "redirect_uri 与授权时不一致",
                 );
             }
+            let scope = s(rec.get("scope"));
+            let app_scope = scope_has(&scope, "app");
             let challenge = s(rec.get("challenge"));
+            if app_scope && !s(rec.get("method")).eq_ignore_ascii_case("s256") {
+                return oauth_token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "官方 App 授权必须使用 PKCE S256",
+                );
+            }
             if !challenge.is_empty() {
                 let verifier = map.get("code_verifier").cloned().unwrap_or_default();
                 let calc = if s(rec.get("method")).eq_ignore_ascii_case("s256") {
@@ -304,7 +366,7 @@ pub async fn oauth_token(
                         "code_verifier 校验失败",
                     );
                 }
-            } else if mcp_require_auth() {
+            } else if mcp_require_auth() || app_scope {
                 return oauth_token_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
@@ -312,15 +374,35 @@ pub async fn oauth_token(
                 );
             }
             let user = s(rec.get("user"));
-            if mcp_sponsor_only() && !afdian_bound(&st, &user) {
+            if mcp_sponsor_only() && !app_scope && !afdian_bound(&st, &user) {
                 return oauth_token_error(
                     StatusCode::FORBIDDEN,
                     "access_denied",
                     "该账号不是爱发电赞助者：请先在站点「设置」里绑定赞助订单号",
                 );
             }
-            let token = create_session(&st.store, &user);
-            let mut resp = Json(json!({"access_token":token,"token_type":"Bearer","expires_in":604800,"scope":"mcp"})).into_response();
+            let mut resp = if app_scope {
+                let access = create_session_scoped(&st.store, &user, "app");
+                let (refresh, refresh_exp) = crate::api::client::issue_refresh(
+                    &st,
+                    &user,
+                    crate::api::client::clean_device(None),
+                    "app",
+                );
+                Json(json!({
+                    "accessToken":access,
+                    "refreshToken":refresh,
+                    "expiresIn":604800,
+                    "refreshExpiresAt":refresh_exp,
+                    "user":crate::api::client::client_user_info(&st,&user),
+                    "token_type":"Bearer",
+                    "scope":"app",
+                }))
+                .into_response()
+            } else {
+                let token = create_session(&st.store, &user);
+                Json(json!({"access_token":token,"token_type":"Bearer","expires_in":604800,"scope":"mcp"})).into_response()
+            };
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp.headers_mut()

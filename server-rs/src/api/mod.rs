@@ -29,8 +29,8 @@ use crate::{
     img::Img,
     jm::{Jm, IMAGE_DOMAINS},
     state::{
-        create_session, delete_session, hash_pw_async, norm_user, random_b64, session_user,
-        site_user, verify_pw_async, Store,
+        create_session, create_session_scoped, delete_session, hash_pw_async, norm_user,
+        random_b64, session_user, site_user, verify_pw_async, Store,
     },
     util::*,
 };

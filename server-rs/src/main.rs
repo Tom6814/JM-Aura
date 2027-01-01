@@ -172,6 +172,7 @@ pub fn build_app(st: AppState) -> Router {
         .route("/api/client/auth/refresh", post(client_refresh))
         .route("/api/client/auth/logout", post(client_logout))
         .route("/api/client/auth/me", get(client_me))
+        .route("/api/client/auth/credentials", get(client_auth_credentials))
         .route(
             "/api/client/upstream-accounts",
             get(client_upstream_accounts),
@@ -180,10 +181,7 @@ pub fn build_app(st: AppState) -> Router {
             "/api/client/upstream-accounts/{source}",
             post(client_upstream_bind).delete(client_upstream_delete),
         )
-        .route(
-            "/api/client/downloads/tasks",
-            get(client_download_tasks),
-        )
+        .route("/api/client/downloads/tasks", get(client_download_tasks))
         .route(
             "/api/client/downloads/tasks/{task_id}",
             get(client_download_task_get).delete(client_download_task_delete),
@@ -737,6 +735,170 @@ mod tests {
             state::session_user(&state::Store::with_dir(dir.clone()), &sid),
             ""
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn oauth_app_scope_and_credentials_delivery() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let (st, dir) = test_state();
+        api::cred_set(&st, "alice", "jm-user", "jm-pass");
+        let app = build_app(st.clone());
+        let web_sid = state::create_session(&st.store, "alice");
+        let verifier = "test-verifier-01234567890123456789012345678901234567890";
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(sha2::Sha256::digest(verifier.as_bytes()));
+        let confirm_body = serde_json::json!({
+            "response_type":"code",
+            "client_id":"auraapp-official",
+            "redirect_uri":"auraapp://oauth/callback",
+            "state":"st",
+            "scope":"app",
+            "code_challenge":challenge,
+            "code_challenge_method":"S256",
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp/oauth/confirm")
+                    .header(header::AUTHORIZATION, format!("Bearer {web_sid}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::HOST, "web2.jmco.cc")
+                    .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(Body::from(serde_json::to_vec(&confirm_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let redirect = v.get("redirect").and_then(|x| x.as_str()).unwrap_or("");
+        assert!(redirect.starts_with("auraapp://oauth/callback?code="));
+        let url = url::Url::parse(redirect).unwrap();
+        let code = url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+
+        let form = format!(
+            "grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}",
+            url::form_urlencoded::byte_serialize(code.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(b"auraapp://oauth/callback").collect::<String>(),
+            verifier
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp/oauth/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let access = v
+            .get("accessToken")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        assert!(!access.is_empty());
+        let refresh = v
+            .get("refreshToken")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        assert!(!refresh.is_empty());
+        assert_eq!(v.get("scope").and_then(|x| x.as_str()), Some("app"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/client/auth/refresh")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({"refreshToken":refresh})).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let refreshed: Value = serde_json::from_slice(&body).unwrap();
+        let access = refreshed
+            .pointer("/data/accessToken")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        assert!(!access.is_empty());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/client/auth/credentials")
+                    .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|x| x.to_str().ok()),
+            Some("no-store")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v.pointer("/data/jm/username").and_then(|x| x.as_str()),
+            Some("jm-user")
+        );
+        assert_eq!(
+            v.pointer("/data/jm/password").and_then(|x| x.as_str()),
+            Some("jm-pass")
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/client/auth/credentials")
+                    .header(header::AUTHORIZATION, format!("Bearer {web_sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let _ = std::fs::remove_dir_all(dir);
     }
 
