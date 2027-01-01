@@ -38,13 +38,14 @@ pub async fn oauth_authorize(
     let qs = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(q.iter().map(|(a, b)| (a.as_str(), b.as_str())))
         .finish();
+    // next 必须指向 SPA 的授权页而不是这个 API 端点：登录页用 React Router 的 navigate()
+    // 回原处，那是纯前端跳转、不会打到服务器；如果 next 是 /api/... 就会被 SPA 路由兜底
+    // 成首页，授权流程断裂（端到端测试实测复现）。SPA 授权页自己有未登录→登录页的闭环。
     let target = if id.site_user.is_empty() {
         format!(
             "/login?next={}",
-            url::form_urlencoded::byte_serialize(
-                format!("/api/mcp/oauth/authorize?{qs}").as_bytes()
-            )
-            .collect::<String>()
+            url::form_urlencoded::byte_serialize(format!("/oauth/authorize?{qs}").as_bytes())
+                .collect::<String>()
         )
     } else {
         format!("/oauth/authorize?{qs}")
