@@ -902,6 +902,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn oauth_authorize_login_redirect_points_at_spa_page() {
+        // Regression: an unauthenticated authorize request used to send the browser to
+        // /login?next=/api/mcp/oauth/authorize... — but the login page navigates back with
+        // React Router, a pure client-side jump that never reaches the server, so users
+        // landed on the SPA fallback instead of the consent page. next must be the SPA route.
+        let (st, dir) = test_state();
+        let app = build_app(st.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mcp/oauth/authorize?response_type=code&client_id=auraapp-official&redirect_uri=auraapp%3A%2F%2Foauth%2Fcallback&scope=app&state=x&code_challenge=c&code_challenge_method=S256")
+                    .header(header::HOST, "web2.jmco.cc")
+                    .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let location = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|x| x.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(location.starts_with("/login?next="), "location: {location}");
+        let next = location.trim_start_matches("/login?next=");
+        let decoded: String = url::form_urlencoded::parse(next.as_bytes())
+            .map(|(k, v)| if k.is_empty() { v.into_owned() } else { format!("{k}={v}") })
+            .collect();
+        let decoded = if decoded.is_empty() {
+            percent_decode_once(next)
+        } else {
+            decoded
+        };
+        assert!(
+            decoded.starts_with("/oauth/authorize?"),
+            "decoded next should be the SPA consent page, got: {decoded}"
+        );
+        assert!(!decoded.starts_with("/api/"), "next must not be an API endpoint: {decoded}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn percent_decode_once(encoded: &str) -> String {
+        let mut out = String::with_capacity(encoded.len());
+        let bytes = encoded.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(hex) = u8::from_str_radix(&encoded[i + 1..i + 3], 16) {
+                    out.push(hex as char);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+
     #[test]
     fn content_disposition_rfc5987_utf8() {
         let cd = api::content_disposition_attachment("测试漫画-12345678.epub");
